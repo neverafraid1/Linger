@@ -23,10 +23,16 @@ pub(crate) const MAX_PENDING_PLAYBACK_PROGRESS_UPDATES: usize = 4096;
 pub(crate) const PLAYBACK_PROGRESS_SLOT_COUNT: u64 = 30;
 const PROGRESS_UPDATE_MIN_INTERVAL: Duration = Duration::from_secs(1);
 pub(crate) const RENDERED_IMAGE_CACHE_RETENTION_DAYS: u64 = 30;
+pub(crate) const NON_IMAGE_CACHE_RETENTION_DAYS: u64 = 30;
+pub(crate) const DEFAULT_ACTIVITY_LOG_RETENTION_DAYS: i64 = 365;
+pub(crate) const ACTIVITY_LOG_RETENTION_SETTING_KEY: &str = "activity_log_retention_days";
+const MAX_ACTIVITY_LOG_RETENTION_DAYS: i64 = 36_500;
+const ACTIVITY_LOG_PRUNE_BATCH_SIZE: i64 = 2_000;
 /// Stagger daily cache maintenance away from cold boot so startup stays fast
 /// and does not immediately walk large image cache directories.
 pub(crate) const RENDERED_IMAGE_CACHE_INITIAL_DELAY: Duration = Duration::from_secs(5 * 60);
 pub(crate) const ORPHANED_IMAGE_CACHE_INITIAL_DELAY: Duration = Duration::from_secs(10 * 60);
+pub(crate) const DAILY_MAINTENANCE_INITIAL_DELAY: Duration = Duration::from_secs(15 * 60);
 /// A `LibraryChanged` notification is replicated to every connected client.
 /// Keep normal incremental changes precise, but do not turn an initial large
 /// scan into a multi-megabyte WebSocket payload per connection.
@@ -52,6 +58,45 @@ pub(crate) fn resolve_log_retention_days<E: std::fmt::Display>(
         Ok(None) => Some(DEFAULT_LOG_RETENTION_DAYS),
         Err(error) => {
             warn!(%error, "Cannot load log_file_retention_days from database; skipping log prune");
+            None
+        }
+    }
+}
+
+/// Resolve persisted `activity_log` retention days fail-closed:
+/// - `Ok(None)` defaults to `DEFAULT_ACTIVITY_LOG_RETENTION_DAYS` (365 days);
+/// - `Ok(Some("0"))` returns `Some(0)` (keep forever, skip pruning);
+/// - `Ok(Some(positive))` returns `Some(days)`;
+/// - negative values, parse errors, or database errors return `None` (skip pruning).
+pub(crate) fn resolve_activity_log_retention_days<E: std::fmt::Display>(
+    setting: Result<Option<String>, E>,
+) -> Option<i64> {
+    match setting {
+        Ok(Some(value)) => match value.trim().parse::<i64>() {
+            Ok(days) if days >= 0 => Some(days),
+            Ok(days) => {
+                warn!(
+                    %value,
+                    days,
+                    "Invalid negative activity_log_retention_days; skipping activity_log prune"
+                );
+                None
+            }
+            Err(error) => {
+                warn!(
+                    %value,
+                    %error,
+                    "Invalid persisted activity_log_retention_days; skipping activity_log prune"
+                );
+                None
+            }
+        },
+        Ok(None) => Some(DEFAULT_ACTIVITY_LOG_RETENTION_DAYS),
+        Err(error) => {
+            warn!(
+                %error,
+                "Cannot load activity_log_retention_days from database; skipping activity_log prune"
+            );
             None
         }
     }
@@ -158,6 +203,424 @@ pub(crate) fn start_rendered_image_cache_retention_worker(
 }
 
 pub(crate) const ORPHANED_IMAGE_CACHE_GRACE: Duration = Duration::from_secs(24 * 60 * 60);
+pub(crate) const ORPHANED_VERSION_CACHE_GRACE: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// Daily low-priority maintenance covering non-image disk cache TTL & orphan
+/// directory reconciliation, `activity_log` retention, and lock-free PostgreSQL
+/// `ANALYZE` / `VACUUM (ANALYZE)`.
+pub(crate) fn start_daily_maintenance_worker(
+    pool: emby_db::PgPool,
+    cache_dir: PathBuf,
+    mut shutdown_rx: watch::Receiver<bool>,
+) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        let start = tokio::time::Instant::now() + DAILY_MAINTENANCE_INITIAL_DELAY;
+        let mut interval = tokio::time::interval_at(start, Duration::from_secs(24 * 60 * 60));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            tokio::select! {
+                _ = wait_for_shutdown(&mut shutdown_rx) => break,
+                _ = interval.tick() => {}
+            }
+            run_daily_maintenance_pass(&pool, &cache_dir, &shutdown_rx).await;
+        }
+    })
+}
+
+async fn run_daily_maintenance_pass(
+    pool: &emby_db::PgPool,
+    cache_dir: &Path,
+    shutdown_rx: &watch::Receiver<bool>,
+) {
+    run_non_image_ttl_cache_prune(cache_dir).await;
+    if *shutdown_rx.borrow() {
+        return;
+    }
+    run_orphaned_version_cache_prune(pool, cache_dir).await;
+    if *shutdown_rx.borrow() {
+        return;
+    }
+    let activity_deleted = run_activity_log_retention_prune(pool, shutdown_rx).await;
+    if *shutdown_rx.borrow() {
+        return;
+    }
+    run_lock_free_pg_maintenance(pool, activity_deleted).await;
+}
+
+async fn run_non_image_ttl_cache_prune(cache_dir: &Path) {
+    let dir = cache_dir.to_path_buf();
+    let result = tokio::task::spawn_blocking(move || {
+        prune_non_image_ttl_cache(&dir, NON_IMAGE_CACHE_RETENTION_DAYS)
+    })
+    .await
+    .unwrap_or_else(|error| Err(std::io::Error::other(error.to_string())));
+    match result {
+        Ok((removed, bytes)) if removed > 0 => info!(
+            removed,
+            reclaimed_bytes = bytes,
+            "Pruned expired subtitle and attachment cache files"
+        ),
+        Ok(_) => {}
+        Err(error) => warn!(%error, "Cannot prune expired subtitle and attachment cache files"),
+    }
+}
+
+async fn run_orphaned_version_cache_prune(pool: &emby_db::PgPool, cache_dir: &Path) {
+    let live_version_ids = match emby_db::repo::images::list_all_version_ids(pool).await {
+        Ok(ids) => ids,
+        Err(error) => {
+            warn!(%error, "Cannot load live media version IDs for orphaned cache maintenance");
+            return;
+        }
+    };
+    let dir = cache_dir.to_path_buf();
+    let result = tokio::task::spawn_blocking(move || {
+        prune_orphaned_version_caches(&dir, &live_version_ids, ORPHANED_VERSION_CACHE_GRACE)
+    })
+    .await
+    .unwrap_or_else(|error| Err(std::io::Error::other(error.to_string())));
+    match result {
+        Ok((removed, bytes)) if removed > 0 => info!(
+            removed,
+            reclaimed_bytes = bytes,
+            "Pruned orphaned version cache directories"
+        ),
+        Ok(_) => {}
+        Err(error) => warn!(%error, "Cannot prune orphaned version cache directories"),
+    }
+}
+
+async fn run_activity_log_retention_prune(
+    pool: &emby_db::PgPool,
+    shutdown_rx: &watch::Receiver<bool>,
+) -> u64 {
+    let Some(retention_days) = resolve_activity_log_retention_days(
+        emby_db::repo::settings::get(pool, ACTIVITY_LOG_RETENTION_SETTING_KEY).await,
+    ) else {
+        return 0;
+    };
+    if retention_days == 0 {
+        return 0;
+    }
+    let cutoff = chrono::Utc::now()
+        - chrono::Duration::days(retention_days.min(MAX_ACTIVITY_LOG_RETENTION_DAYS));
+    match emby_db::repo::activity::delete_older_than_batched(
+        pool,
+        cutoff,
+        ACTIVITY_LOG_PRUNE_BATCH_SIZE,
+        Some(shutdown_rx),
+    )
+    .await
+    {
+        Ok(deleted) => {
+            if deleted > 0 {
+                info!(deleted, retention_days, "Pruned expired activity_log rows");
+            }
+            deleted
+        }
+        Err(error) => {
+            warn!(%error, "Cannot prune expired activity_log rows");
+            0
+        }
+    }
+}
+
+/// Runs lock-free daily PostgreSQL `ANALYZE` across core catalog tables and
+/// lock-free `VACUUM (ANALYZE)` across high-churn tables. Never executes
+/// table-locking `VACUUM FULL` or blocking `REINDEX`.
+pub(crate) async fn run_lock_free_pg_maintenance(pool: &emby_db::PgPool, activity_deleted: u64) {
+    use emby_db::repo::activity::LockFreeMaintenanceOp;
+
+    let ops = [
+        LockFreeMaintenanceOp::AnalyzeMediaEntities,
+        LockFreeMaintenanceOp::AnalyzeMediaVersions,
+        LockFreeMaintenanceOp::AnalyzeImages,
+        LockFreeMaintenanceOp::AnalyzeUserItemData,
+        if activity_deleted > 0 {
+            LockFreeMaintenanceOp::VacuumAnalyzeActivityLog
+        } else {
+            LockFreeMaintenanceOp::AnalyzeActivityLog
+        },
+        LockFreeMaintenanceOp::VacuumAnalyzeSessions,
+        LockFreeMaintenanceOp::VacuumAnalyzePlaybackActivity,
+    ];
+    for op in ops {
+        if let Err(error) = emby_db::repo::activity::run_lock_free_maintenance_op(pool, op).await {
+            warn!(
+                statement = op.sql(),
+                %error,
+                "Lock-free PostgreSQL maintenance statement failed"
+            );
+        }
+    }
+}
+
+fn is_temp_cache_file(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.ends_with(".tmp") || name.starts_with(".attachment-"))
+}
+
+enum TtlFilePruneOutcome {
+    Kept,
+    AlreadyGone,
+    Removed(u64),
+}
+
+/// Prunes expired regular files under `cache/subtitles` and `cache/attachments`
+/// (skipping `.tmp` files) and removes subdirectories emptied by pruning while
+/// keeping top-level roots intact.
+// runtime-guard: allow-blocking(spawn_blocking-non-image-ttl-pruner)
+pub(crate) fn prune_non_image_ttl_cache(
+    cache_dir: &Path,
+    retention_days: u64,
+) -> std::io::Result<(usize, u64)> {
+    let Some(cutoff) =
+        SystemTime::now().checked_sub(Duration::from_secs(retention_days.saturating_mul(86_400)))
+    else {
+        return Ok((0, 0));
+    };
+    let mut removed_files = 0usize;
+    let mut reclaimed_bytes = 0u64;
+    for subdir in ["subtitles", "attachments"] {
+        let root = cache_dir.join(subdir);
+        let (files, bytes, _) = prune_ttl_dir_recursive(&root, cutoff, false)?;
+        removed_files = removed_files.saturating_add(files);
+        reclaimed_bytes = reclaimed_bytes.saturating_add(bytes);
+    }
+    Ok((removed_files, reclaimed_bytes))
+}
+
+// runtime-guard: allow-blocking(spawn_blocking-non-image-ttl-pruner)
+fn prune_ttl_dir_recursive(
+    dir: &Path,
+    cutoff: SystemTime,
+    remove_if_empty: bool,
+) -> std::io::Result<(usize, u64, bool)> {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok((0, 0, true)),
+        Err(error) => return Err(error),
+    };
+    let mut removed_files = 0usize;
+    let mut reclaimed_bytes = 0u64;
+    let mut remaining_entries = 0usize;
+
+    for entry in entries {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error),
+        };
+        let file_type = match entry.file_type() {
+            Ok(ft) => ft,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error),
+        };
+        let path = entry.path();
+        if file_type.is_dir() {
+            let (child_files, child_bytes, child_removed) =
+                prune_ttl_dir_recursive(&path, cutoff, true)?;
+            removed_files = removed_files.saturating_add(child_files);
+            reclaimed_bytes = reclaimed_bytes.saturating_add(child_bytes);
+            if !child_removed {
+                remaining_entries += 1;
+            }
+        } else if file_type.is_file() {
+            match prune_ttl_file_entry(&entry, &path, cutoff)? {
+                TtlFilePruneOutcome::Kept => remaining_entries += 1,
+                TtlFilePruneOutcome::AlreadyGone => {}
+                TtlFilePruneOutcome::Removed(bytes) => {
+                    removed_files += 1;
+                    reclaimed_bytes = reclaimed_bytes.saturating_add(bytes);
+                }
+            }
+        } else {
+            remaining_entries += 1;
+        }
+    }
+
+    let removed_self = if remove_if_empty && remaining_entries == 0 {
+        match std::fs::remove_dir(dir) {
+            Ok(()) => true,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
+            Err(error) if error.kind() == std::io::ErrorKind::DirectoryNotEmpty => false,
+            Err(error) => return Err(error),
+        }
+    } else {
+        false
+    };
+    Ok((removed_files, reclaimed_bytes, removed_self))
+}
+
+// runtime-guard: allow-blocking(spawn_blocking-non-image-ttl-pruner)
+fn prune_ttl_file_entry(
+    entry: &std::fs::DirEntry,
+    path: &Path,
+    cutoff: SystemTime,
+) -> std::io::Result<TtlFilePruneOutcome> {
+    if is_temp_cache_file(path) {
+        return Ok(TtlFilePruneOutcome::Kept);
+    }
+    let metadata = match entry.metadata() {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(TtlFilePruneOutcome::AlreadyGone);
+        }
+        Err(error) => return Err(error),
+    };
+    if metadata.modified()? >= cutoff {
+        return Ok(TtlFilePruneOutcome::Kept);
+    }
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(TtlFilePruneOutcome::Removed(metadata.len())),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            Ok(TtlFilePruneOutcome::AlreadyGone)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+/// Removes orphaned `<version_id>` subdirectories under
+/// `cache/{subtitles,attachments,chapters,bif}` whose IDs are absent from
+/// `live_version_ids` and whose subtree has no modifications within `grace`.
+// runtime-guard: allow-blocking(spawn_blocking-orphaned-version-cache-pruner)
+pub(crate) fn prune_orphaned_version_caches(
+    cache_dir: &Path,
+    live_version_ids: &HashSet<i64>,
+    grace: Duration,
+) -> std::io::Result<(usize, u64)> {
+    let Some(cutoff) = SystemTime::now().checked_sub(grace) else {
+        return Ok((0, 0));
+    };
+    let mut removed_dirs = 0usize;
+    let mut reclaimed_bytes = 0u64;
+    for subdir in ["subtitles", "attachments", "chapters", "bif"] {
+        let root = cache_dir.join(subdir);
+        let (dirs, bytes) = prune_orphaned_version_root(&root, live_version_ids, cutoff)?;
+        removed_dirs = removed_dirs.saturating_add(dirs);
+        reclaimed_bytes = reclaimed_bytes.saturating_add(bytes);
+    }
+    Ok((removed_dirs, reclaimed_bytes))
+}
+
+// runtime-guard: allow-blocking(spawn_blocking-orphaned-version-cache-pruner)
+fn prune_orphaned_version_root(
+    root: &Path,
+    live_version_ids: &HashSet<i64>,
+    cutoff: SystemTime,
+) -> std::io::Result<(usize, u64)> {
+    let entries = match std::fs::read_dir(root) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok((0, 0)),
+        Err(error) => return Err(error),
+    };
+    let mut removed_dirs = 0usize;
+    let mut reclaimed_bytes = 0u64;
+    for entry in entries {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error),
+        };
+        if let Some(dir_bytes) = try_prune_orphaned_version_dir(&entry, live_version_ids, cutoff)? {
+            removed_dirs += 1;
+            reclaimed_bytes = reclaimed_bytes.saturating_add(dir_bytes);
+        }
+    }
+    Ok((removed_dirs, reclaimed_bytes))
+}
+
+// runtime-guard: allow-blocking(spawn_blocking-orphaned-version-cache-pruner)
+fn try_prune_orphaned_version_dir(
+    entry: &std::fs::DirEntry,
+    live_version_ids: &HashSet<i64>,
+    cutoff: SystemTime,
+) -> std::io::Result<Option<u64>> {
+    let file_type = match entry.file_type() {
+        Ok(ft) => ft,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    if !file_type.is_dir() {
+        return Ok(None);
+    }
+    let Some(version_id) = entry
+        .file_name()
+        .to_str()
+        .and_then(|name| name.parse::<i64>().ok())
+    else {
+        return Ok(None);
+    };
+    if live_version_ids.contains(&version_id) {
+        return Ok(None);
+    }
+    let path = entry.path();
+    let Some((latest_mtime, dir_bytes)) = inspect_tree_mtime_and_bytes(&path)? else {
+        return Ok(None);
+    };
+    if latest_mtime >= cutoff {
+        return Ok(None);
+    }
+    match std::fs::remove_dir_all(&path) {
+        Ok(()) => Ok(Some(dir_bytes)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+// runtime-guard: allow-blocking(spawn_blocking-orphaned-version-cache-pruner)
+fn inspect_tree_mtime_and_bytes(dir: &Path) -> std::io::Result<Option<(SystemTime, u64)>> {
+    let root_meta = match std::fs::symlink_metadata(dir) {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let mut latest_mtime = root_meta.modified()?;
+    let mut total_bytes = 0u64;
+    let mut stack = vec![dir.to_path_buf()];
+
+    while let Some(current) = stack.pop() {
+        scan_dir_mtime_and_bytes(&current, &mut stack, &mut latest_mtime, &mut total_bytes)?;
+    }
+    Ok(Some((latest_mtime, total_bytes)))
+}
+
+// runtime-guard: allow-blocking(spawn_blocking-orphaned-version-cache-pruner)
+fn scan_dir_mtime_and_bytes(
+    current: &Path,
+    stack: &mut Vec<PathBuf>,
+    latest_mtime: &mut SystemTime,
+    total_bytes: &mut u64,
+) -> std::io::Result<()> {
+    let entries = match std::fs::read_dir(current) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    for entry in entries {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error),
+        };
+        let meta = match entry.metadata() {
+            Ok(meta) => meta,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error),
+        };
+        let modified = meta.modified()?;
+        if modified > *latest_mtime {
+            *latest_mtime = modified;
+        }
+        if meta.is_dir() {
+            stack.push(entry.path());
+        } else if meta.is_file() {
+            *total_bytes = total_bytes.saturating_add(meta.len());
+        }
+    }
+    Ok(())
+}
 
 /// Reconcile physical artwork with database ownership once per day. A grace
 /// period prevents the maintenance pass from racing an image that has been
@@ -869,5 +1332,212 @@ mod tests {
             .await
             .expect("signalled shutdown should resolve")
             .unwrap();
+    }
+
+    fn set_file_mtime(path: &Path, time: SystemTime) {
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(time)
+            .unwrap();
+    }
+
+    fn set_tree_mtime(dir: &Path, time: SystemTime) {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let entry = entry.unwrap();
+            let path = entry.path();
+            if entry.file_type().unwrap().is_dir() {
+                set_tree_mtime(&path, time);
+            } else {
+                set_file_mtime(&path, time);
+            }
+        }
+        std::fs::File::open(dir)
+            .unwrap()
+            .set_modified(time)
+            .unwrap();
+    }
+
+    #[test]
+    fn prune_non_image_ttl_cache_deletes_expired_and_prunes_empty_subdirs() {
+        let cache_dir = cache_test_path("non-image-ttl");
+        let subtitles = cache_dir.join("subtitles");
+        let attachments = cache_dir.join("attachments");
+        let chapters = cache_dir.join("chapters");
+        let old_time = SystemTime::now() - Duration::from_secs(40 * 86_400);
+
+        let mixed_dir = subtitles.join("10");
+        let emptied_sub_dir = subtitles.join("11");
+        let tmp_dir = subtitles.join("12");
+        let nested_att_dir = attachments.join("20").join("nested");
+        let chapter_dir = chapters.join("30");
+
+        for dir in [
+            &mixed_dir,
+            &emptied_sub_dir,
+            &tmp_dir,
+            &nested_att_dir,
+            &chapter_dir,
+        ] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+
+        let expired_mixed = mixed_dir.join("expired.vtt");
+        let fresh_mixed = mixed_dir.join("fresh.vtt");
+        let expired_emptied = emptied_sub_dir.join("expired.srt");
+        let expired_tmp = tmp_dir.join(".embedded-1-inflight.tmp");
+        let expired_attachment = nested_att_dir.join("3_font.ttf");
+        let unrelated_chapter = chapter_dir.join("chapter_0000.jpg");
+
+        std::fs::write(&expired_mixed, b"1234").unwrap();
+        std::fs::write(&fresh_mixed, b"fresh").unwrap();
+        std::fs::write(&expired_emptied, b"12345").unwrap();
+        std::fs::write(&expired_tmp, b"tmp-data").unwrap();
+        std::fs::write(&expired_attachment, b"123456").unwrap();
+        std::fs::write(&unrelated_chapter, b"chapter").unwrap();
+
+        for path in [
+            &expired_mixed,
+            &expired_emptied,
+            &expired_tmp,
+            &expired_attachment,
+            &unrelated_chapter,
+        ] {
+            set_file_mtime(path, old_time);
+        }
+
+        let (removed_files, reclaimed_bytes) =
+            prune_non_image_ttl_cache(&cache_dir, NON_IMAGE_CACHE_RETENTION_DAYS).unwrap();
+
+        assert_eq!(removed_files, 3);
+        assert_eq!(reclaimed_bytes, 4 + 5 + 6);
+        assert!(!expired_mixed.exists());
+        assert!(fresh_mixed.exists());
+        assert!(!emptied_sub_dir.exists());
+        assert!(expired_tmp.exists());
+        assert!(tmp_dir.exists());
+        assert!(!attachments.join("20").exists());
+        assert!(subtitles.exists());
+        assert!(attachments.exists());
+        assert!(unrelated_chapter.exists());
+
+        std::fs::remove_dir_all(&cache_dir).unwrap();
+    }
+
+    #[test]
+    fn prune_orphaned_version_caches_respects_live_ids_grace_and_numeric_names() {
+        let cache_dir = cache_test_path("orphaned-versions");
+        let old_time = SystemTime::now() - Duration::from_secs(48 * 3_600);
+        let live_ids = HashSet::from([100_i64]);
+
+        // Live version 100 across all 4 roots (old mtime, must be kept).
+        let live_paths = [
+            cache_dir.join("subtitles/100/sub.vtt"),
+            cache_dir.join("attachments/100/font.ttf"),
+            cache_dir.join("chapters/100/chapter_0000.jpg"),
+            cache_dir.join("bif/100/320/index.bif"),
+        ];
+        for path in &live_paths {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, b"live").unwrap();
+        }
+        for root in ["subtitles", "attachments", "chapters", "bif"] {
+            set_tree_mtime(&cache_dir.join(root).join("100"), old_time);
+        }
+
+        // Old orphaned version 200 across all 4 roots (must be removed).
+        let orphan_old_entries = [
+            (cache_dir.join("subtitles/200/sub.vtt"), b"1234".as_slice()),
+            (
+                cache_dir.join("attachments/200/font.ttf"),
+                b"12345".as_slice(),
+            ),
+            (
+                cache_dir.join("chapters/200/chapter_0000.jpg"),
+                b"123456".as_slice(),
+            ),
+            (
+                cache_dir.join("bif/200/320/index.bif"),
+                b"1234567".as_slice(),
+            ),
+        ];
+        for (path, data) in &orphan_old_entries {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, data).unwrap();
+        }
+        for root in ["subtitles", "attachments", "chapters", "bif"] {
+            set_tree_mtime(&cache_dir.join(root).join("200"), old_time);
+        }
+
+        // Recent orphaned version 300 within 24h grace (must be kept).
+        let recent_orphan = cache_dir.join("subtitles/300/sub.vtt");
+        std::fs::create_dir_all(recent_orphan.parent().unwrap()).unwrap();
+        std::fs::write(&recent_orphan, b"recent").unwrap();
+
+        // Orphaned version 301 whose directory mtime is old but has a freshly
+        // modified child file (must be kept so active writes are never raced).
+        let active_write_dir = cache_dir.join("chapters/301");
+        let active_write_file = active_write_dir.join("chapter_0001.jpg");
+        std::fs::create_dir_all(&active_write_dir).unwrap();
+        std::fs::write(&active_write_file, b"writing").unwrap();
+        set_tree_mtime(&active_write_dir, old_time);
+        set_file_mtime(&active_write_file, SystemTime::now());
+
+        // Non-numeric directory name with old mtime (must be ignored).
+        let non_numeric_dir = cache_dir.join("subtitles/notes");
+        std::fs::create_dir_all(&non_numeric_dir).unwrap();
+        std::fs::write(non_numeric_dir.join("readme.txt"), b"keep").unwrap();
+        set_tree_mtime(&non_numeric_dir, old_time);
+
+        let (removed_dirs, reclaimed_bytes) =
+            prune_orphaned_version_caches(&cache_dir, &live_ids, ORPHANED_VERSION_CACHE_GRACE)
+                .unwrap();
+
+        assert_eq!(removed_dirs, 4);
+        assert_eq!(reclaimed_bytes, 4 + 5 + 6 + 7);
+        for root in ["subtitles", "attachments", "chapters", "bif"] {
+            assert!(cache_dir.join(root).join("100").exists());
+            assert!(!cache_dir.join(root).join("200").exists());
+        }
+        assert!(recent_orphan.exists());
+        assert!(active_write_file.exists());
+        assert!(non_numeric_dir.exists());
+
+        std::fs::remove_dir_all(&cache_dir).unwrap();
+    }
+
+    #[test]
+    fn resolve_activity_log_retention_days_handles_defaults_zero_and_fail_closed() {
+        assert_eq!(
+            resolve_activity_log_retention_days(Ok::<Option<String>, &str>(None)),
+            Some(365)
+        );
+        assert_eq!(
+            resolve_activity_log_retention_days(Ok::<Option<String>, &str>(Some("0".into()))),
+            Some(0)
+        );
+        assert_eq!(
+            resolve_activity_log_retention_days(Ok::<Option<String>, &str>(Some(" 180 ".into()))),
+            Some(180)
+        );
+        assert_eq!(
+            resolve_activity_log_retention_days(Ok::<Option<String>, &str>(Some("-7".into()))),
+            None
+        );
+        assert_eq!(
+            resolve_activity_log_retention_days(Ok::<Option<String>, &str>(Some(
+                "not-a-number".into()
+            ))),
+            None
+        );
+        assert_eq!(
+            resolve_activity_log_retention_days(Ok::<Option<String>, &str>(Some(String::new()))),
+            None
+        );
+        assert_eq!(
+            resolve_activity_log_retention_days(Err("database unavailable")),
+            None
+        );
     }
 }

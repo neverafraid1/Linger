@@ -62,9 +62,9 @@ use tracing_subscriber::{
 use crate::scanner_service::{cancel_queued_scheduled_tasks, start_fs_watcher};
 use crate::workers::{
     prune_rolled_logs, resolve_log_retention_days, start_activity_updater,
-    start_log_retention_worker, start_orphaned_image_cache_retention_worker,
-    start_playback_progress_updater, start_rendered_image_cache_retention_worker,
-    start_scheduled_task_runner, wait_for_shutdown,
+    start_daily_maintenance_worker, start_log_retention_worker,
+    start_orphaned_image_cache_retention_worker, start_playback_progress_updater,
+    start_rendered_image_cache_retention_worker, start_scheduled_task_runner, wait_for_shutdown,
 };
 
 #[global_allocator]
@@ -631,6 +631,11 @@ async fn main() {
         config.cache_dir.clone(),
         worker_shutdown_rx.clone(),
     );
+    let _daily_maintenance_handle = start_daily_maintenance_worker(
+        pool.clone(),
+        config.cache_dir.clone(),
+        worker_shutdown_rx.clone(),
+    );
     let _discovery_handle =
         discovery::start_lan_discovery(app_state.clone(), worker_shutdown_rx.clone()).await;
     let _clouddrive_bridge_handle = clouddrive_bridge::start_clouddrive_bridge(
@@ -693,55 +698,14 @@ async fn main() {
     ];
 
     // 12. 定期维护 sessions：
-    //   - 每 60 秒清理残留的 now-playing 状态（2 分钟无心跳）
-    //   - 每 15 分钟将超过 24 小时未活跃的 session 标为非活跃，并物理删除超过 30 天的非活跃 session
-    {
-        let clean_pool = pool.clone();
-        let clean_state = app_state.clone();
-        let mut session_shutdown_rx = worker_shutdown_rx.clone();
-        tokio::spawn(async move {
-            let mut interval = tokio::time::interval(std::time::Duration::from_secs(60));
-            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-            let mut tick_count: u64 = 0;
-            loop {
-                tokio::select! {
-                    _ = wait_for_shutdown(&mut session_shutdown_rx) => break,
-                    _ = interval.tick() => {}
-                }
-                let playback_cutoff = chrono::Utc::now() - chrono::Duration::minutes(2);
-                match emby_db::repo::sessions::clear_stale_now_playing(&clean_pool, playback_cutoff)
-                    .await
-                {
-                    Ok(n) if n > 0 => info!("Cleared {n} stale now-playing sessions"),
-                    Err(e) => warn!("Now-playing cleanup failed: {e}"),
-                    _ => {}
-                }
-                if tick_count.is_multiple_of(15) {
-                    // 超时：活跃 session 超过 24 小时未活跃 → 标记为非活跃并驱逐内存/WS 缓存
-                    let timeout_cutoff = chrono::Utc::now() - chrono::Duration::hours(24);
-                    match emby_db::repo::sessions::timeout_inactive(&clean_pool, timeout_cutoff)
-                        .await
-                    {
-                        Ok(ids) if !ids.is_empty() => {
-                            let n = ids.len();
-                            clean_state.evict_cached_sessions_by_ids(&ids).await;
-                            info!("Timed out {n} inactive sessions");
-                        }
-                        Err(e) => warn!("Session timeout failed: {e}"),
-                        _ => {}
-                    }
-                    // 清理：非活跃 session 超过 30 天 → 物理删除
-                    let delete_cutoff = chrono::Utc::now() - chrono::Duration::days(30);
-                    match emby_db::repo::sessions::delete_old(&clean_pool, delete_cutoff).await {
-                        Ok(n) if n > 0 => info!("Deleted {n} old sessions"),
-                        Err(e) => warn!("Session cleanup failed: {e}"),
-                        _ => {}
-                    }
-                }
-                tick_count = tick_count.wrapping_add(1);
-            }
-        });
-    }
+    //   - 存在活跃播放（或刚结束/启动首轮）时每 60 秒清理残留的 now-playing 状态（2 分钟无心跳）
+    //   - 完全空闲时跳过 60 秒查库，每 15 分钟统一执行 now-playing 兜底、24 小时非活跃超时及 30 天清理
+    spawn_session_maintenance_worker(
+        pool.clone(),
+        app_state.clone(),
+        api_state.clone(),
+        worker_shutdown_rx.clone(),
+    );
 
     // 11. Build HTTP service (with pre-routing Emby path canonicalization)
     let service = build_service(api_state.clone());
@@ -801,6 +765,66 @@ async fn main() {
         ServerControl::Shutdown => info!("Server stopped through System/Shutdown"),
         ServerControl::None => info!("Server stopped"),
     }
+}
+
+fn spawn_session_maintenance_worker(
+    clean_pool: emby_db::PgPool,
+    clean_state: AppState,
+    clean_api_state: ApiState,
+    mut session_shutdown_rx: watch::Receiver<bool>,
+) {
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(Duration::from_secs(60));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut tick_count: u64 = 0;
+        let mut had_active_or_stale_playback = true;
+        loop {
+            tokio::select! {
+                _ = wait_for_shutdown(&mut session_shutdown_rx) => break,
+                _ = interval.tick() => {}
+            }
+            let is_full_maintenance_tick = tick_count.is_multiple_of(15);
+            let has_active_playback = clean_api_state.has_active_playback();
+            if is_full_maintenance_tick || has_active_playback || had_active_or_stale_playback {
+                let playback_cutoff = chrono::Utc::now() - chrono::Duration::minutes(2);
+                match emby_db::repo::sessions::clear_stale_now_playing(&clean_pool, playback_cutoff)
+                    .await
+                {
+                    Ok(cleared_count) => {
+                        if cleared_count > 0 {
+                            info!("Cleared {cleared_count} stale now-playing sessions");
+                        }
+                        had_active_or_stale_playback = has_active_playback || cleared_count > 0;
+                    }
+                    Err(e) => {
+                        warn!("Now-playing cleanup failed: {e}");
+                        had_active_or_stale_playback = true;
+                    }
+                }
+            }
+            if is_full_maintenance_tick {
+                // 超时：活跃 session 超过 24 小时未活跃 → 标记为非活跃并驱逐内存/WS 缓存
+                let timeout_cutoff = chrono::Utc::now() - chrono::Duration::hours(24);
+                match emby_db::repo::sessions::timeout_inactive(&clean_pool, timeout_cutoff).await {
+                    Ok(ids) if !ids.is_empty() => {
+                        let n = ids.len();
+                        clean_state.evict_cached_sessions_by_ids(&ids).await;
+                        info!("Timed out {n} inactive sessions");
+                    }
+                    Err(e) => warn!("Session timeout failed: {e}"),
+                    _ => {}
+                }
+                // 清理：非活跃 session 超过 30 天 → 物理删除
+                let delete_cutoff = chrono::Utc::now() - chrono::Duration::days(30);
+                match emby_db::repo::sessions::delete_old(&clean_pool, delete_cutoff).await {
+                    Ok(n) if n > 0 => info!("Deleted {n} old sessions"),
+                    Err(e) => warn!("Session cleanup failed: {e}"),
+                    _ => {}
+                }
+            }
+            tick_count = tick_count.wrapping_add(1);
+        }
+    });
 }
 
 const ACTIVE_JOB_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(3);

@@ -1,6 +1,6 @@
 //! Image record integrity and denormalized item image tags.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::ErrorKind;
 
 use futures_util::{StreamExt, stream};
@@ -871,4 +871,13 @@ pub async fn list_all_referenced_paths(pool: &PgPool) -> emby_core::error::AppRe
     .fetch_all(pool)
     .await?;
     Ok(paths)
+}
+
+/// List every live `media_versions.id` for daily orphaned cache-directory
+/// reconciliation (`cache/{subtitles,attachments,chapters,bif}/<version_id>`).
+pub async fn list_all_version_ids(pool: &PgPool) -> emby_core::error::AppResult<HashSet<i64>> {
+    let ids: Vec<i64> = sqlx::query_scalar("SELECT id FROM media_versions")
+        .fetch_all(pool)
+        .await?;
+    Ok(ids.into_iter().collect())
 }

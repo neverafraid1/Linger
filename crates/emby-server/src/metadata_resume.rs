@@ -15,7 +15,6 @@ use emby_db::repo::{items, libraries, scrape_tracking};
 use emby_metadata::scraper::{ProviderBundle, ScrapeOutcome};
 use serde_json::Value;
 use tokio::sync::watch;
-use tokio::time::{Instant, MissedTickBehavior, interval_at};
 use tracing::warn;
 
 use crate::metadata_queue::scrape_options_for_item;
@@ -50,30 +49,133 @@ pub(crate) fn scan_providers(
     (language.to_owned(), providers)
 }
 
+fn compute_scrape_resume_wait(
+    delay_secs: f64,
+    due_floor: Duration,
+    max_sleep: Duration,
+) -> Duration {
+    if !delay_secs.is_finite() || delay_secs <= 0.0 {
+        // A due row remained in the queue (for example, its library is busy
+        // with a live scan). Sleep briefly instead of spinning tightly.
+        due_floor
+    } else {
+        Duration::from_secs_f64(delay_secs.clamp(1.0, max_sleep.as_secs_f64()))
+    }
+}
+
+/// Waits until a scrape-queue notification, optional delay, or shutdown.
+/// Returns `true` when the worker should exit.
+async fn wait_for_resume_trigger(
+    shutdown_rx: &mut watch::Receiver<bool>,
+    cancelled: &mut watch::Receiver<bool>,
+    notified: impl std::future::Future<Output = ()>,
+    timeout: Option<Duration>,
+) -> bool {
+    match timeout {
+        Some(delay) => tokio::select! {
+            biased;
+            _ = wait_for_shutdown(shutdown_rx) => true,
+            _ = wait_for_shutdown(cancelled) => true,
+            _ = notified => false,
+            _ = tokio::time::sleep(delay) => false,
+        },
+        None => tokio::select! {
+            biased;
+            _ = wait_for_shutdown(shutdown_rx) => true,
+            _ = wait_for_shutdown(cancelled) => true,
+            _ = notified => false,
+        },
+    }
+}
+
+async fn resolve_next_scrape_wait(
+    state: &AppState,
+    shutdown_rx: &mut watch::Receiver<bool>,
+    cancelled: &mut watch::Receiver<bool>,
+    busy_retry_floor: Duration,
+    max_schedule_sleep: Duration,
+    error_retry_delay: Duration,
+) -> Option<Option<Duration>> {
+    let next_due = tokio::select! {
+        biased;
+        _ = wait_for_shutdown(shutdown_rx) => return None,
+        _ = wait_for_shutdown(cancelled) => return None,
+        delay = scrape_tracking::next_due_delay_secs(&state.db) => delay,
+    };
+    let sleep_timeout = match next_due {
+        Ok(None) => None,
+        Ok(Some(delay_secs)) => Some(compute_scrape_resume_wait(
+            delay_secs,
+            busy_retry_floor,
+            max_schedule_sleep,
+        )),
+        Err(error) => {
+            warn!(%error, "Cannot determine next metadata scrape retry time");
+            Some(error_retry_delay)
+        }
+    };
+    Some(sleep_timeout)
+}
+
 pub(crate) async fn metadata_scrape_resume_worker(
     state: AppState,
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
+    const INITIAL_BOOT_DELAY: Duration = Duration::from_secs(10);
+    const BUSY_RETRY_FLOOR: Duration = Duration::from_secs(5);
+    const MAX_SCHEDULE_SLEEP: Duration = Duration::from_secs(3_600);
+    const ERROR_RETRY_DELAY: Duration = Duration::from_secs(60);
+
     let mut cancelled = state.subscribe_job_shutdown();
-    let mut timer = interval_at(
-        Instant::now() + Duration::from_secs(10),
-        Duration::from_secs(60),
-    );
-    timer.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    if wait_for_resume_trigger(
+        &mut shutdown_rx,
+        &mut cancelled,
+        std::future::pending::<()>(),
+        Some(INITIAL_BOOT_DELAY),
+    )
+    .await
+    {
+        return;
+    }
+
     let cancel = cancelled.clone();
     loop {
-        tokio::select! {
+        if *shutdown_rx.borrow() || *cancelled.borrow() {
+            break;
+        }
+        // Enable the wakeup listener before querying PostgreSQL so rows
+        // enqueued concurrently with `drain_due` cannot miss a notification.
+        let notified = state.scrape_queue_notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+
+        let drain_result = tokio::select! {
             biased;
             _ = wait_for_shutdown(&mut shutdown_rx) => break,
             _ = wait_for_shutdown(&mut cancelled) => break,
-            result = async {
-                timer.tick().await;
-                drain_due(&state, &cancel).await
-            } => {
-                if let Err(error) = result {
-                    warn!(%error, "Could not resume pending metadata scrapes");
-                }
-            }
+            result = drain_due(&state, &cancel) => result,
+        };
+        let sleep_timeout = if let Err(error) = drain_result {
+            warn!(%error, "Could not resume pending metadata scrapes");
+            Some(ERROR_RETRY_DELAY)
+        } else {
+            let Some(timeout) = resolve_next_scrape_wait(
+                &state,
+                &mut shutdown_rx,
+                &mut cancelled,
+                BUSY_RETRY_FLOOR,
+                MAX_SCHEDULE_SLEEP,
+                ERROR_RETRY_DELAY,
+            )
+            .await
+            else {
+                break;
+            };
+            timeout
+        };
+        if wait_for_resume_trigger(&mut shutdown_rx, &mut cancelled, notified, sleep_timeout).await
+        {
+            break;
         }
     }
 }

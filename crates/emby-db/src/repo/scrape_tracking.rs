@@ -202,6 +202,23 @@ pub async fn count_pending_scrape_queue(pool: &PgPool) -> AppResult<i64> {
     )
 }
 
+/// Returns seconds until the earliest queued scrape item becomes due according
+/// to PostgreSQL's own clock, or `None` when the queue is empty.
+pub async fn next_due_delay_secs(pool: &PgPool) -> AppResult<Option<f64>> {
+    let delay_secs = sqlx::query_scalar::<_, Option<f64>>(
+        r#"SELECT EXTRACT(EPOCH FROM (
+               MIN(GREATEST(q.next_retry_at, COALESCE(e.scrape_next_retry_at, q.next_retry_at)))
+               - NOW()
+           ))::double precision
+           FROM metadata_scrape_queue q
+           JOIN media_versions v ON v.id = q.item_id
+           JOIN media_entities e ON e.id = v.entity_id"#,
+    )
+    .fetch_one(pool)
+    .await?;
+    Ok(delay_secs)
+}
+
 pub enum ScrapeResult<'a> {
     Ok,
     NoMatch,

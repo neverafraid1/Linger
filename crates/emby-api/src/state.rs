@@ -1582,6 +1582,16 @@ impl ApiState {
         });
     }
 
+    /// Returns `true` when any FFmpeg transcode task or tracked playback
+    /// session is currently active in memory.
+    pub fn has_active_playback(&self) -> bool {
+        !self.transcode_manager.active_tasks.is_empty()
+            || self
+                .playback_runtimes
+                .iter()
+                .any(|entry| entry.value().active.is_some())
+    }
+
     pub(crate) async fn acquire_image_render_permit(&self) -> AppResult<ImageRenderPermit> {
         self.image_render_scheduler.acquire(Uuid::nil()).await
     }
