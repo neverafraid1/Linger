@@ -15,7 +15,7 @@ use std::{
 };
 use uuid::Uuid;
 
-use super::dto::{rows_to_list_dtos_off_thread, rows_to_list_dtos_with_server_id, stable_tag};
+use super::dto::{rows_to_list_dtos_off_thread, stable_tag};
 use super::people::normalize_people_for_item;
 use super::projection::{
     ItemProjection, apply_image_options_to_values, project_item_dto_with_image_options,
@@ -52,19 +52,66 @@ pub struct ItemListOptions<'a> {
     pub include_tv_counts: bool,
 }
 
+/// DTO keys whose values depend on the wide JSONB columns omitted by
+/// `emby_db::repo::items::SELECT_COLS_EPISODE_LITE`.
+const EPISODE_LITE_OMITTED_KEYS: &[&str] = &[
+    "People",
+    "MediaSources",
+    "MediaStreams",
+    "Chapters",
+    "ExternalUrls",
+    "RemoteTrailers",
+    "Genres",
+    "GenreItems",
+    "Studios",
+    "Tags",
+    "TagItems",
+    "LockedFields",
+    "Bitrate",
+    "RealFrameRate",
+];
+
+impl<'a> ItemListOptions<'a> {
+    /// Returns `true` when the projected `Episode` response does not expose any
+    /// column omitted by `emby_db::repo::items::SELECT_COLS_EPISODE_LITE`.
+    pub(crate) fn can_use_episode_lite_projection(&self) -> bool {
+        let allowed = projection_keys(self.projection, self.fields, "Episode", true);
+        !EPISODE_LITE_OMITTED_KEYS
+            .iter()
+            .any(|key| allowed.contains(key))
+    }
+
+    /// Converts media item rows into projected Emby JSON values, offloading
+    /// large pages off Tokio worker threads and reusing a preloaded parent
+    /// `Series` row to avoid redundant database lookups.
+    pub(crate) async fn finalize_rows_with_parent_series(
+        self,
+        state: &ApiState,
+        rows: Vec<emby_db::models::MediaItemRow>,
+        user_id: Uuid,
+        preloaded_series: Option<&emby_db::models::MediaItemRow>,
+    ) -> AppResult<Vec<Value>> {
+        let items = rows_to_list_dtos_off_thread(
+            state,
+            rows,
+            Some(state.config.server_id.as_str()),
+            self.projection,
+            self.fields,
+        )
+        .await?;
+        finalize_item_list_with_parent_series(state, items, user_id, self, preloaded_series).await
+    }
+}
+
 pub(crate) async fn finalize_inline_rows(
     state: &ApiState,
     rows: Vec<emby_db::models::MediaItemRow>,
     user_id: Uuid,
     options: ItemListOptions<'_>,
 ) -> AppResult<Vec<Value>> {
-    let items = rows_to_list_dtos_with_server_id(
-        rows,
-        Some(state.config.server_id.as_str()),
-        options.projection,
-        options.fields,
-    );
-    finalize_item_list(state, items, user_id, options).await
+    options
+        .finalize_rows_with_parent_series(state, rows, user_id, None)
+        .await
 }
 
 /// Unified list-finalization pipeline: enriches TV folder metadata and parent
@@ -72,16 +119,27 @@ pub(crate) async fn finalize_inline_rows(
 /// projects to the requested Emby wire shape.
 pub async fn finalize_item_list(
     state: &ApiState,
-    mut items: Vec<BaseItemDto>,
+    items: Vec<BaseItemDto>,
     user_id: Uuid,
     options: ItemListOptions<'_>,
 ) -> AppResult<Vec<Value>> {
-    attach_tv_folder_metadata_for_projection(
+    finalize_item_list_with_parent_series(state, items, user_id, options, None).await
+}
+
+async fn finalize_item_list_with_parent_series(
+    state: &ApiState,
+    mut items: Vec<BaseItemDto>,
+    user_id: Uuid,
+    options: ItemListOptions<'_>,
+    preloaded_series: Option<&emby_db::models::MediaItemRow>,
+) -> AppResult<Vec<Value>> {
+    attach_tv_folder_metadata_for_projection_with_parent_series(
         state,
         &mut items,
         options.projection,
         options.fields,
         options.enable_images,
+        preloaded_series,
     )
     .await?;
     if options.enable_user_data != Some(false) {
@@ -106,7 +164,7 @@ pub async fn attach_tv_folder_metadata(
     state: &ApiState,
     items: &mut [BaseItemDto],
 ) -> AppResult<()> {
-    attach_tv_folder_metadata_opts(state, items, true, true, true, true).await
+    attach_tv_folder_metadata_opts(state, items, true, true, true, true, None).await
 }
 
 pub async fn attach_tv_folder_metadata_for_projection(
@@ -115,6 +173,25 @@ pub async fn attach_tv_folder_metadata_for_projection(
     projection: ItemProjection,
     fields: Option<&str>,
     enable_images: Option<bool>,
+) -> AppResult<()> {
+    attach_tv_folder_metadata_for_projection_with_parent_series(
+        state,
+        items,
+        projection,
+        fields,
+        enable_images,
+        None,
+    )
+    .await
+}
+
+async fn attach_tv_folder_metadata_for_projection_with_parent_series(
+    state: &ApiState,
+    items: &mut [BaseItemDto],
+    projection: ItemProjection,
+    fields: Option<&str>,
+    enable_images: Option<bool>,
+    preloaded_series: Option<&emby_db::models::MediaItemRow>,
 ) -> AppResult<()> {
     let mut has_series = false;
     let mut has_season = false;
@@ -174,6 +251,7 @@ pub async fn attach_tv_folder_metadata_for_projection(
         need_people,
         need_backdrops,
         need_parent_artwork,
+        preloaded_series,
     )
     .await
 }
@@ -185,6 +263,7 @@ async fn attach_tv_folder_metadata_opts(
     need_people: bool,
     need_backdrops: bool,
     need_parent_artwork: bool,
+    preloaded_series: Option<&emby_db::models::MediaItemRow>,
 ) -> AppResult<()> {
     for item in items.iter_mut() {
         if item.item_type.as_deref() == Some("Season") {
@@ -192,7 +271,7 @@ async fn attach_tv_folder_metadata_opts(
         }
     }
     if need_parent_artwork {
-        attach_parent_series_artwork(state, items).await?;
+        attach_parent_series_artwork(state, items, preloaded_series).await?;
     }
     if !need_path && !need_people && !need_backdrops {
         return Ok(());
@@ -302,6 +381,7 @@ async fn attach_tv_folder_metadata_opts(
 async fn attach_parent_series_artwork(
     state: &ApiState,
     items: &mut [BaseItemDto],
+    preloaded_series: Option<&emby_db::models::MediaItemRow>,
 ) -> AppResult<()> {
     let mut series_ids: Vec<i64> = Vec::new();
     for item in items.iter() {
@@ -328,17 +408,30 @@ async fn attach_parent_series_artwork(
     series_ids.dedup();
 
     type SeriesArtworkInfo = (String, HashMap<String, String>, Vec<String>);
-    let series_rows = emby_db::repo::items::get_by_ids(&state.db, &series_ids).await?;
-    let series_by_id: HashMap<i64, SeriesArtworkInfo> = series_rows
-        .into_iter()
-        .map(|row| {
+    let mut series_by_id: HashMap<i64, SeriesArtworkInfo> = HashMap::new();
+    if let Some(series_row) = preloaded_series.filter(|row| row.r#type == "Series")
+        && series_ids.binary_search(&series_row.id).is_ok()
+    {
+        let image_tags: HashMap<String, String> =
+            serde_json::from_value(series_row.image_tags.clone()).unwrap_or_default();
+        let backdrops: Vec<String> =
+            serde_json::from_value(series_row.backdrop_image_tags.clone()).unwrap_or_default();
+        series_by_id.insert(
+            series_row.id,
+            (series_row.name.clone(), image_tags, backdrops),
+        );
+    }
+    series_ids.retain(|id| !series_by_id.contains_key(id));
+    if !series_ids.is_empty() {
+        let series_rows = emby_db::repo::items::get_by_ids(&state.db, &series_ids).await?;
+        for row in series_rows {
             let image_tags: HashMap<String, String> =
                 serde_json::from_value(row.image_tags).unwrap_or_default();
             let backdrops: Vec<String> =
                 serde_json::from_value(row.backdrop_image_tags).unwrap_or_default();
-            (row.id, (row.name, image_tags, backdrops))
-        })
-        .collect();
+            series_by_id.insert(row.id, (row.name, image_tags, backdrops));
+        }
+    }
 
     for item in items.iter_mut() {
         if !matches!(item.item_type.as_deref(), Some("Season" | "Episode")) {

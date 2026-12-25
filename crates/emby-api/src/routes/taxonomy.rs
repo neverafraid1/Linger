@@ -67,6 +67,31 @@ pub fn router() -> Router<ApiState> {
         .route("/OfficialRatings", get(list_official_ratings))
 }
 
+const PERSON_TAXONOMY_CACHE_TTL: Duration = Duration::from_secs(300);
+
+fn optional_bool_ci<'de, D>(deserializer: D) -> Result<Option<bool>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw = Option::<String>::deserialize(deserializer)?;
+    let Some(value) = raw
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    else {
+        return Ok(None);
+    };
+    if value.eq_ignore_ascii_case("true") {
+        Ok(Some(true))
+    } else if value.eq_ignore_ascii_case("false") {
+        Ok(Some(false))
+    } else {
+        Err(serde::de::Error::custom(format!(
+            "String '{value}' was not recognized as a valid Boolean."
+        )))
+    }
+}
+
 #[derive(Deserialize, Default)]
 #[serde(rename_all = "PascalCase", default)]
 struct TaxonomyQuery {
@@ -96,6 +121,12 @@ struct TaxonomyQuery {
     sort_by: Option<String>,
     #[serde(alias = "sortOrder", alias = "sortorder")]
     sort_order: Option<String>,
+    #[serde(
+        alias = "enableTotalRecordCount",
+        alias = "enabletotalrecordcount",
+        deserialize_with = "optional_bool_ci"
+    )]
+    enable_total_record_count: Option<bool>,
 }
 
 pub(crate) fn taxonomy_id(kind: &str, name: &str) -> String {
@@ -290,9 +321,14 @@ fn taxonomy_result(
         .iter()
         .map(|name| taxonomy_item(kind, name, server_id, has_explicit_query_user_id(q)))
         .collect();
+    let total = if q.enable_total_record_count == Some(false) {
+        0
+    } else {
+        page.total
+    };
     json!({
         "Items": items,
-        "TotalRecordCount": page.total,
+        "TotalRecordCount": total,
     })
 }
 
@@ -318,9 +354,14 @@ async fn genre_taxonomy_result(
             item
         })
         .collect::<Vec<_>>();
+    let total = if q.enable_total_record_count == Some(false) {
+        0
+    } else {
+        page.total
+    };
     Ok(json!({
         "Items": items,
-        "TotalRecordCount": page.total,
+        "TotalRecordCount": total,
     }))
 }
 
@@ -600,6 +641,83 @@ fn paged_taxonomy_values(
     }
 }
 
+fn json_string_items(value: &Value) -> Vec<String> {
+    value
+        .get("Items")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn cached_fast_person_taxonomy_page(
+    state: &ApiState,
+    user_id: Uuid,
+    scope: &str,
+    visible_library_ids: &[i64],
+    descending: bool,
+    start: i64,
+    limit: i64,
+    include_total: bool,
+) -> AppResult<PagedTaxonomyValues> {
+    let page_cache_key =
+        format!("person-taxonomy-page:{scope}:desc={descending}:start={start}:limit={limit}");
+    let page_value = state
+        .get_or_compute_user_media_read_json(
+            user_id,
+            &page_cache_key,
+            PERSON_TAXONOMY_CACHE_TTL,
+            || async {
+                let items = emby_db::repo::taxonomy::list_person_page_fast(
+                    &state.db,
+                    visible_library_ids,
+                    descending,
+                    start,
+                    limit,
+                )
+                .await?;
+                Ok(json!({ "Items": items }))
+            },
+        )
+        .await?;
+    let items = json_string_items(&page_value);
+    let total = if !include_total {
+        0
+    } else if start == 0 && (items.len() as i64) < limit {
+        // Exhaustive first page: no additional visible people can exist beyond
+        // what was just returned from the same canonical `people` fast path.
+        items.len()
+    } else {
+        let total_cache_key = format!("person-taxonomy-total:{scope}");
+        let total_value = state
+            .get_or_compute_user_media_read_json(
+                user_id,
+                &total_cache_key,
+                PERSON_TAXONOMY_CACHE_TTL,
+                || async {
+                    let total = emby_db::repo::taxonomy::count_person_taxonomy_fast(
+                        &state.db,
+                        visible_library_ids,
+                    )
+                    .await?;
+                    Ok(json!({ "TotalRecordCount": total }))
+                },
+            )
+            .await?;
+        total_value
+            .get("TotalRecordCount")
+            .and_then(Value::as_u64)
+            .unwrap_or(0) as usize
+    };
+    Ok(PagedTaxonomyValues { items, total })
+}
+
 /// Page the high-cardinality People taxonomy in PostgreSQL. Other taxonomy
 /// kinds are intentionally kept on the small shared helper above, while an
 /// actor list can contain tens of thousands of names even when a client asks
@@ -631,10 +749,12 @@ async fn person_taxonomy_page_for_query(
     let start = q.start_index.unwrap_or(0).max(0);
     let limit = q.limit.unwrap_or(i64::MAX).max(0);
     let descending = SortDirection::parse_first(q.sort_order.as_deref()).is_descending();
+    let include_total = q.enable_total_record_count != Some(false);
+    let video_types = video_item_types();
     if let Some(scoped_ids) = resolved.scoped_entity_ids.as_deref() {
         let rows = emby_db::repo::taxonomy::list_person_page_scoped(
             &state.db,
-            &video_item_types(),
+            &video_types,
             &resolved.access.visible_library_ids,
             resolved.include_types.as_deref(),
             resolved.parent_id,
@@ -650,16 +770,41 @@ async fn person_taxonomy_page_for_query(
             limit,
         )
         .await?;
-        let total = rows.first().map(|(_, total)| *total as usize).unwrap_or(0);
+        let total = if include_total {
+            rows.first().map(|(_, total)| *total as usize).unwrap_or(0)
+        } else {
+            0
+        };
         let items: Vec<String> = rows.into_iter().filter_map(|(name, _)| name).collect();
         return Ok(PagedTaxonomyValues { items, total });
     }
     let scope = catalog_cache_key_fragment(
         &resolved.access,
         resolved.parent_id,
-        recursive,
+        resolved.parent_id.is_none() || recursive,
         resolved.include_types.as_deref(),
     );
+    if emby_db::repo::taxonomy::can_use_fast_person_taxonomy(
+        &video_types,
+        resolved.include_types.as_deref(),
+        resolved.parent_id,
+        resolved.access.parental_rating_limit,
+        resolved.access.policy_tags(),
+        resolved.scoped_entity_ids.as_deref(),
+        search.as_deref(),
+    ) {
+        return cached_fast_person_taxonomy_page(
+            state,
+            user_id,
+            &scope,
+            &resolved.access.visible_library_ids,
+            descending,
+            start,
+            limit,
+            include_total,
+        )
+        .await;
+    }
     let cache_key = format!(
         "person-taxonomy:{scope}:search={}:zh={enable_chinese_search}:desc={descending}:start={start}:limit={limit}",
         search.as_deref().unwrap_or_default(),
@@ -671,11 +816,11 @@ async fn person_taxonomy_page_for_query(
         .get_or_compute_user_media_read_json(
             user_id,
             &cache_key,
-            Duration::from_secs(30),
+            PERSON_TAXONOMY_CACHE_TTL,
             || async {
                 let rows = emby_db::repo::taxonomy::list_person_page(
                     &state.db,
-                    &video_item_types(),
+                    &video_types,
                     &resolved.access.visible_library_ids,
                     resolved.include_types.as_deref(),
                     resolved.parent_id,
@@ -699,21 +844,15 @@ async fn person_taxonomy_page_for_query(
             },
         )
         .await?;
-    let items = value
-        .get("Items")
-        .and_then(Value::as_array)
-        .map(|items| {
-            items
-                .iter()
-                .filter_map(Value::as_str)
-                .map(str::to_string)
-                .collect()
-        })
-        .unwrap_or_default();
-    let total = value
-        .get("TotalRecordCount")
-        .and_then(Value::as_u64)
-        .unwrap_or(0) as usize;
+    let items = json_string_items(&value);
+    let total = if include_total {
+        value
+            .get("TotalRecordCount")
+            .and_then(Value::as_u64)
+            .unwrap_or(0) as usize
+    } else {
+        0
+    };
     Ok(PagedTaxonomyValues { items, total })
 }
 
@@ -839,19 +978,23 @@ async fn list_persons(
             q.limit.unwrap_or(i64::MAX),
         )
         .await?;
-        let total = emby_db::repo::people::count_by_favorite_in_libraries(
-            &state.db,
-            user_id,
-            is_favorite,
-            &resolved.access.visible_library_ids,
-            policy,
-            resolved.include_types.as_deref(),
-            resolved.parent_id,
-            recursive,
-            search_term,
-            enable_chinese_search,
-        )
-        .await?;
+        let total = if q.enable_total_record_count == Some(false) {
+            0
+        } else {
+            emby_db::repo::people::count_by_favorite_in_libraries(
+                &state.db,
+                user_id,
+                is_favorite,
+                &resolved.access.visible_library_ids,
+                policy,
+                resolved.include_types.as_deref(),
+                resolved.parent_id,
+                recursive,
+                search_term,
+                enable_chinese_search,
+            )
+            .await?
+        };
         let mut items = rows
             .into_iter()
             .map(person_record_from_stored)
@@ -1094,9 +1237,14 @@ async fn list_official_ratings(
     let enable_chinese_search = state.search_sort_flags().await.enable_chinese_search;
     let page = paged_taxonomy_values(rows, &q, enable_chinese_search);
     let ratings: Vec<Value> = page.items.iter().map(|r| json!({ "Name": r })).collect();
+    let total = if q.enable_total_record_count == Some(false) {
+        0
+    } else {
+        page.total
+    };
     Ok(Json(json!({
         "Items": ratings,
-        "TotalRecordCount": page.total
+        "TotalRecordCount": total
     })))
 }
 
@@ -1275,5 +1423,34 @@ mod tests {
 
         assert!(detail.get("SupportsSync").is_none());
         assert_eq!(detail["UserData"], default_user_data_json());
+    }
+
+    #[test]
+    fn taxonomy_query_parses_enable_total_record_count_case_insensitively() {
+        let omitted = serde_urlencoded::from_str::<TaxonomyQuery>("");
+        assert_eq!(omitted.ok().and_then(|q| q.enable_total_record_count), None);
+
+        let lower_false =
+            serde_urlencoded::from_str::<TaxonomyQuery>("EnableTotalRecordCount=false");
+        assert_eq!(
+            lower_false.ok().and_then(|q| q.enable_total_record_count),
+            Some(false)
+        );
+
+        let mixed_false =
+            serde_urlencoded::from_str::<TaxonomyQuery>("enableTotalRecordCount=False");
+        assert_eq!(
+            mixed_false.ok().and_then(|q| q.enable_total_record_count),
+            Some(false)
+        );
+
+        let upper_true = serde_urlencoded::from_str::<TaxonomyQuery>("enabletotalrecordcount=TRUE");
+        assert_eq!(
+            upper_true.ok().and_then(|q| q.enable_total_record_count),
+            Some(true)
+        );
+
+        let invalid = serde_urlencoded::from_str::<TaxonomyQuery>("EnableTotalRecordCount=maybe");
+        assert!(invalid.is_err());
     }
 }

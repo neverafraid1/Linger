@@ -5,6 +5,7 @@
 //! to avoid requiring a live database connection at compile time.
 
 mod counts;
+mod episodes;
 mod hierarchy;
 mod lookup;
 mod query;
@@ -17,6 +18,9 @@ mod write;
 mod tests;
 
 pub use counts::{count_by_type_for_user_in_libraries, refresh_library_item_counts};
+pub use episodes::{
+    SELECT_COLS_EPISODE_LITE, can_use_episode_browse_fast_path, query_episodes_lite,
+};
 pub use hierarchy::{
     TvFolderCountRow, get_library_root_entity_counts, get_next_up_for_series, get_next_up_global,
     get_next_up_global_scoped, get_series_backdrop_tags, get_series_child_people,
@@ -100,12 +104,13 @@ pub(super) const SELECT_COLS: &str = r#"
     version.container, version.size,
     CASE
         WHEN jsonb_typeof(version.media_sources) <> 'array' OR jsonb_array_length(version.media_sources) = 0 THEN NULL
-        WHEN NULLIF(version.media_sources->0->>'RunTimeTicks', '') IS NOT NULL THEN (version.media_sources->0->>'RunTimeTicks')::BIGINT
+        WHEN pg_input_is_valid(NULLIF(BTRIM(version.media_sources->0->>'RunTimeTicks'), ''), 'bigint')
+        THEN NULLIF(BTRIM(version.media_sources->0->>'RunTimeTicks'), '')::BIGINT
         WHEN jsonb_array_length(version.media_sources) = 1 THEN NULL
         ELSE (
-            SELECT NULLIF(source.value->>'RunTimeTicks', '')::BIGINT
+            SELECT NULLIF(BTRIM(source.value->>'RunTimeTicks'), '')::BIGINT
             FROM jsonb_array_elements(version.media_sources) AS source(value)
-            WHERE NULLIF(source.value->>'RunTimeTicks', '') IS NOT NULL
+            WHERE pg_input_is_valid(NULLIF(BTRIM(source.value->>'RunTimeTicks'), ''), 'bigint')
             LIMIT 1
         )
     END AS media_source_run_time_ticks,
@@ -128,6 +133,31 @@ pub(super) const SELECT_COLS: &str = r#"
 /// turning less common API paths into runtime decoding failures.
 pub fn media_item_select_cols() -> &'static str {
     SELECT_COLS
+}
+
+/// Returns the exact total record count directly from the fetched page whenever
+/// no additional rows can exist beyond what was already returned (unpaged
+/// queries starting at 0, or partial pages strictly smaller than `LIMIT`).
+pub(super) fn derived_total_from_page(
+    start_index: i64,
+    effective_limit: Option<i64>,
+    row_count: usize,
+) -> Option<i64> {
+    let count = i64::try_from(row_count).ok()?;
+    if start_index == 0 {
+        match effective_limit {
+            None => Some(count),
+            Some(limit) if count < limit => Some(count),
+            Some(_) => None,
+        }
+    } else if count > 0
+        && let Some(limit) = effective_limit
+        && count < limit
+    {
+        start_index.checked_add(count)
+    } else {
+        None
+    }
 }
 
 /// Numeric value Emby assigns to an item's `OfficialRating` when evaluating

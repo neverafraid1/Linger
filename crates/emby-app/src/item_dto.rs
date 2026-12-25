@@ -610,6 +610,9 @@ fn strm_item_has_target_media_info(
 
     row.size.is_some_and(|size| size > 0)
         || row.run_time_ticks.is_some_and(|ticks| ticks > 0)
+        || row
+            .media_source_run_time_ticks
+            .is_some_and(|ticks| ticks > 0)
         || has_non_strm_container(row.container.as_deref())
         || !streams.is_empty()
         || sources.iter().any(|source| {

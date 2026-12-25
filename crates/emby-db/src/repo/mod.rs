@@ -59,6 +59,17 @@ fn chinese_search_terms(term: &str, enabled: bool) -> [Option<String>; 2] {
     ]
 }
 
+/// Returns true for CJK Han ideographs matching `linlang_search_cjk_unigrams`
+/// in PostgreSQL: Unified Ideographs (`U+4E00..=U+9FFF`), Extension A
+/// (`U+3400..=U+4DBF`), Compatibility Ideographs (`U+F900..=U+FAFF`), and
+/// Extension B (`U+20000..=U+2A6DF`).
+pub(crate) fn is_cjk_ideograph(ch: char) -> bool {
+    matches!(
+        ch as u32,
+        0x4E00..=0x9FFF | 0x3400..=0x4DBF | 0xF900..=0xFAFF | 0x20000..=0x2A6DF
+    )
+}
+
 struct SearchPattern {
     term: String,
     pattern: String,
@@ -69,12 +80,27 @@ impl SearchPattern {
     fn has_bigrams(&self) -> bool {
         self.term.chars().nth(1).is_some()
     }
+
+    fn is_single_cjk_unigram(&self) -> bool {
+        let mut chars = self.term.chars();
+        matches!((chars.next(), chars.next()), (Some(ch), None) if is_cjk_ideograph(ch))
+    }
 }
 
 // A single short branch can make PostgreSQL evaluate the other branches'
 // bigram expressions row by row. Decide once for the whole OR or UNION.
 fn can_use_bigram_index(patterns: &[SearchPattern]) -> bool {
     !patterns.is_empty() && patterns.iter().all(SearchPattern::has_bigrams)
+}
+
+// Catalog Movie/Series queries also have a partial CJK single-character GIN
+// index (`media_entities_catalog_cjk_unigram_idx`). Single-char Latin/digit
+// queries stay on the non-indexed path so the index remains compact.
+fn can_use_catalog_search_index(patterns: &[SearchPattern]) -> bool {
+    !patterns.is_empty()
+        && patterns
+            .iter()
+            .all(|pattern| pattern.has_bigrams() || pattern.is_single_cjk_unigram())
 }
 
 /// Emit normalized, distinct compact, then (unless normalized already matches)
@@ -302,6 +328,102 @@ mod tests {
             assert_eq!(patterns.len(), 1);
             assert!(patterns[0].raw);
             assert_eq!(can_use_bigram_index(&patterns), indexed, "{term}");
+        }
+    }
+
+    #[test]
+    fn cjk_ideograph_and_unigram_detection_matches_sql_ranges() {
+        for ch in [
+            '猫',
+            '龍',
+            '\u{4E00}',
+            '\u{9FFF}',
+            '\u{3400}',
+            '\u{4DBF}',
+            '\u{F900}',
+            '\u{FAFF}',
+            '\u{20000}',
+            '\u{2A6DF}',
+        ] {
+            assert!(is_cjk_ideograph(ch), "expected CJK ideograph: {ch:?}");
+        }
+        for ch in [
+            'a',
+            'Z',
+            '1',
+            ' ',
+            '。',
+            'あ',
+            '가',
+            '\u{33FF}',
+            '\u{4DC0}',
+            '\u{4DFF}',
+            '\u{A000}',
+            '\u{F8FF}',
+            '\u{FB00}',
+            '\u{1FFFF}',
+            '\u{2A6E0}',
+        ] {
+            assert!(!is_cjk_ideograph(ch), "expected non-CJK: {ch:?}");
+        }
+
+        for (term, expected) in [
+            ("猫", true),
+            ("龍", true),
+            ("\u{3400}", true),
+            ("\u{F900}", true),
+            ("\u{20000}", true),
+            ("", false),
+            ("a", false),
+            ("1", false),
+            ("ab", false),
+            ("猫猫", false),
+            ("猫.", false),
+            ("。", false),
+        ] {
+            for raw in [false, true] {
+                let pattern = SearchPattern {
+                    term: term.to_owned(),
+                    pattern: escape_like_substring(term),
+                    raw,
+                };
+                assert_eq!(
+                    pattern.is_single_cjk_unigram(),
+                    expected,
+                    "term={term:?} raw={raw}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn catalog_search_index_enables_cjk_unigrams_without_indexing_short_ascii() {
+        assert!(!can_use_catalog_search_index(&[]));
+        for (term, chinese, bigram, catalog) in [
+            ("猫", true, false, true),
+            ("貓", true, false, true),
+            ("猫", false, false, true),
+            ("貓", false, false, true),
+            ("\u{3400}", true, false, true),
+            ("猫.", true, false, true),
+            ("蝙蝠侠", true, true, true),
+            ("a", true, false, false),
+            ("1", true, false, false),
+            ("d.", true, false, false),
+            ("a", false, false, false),
+            ("1", false, false, false),
+        ] {
+            let patterns: Vec<_> = search_patterns(term, chinese, escape_like_substring).collect();
+            assert_eq!(
+                can_use_bigram_index(&patterns),
+                bigram,
+                "bigram term={term:?} chinese={chinese}"
+            );
+            assert_eq!(
+                can_use_catalog_search_index(&patterns),
+                catalog,
+                "catalog term={term:?} chinese={chinese}"
+            );
         }
     }
 }

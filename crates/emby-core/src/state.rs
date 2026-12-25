@@ -147,14 +147,20 @@ fn release_scope<K: Eq + std::hash::Hash>(scopes: &mut HashMap<K, CacheScope>, i
 
 fn item_detail_scopes(key: &str) -> (Option<Uuid>, Option<i64>) {
     let mut parts = key.split(':');
-    let user = match (parts.next(), parts.next()) {
-        (Some("item-detail"), Some("local")) if parts.next() == Some("user") => {
-            parts.next().and_then(|id| id.parse().ok())
+    match (parts.next(), parts.next()) {
+        (Some("item-detail"), Some("local")) if parts.next() == Some("user") => (
+            parts.next().and_then(|id| id.parse().ok()),
+            parts.next().and_then(|id| id.parse().ok()),
+        ),
+        (Some("item-detail"), Some("shared" | "user")) => {
+            (None, parts.next().and_then(|id| id.parse().ok()))
         }
-        (Some("item-detail"), Some("shared" | "user")) => None,
-        _ => return (None, None),
-    };
-    (user, parts.next().and_then(|id| id.parse().ok()))
+        (Some("show-episodes"), Some(user_id)) => (
+            user_id.parse().ok(),
+            parts.next().and_then(|id| id.parse().ok()),
+        ),
+        _ => (None, None),
+    }
 }
 
 enum LocalItemDetailCacheValue {
@@ -2222,6 +2228,39 @@ mod tests {
         assert_eq!(cache.expiry.len(), 256);
         assert_eq!(cache.items.len(), 256);
         assert!(cache.users.is_empty());
+    }
+
+    #[tokio::test]
+    async fn show_episodes_local_cache_invalidates_per_user_and_globally() {
+        let state = test_state();
+        let user_a = Uuid::new_v4();
+        let user_b = Uuid::new_v4();
+        let series_id = 4242_i64;
+        let ttl = std::time::Duration::from_secs(60);
+        let key_a = format!("show-episodes:{user_a}:{series_id}:deadbeef");
+        let key_b = format!("show-episodes:{user_b}:{series_id}:cafebabe");
+
+        state.cache_item_detail_response_locally(
+            key_a.clone(),
+            bytes::Bytes::from_static(b"{\"Items\":[\"a\"]}"),
+            ttl,
+        );
+        state.cache_item_detail_response_locally(
+            key_b.clone(),
+            bytes::Bytes::from_static(b"{\"Items\":[\"b\"]}"),
+            ttl,
+        );
+        assert!(state.cached_item_detail_response_locally(&key_a).is_some());
+        assert!(state.cached_item_detail_response_locally(&key_b).is_some());
+
+        // Per-user invalidation clears only user_a's show-episodes cache.
+        state.invalidate_user_media_read_cache(user_a).await;
+        assert!(state.cached_item_detail_response_locally(&key_a).is_none());
+        assert!(state.cached_item_detail_response_locally(&key_b).is_some());
+
+        // Global invalidation clears remaining users as well.
+        state.invalidate_media_read_cache().await;
+        assert!(state.cached_item_detail_response_locally(&key_b).is_none());
     }
 
     #[test]

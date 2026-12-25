@@ -36,6 +36,7 @@ pub struct TagVisibilityPolicy {
 #[derive(Clone, Debug)]
 pub struct UserAccessContext {
     pub is_admin: bool,
+    pub can_download: bool,
     pub visible_library_ids: Vec<i64>,
     pub parental_rating_limit: Option<i32>,
     pub tag_visibility_policy: Option<TagVisibilityPolicy>,
@@ -50,6 +51,7 @@ impl UserAccessContext {
         if user_id.is_nil() {
             return Ok(Self {
                 is_admin: false,
+                can_download: true,
                 visible_library_ids: visible_library_ids(state, user_id).await?,
                 parental_rating_limit: None,
                 tag_visibility_policy: None,
@@ -60,11 +62,13 @@ impl UserAccessContext {
             .get("IsAdministrator")
             .and_then(Value::as_bool)
             .unwrap_or(false);
+        let can_download = policy_flag_enabled(&policy, "EnableContentDownloading");
         let visible_library_ids = visible_library_ids_with_policy(state, user_id, &policy).await?;
         let parental_rating_limit = policy_parental_rating_limit(&policy);
         let tag_visibility_policy = extract_tag_visibility_policy(&policy);
         Ok(Self {
             is_admin,
+            can_download,
             visible_library_ids,
             parental_rating_limit,
             tag_visibility_policy,

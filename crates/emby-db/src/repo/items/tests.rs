@@ -292,7 +292,7 @@ fn child_items_inherit_their_series_rating_for_parental_checks() {
 
 #[test]
 fn derived_total_from_page_skips_count_only_when_exact() {
-    use super::query::derived_total_from_page;
+    use super::derived_total_from_page;
 
     assert_eq!(derived_total_from_page(0, None, 3), Some(3));
     assert_eq!(derived_total_from_page(0, Some(50), 12), Some(12));

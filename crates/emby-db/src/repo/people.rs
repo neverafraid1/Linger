@@ -374,9 +374,10 @@ pub async fn upsert_stubs(pool: &PgPool, stubs: &[PersonStub]) -> AppResult<Vec<
             "INSERT INTO people (identity_key, name, provider_ids, image_url, search_text) ",
         );
         query.push_values(chunk, |mut row, stub| {
-            let search_text = crate::repo::search_index::person_search_text(&stub.name);
+            let trimmed_name = stub.name.trim();
+            let search_text = crate::repo::search_index::person_search_text(trimmed_name);
             row.push_bind(&stub.identity_key)
-                .push_bind(&stub.name)
+                .push_bind(trimmed_name)
                 .push_bind(&stub.provider_ids)
                 .push_bind(&stub.image_url)
                 .push_bind(search_text);
@@ -1031,7 +1032,8 @@ pub async fn complete_claimed_metadata_refresh(
     observed: &PortraitSnapshot,
     refresh: PersonMetadataRefresh<'_>,
 ) -> AppResult<()> {
-    let search_text = crate::repo::search_index::person_search_text(refresh.name);
+    let trimmed_name = refresh.name.trim();
+    let search_text = crate::repo::search_index::person_search_text(trimmed_name);
     sqlx::query(
         r#"WITH locked AS (
                SELECT id, (image_path IS NOT DISTINCT FROM $12
@@ -1061,7 +1063,7 @@ pub async fn complete_claimed_metadata_refresh(
            FROM locked WHERE people.id = locked.id"#,
     )
     .bind(&observed.identity_key)
-    .bind(refresh.name)
+    .bind(trimmed_name)
     .bind(refresh.overview)
     .bind(refresh.provider_ids)
     .bind(refresh.external_urls)

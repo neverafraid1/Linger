@@ -5,8 +5,8 @@ use emby_core::error::AppResult;
 use sqlx::PgPool;
 
 use crate::repo::{
-    can_use_bigram_index, escape_like_substring, parent_scope_sql, positional_policy_filter,
-    search_patterns,
+    can_use_bigram_index, escape_like_substring, normalize_policy_tags, parent_scope_sql,
+    positional_policy_filter, search_patterns,
 };
 
 #[derive(Debug, Clone, sqlx::FromRow)]
@@ -198,17 +198,45 @@ pub async fn find_visible_value_scoped(
         positional_policy_filter("media_items", 7, policy_tags, policy_inclusive);
     let source_sql = match kind {
         TaxonomyKind::People => trusted_sql!(
-            r#"SELECT BTRIM(credit.name), media_items.date_created
-              FROM person_credits credit
-              JOIN media_entities media_items ON media_items.id = credit.entity_id
-             WHERE media_items.library_id = ANY($1)
-               AND media_items.type = ANY($2)
-               AND ($3::text[] IS NULL OR LOWER(media_items.type) = ANY($3))
-               AND {parent_scope}
-               AND LOWER(credit.name) = LOWER(BTRIM($6))
-               AND {policy_filter}
-               AND ($10::bigint[] IS NULL OR media_items.id = ANY($10))
-             ORDER BY media_items.date_created ASC, media_items.sort_name, media_items.name, credit.sort_order
+            r#"SELECT taxonomy_name, date_created
+              FROM (
+                  (SELECT BTRIM(credit.name) AS taxonomy_name,
+                          media_items.date_created,
+                          media_items.sort_name,
+                          media_items.name,
+                          credit.sort_order
+                     FROM person_credits credit
+                     JOIN media_entities media_items ON media_items.id = credit.entity_id
+                    WHERE media_items.library_id = ANY($1)
+                      AND media_items.type = ANY($2)
+                      AND ($3::text[] IS NULL OR LOWER(media_items.type) = ANY($3))
+                      AND {parent_scope}
+                      AND LOWER(credit.name) = LOWER(BTRIM($6))
+                      AND {policy_filter}
+                      AND ($10::bigint[] IS NULL OR media_items.id = ANY($10))
+                    ORDER BY media_items.date_created ASC, media_items.sort_name, media_items.name, credit.sort_order
+                    LIMIT 1)
+                  UNION ALL
+                  (SELECT BTRIM(matched_person.name) AS taxonomy_name,
+                          media_items.date_created,
+                          media_items.sort_name,
+                          media_items.name,
+                          credit.sort_order
+                     FROM people matched_person
+                     JOIN person_credits credit ON credit.identity_key = matched_person.identity_key
+                     JOIN media_entities media_items ON media_items.id = credit.entity_id
+                    WHERE LOWER(matched_person.name) = LOWER(BTRIM($6))
+                      AND credit.library_id = ANY($1)
+                      AND media_items.library_id = ANY($1)
+                      AND media_items.type = ANY($2)
+                      AND ($3::text[] IS NULL OR LOWER(media_items.type) = ANY($3))
+                      AND {parent_scope}
+                      AND {policy_filter}
+                      AND ($10::bigint[] IS NULL OR media_items.id = ANY($10))
+                    ORDER BY media_items.date_created ASC, media_items.sort_name, media_items.name, credit.sort_order
+                    LIMIT 1)
+              ) AS matches
+             ORDER BY date_created ASC, sort_name, name, sort_order
              LIMIT 1"#
         ),
         TaxonomyKind::Genres | TaxonomyKind::Studios => {
@@ -314,6 +342,135 @@ pub async fn clear_genre_auto_primary(pool: &PgPool, id: i64) -> AppResult<()> {
     Ok(())
 }
 
+const ALL_VIDEO_ITEM_TYPES: &[&str] = &["Movie", "Series", "Season", "Episode", "Video", "Trailer"];
+
+fn covers_all_video_item_types(video_item_types: &[&str]) -> bool {
+    ALL_VIDEO_ITEM_TYPES
+        .iter()
+        .all(|required| video_item_types.contains(required))
+}
+
+/// Returns true when the people taxonomy query has no entity-level filters
+/// (item type, parent scope, parental rating, tag policy, virtual-library
+/// entity scope, or search term) and covers all video entity types.
+/// Eligible queries can stream `people` via `people_ascii_sort_name_idx` and
+/// check library visibility against `person_credits` without joining
+/// `media_entities`.
+#[allow(clippy::too_many_arguments)]
+pub fn can_use_fast_person_taxonomy(
+    video_item_types: &[&str],
+    include_item_types: Option<&[String]>,
+    parent_id: Option<i64>,
+    parental_rating_limit: Option<i32>,
+    policy_tags: Option<&[String]>,
+    scoped_entity_ids: Option<&[i64]>,
+    search: Option<&str>,
+) -> bool {
+    let has_search = search.map(str::trim).is_some_and(|value| !value.is_empty());
+    let has_tags = normalize_policy_tags(policy_tags).is_some();
+    include_item_types.is_none()
+        && parent_id.is_none()
+        && parental_rating_limit.is_none()
+        && !has_tags
+        && scoped_entity_ids.is_none()
+        && !has_search
+        && covers_all_video_item_types(video_item_types)
+}
+
+/// Indexed fast path for unfiltered, library-scoped `/Persons` pagination.
+/// Streams `people` in `people_ascii_sort_name_idx` order (forward for `ASC`,
+/// backward for `DESC`), probes `person_credits_identity_library_idx` via an
+/// Index Only Scan, and deduplicates case-insensitively while terminating as
+/// soon as `OFFSET + LIMIT` distinct names are produced.
+pub async fn list_person_page_fast(
+    pool: &PgPool,
+    visible_library_ids: &[i64],
+    descending: bool,
+    start: i64,
+    limit: i64,
+) -> AppResult<Vec<String>> {
+    let start = start.max(0);
+    let limit = limit.max(0);
+    if visible_library_ids.is_empty() || limit == 0 {
+        return Ok(Vec::new());
+    }
+    let order_dir = if descending { "DESC" } else { "ASC" };
+    let sql = trusted_sql!(
+        r#"SELECT DISTINCT ON (
+               translate(p.name, 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz') COLLATE "C"
+           ) BTRIM(p.name) AS taxonomy_name
+             FROM people p
+            WHERE BTRIM(p.name) <> ''
+              AND EXISTS (
+                  SELECT 1
+                    FROM person_credits pc
+                   WHERE pc.identity_key = p.identity_key
+                     AND pc.library_id = ANY($1)
+              )
+              AND (
+                  LOWER(p.name) COLLATE "C" = translate(p.name, 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz') COLLATE "C"
+                  OR NOT EXISTS (
+                      SELECT 1
+                        FROM people p2
+                       WHERE LOWER(p2.name) = LOWER(p.name)
+                         AND p2.identity_key <> p.identity_key
+                         AND (
+                             LOWER(p2.name) COLLATE "C" = translate(p2.name, 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz') COLLATE "C"
+                             OR p2.identity_key < p.identity_key
+                         )
+                         AND EXISTS (
+                             SELECT 1
+                               FROM person_credits pc2
+                              WHERE pc2.identity_key = p2.identity_key
+                                AND pc2.library_id = ANY($1)
+                         )
+                  )
+              )
+            ORDER BY translate(p.name, 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz') COLLATE "C" {order_dir},
+                     p.identity_key {order_dir}
+            OFFSET $2 LIMIT $3"#
+    );
+    let rows: Vec<(String,)> = sqlx::query_as(sql)
+        .bind(visible_library_ids)
+        .bind(start)
+        .bind(limit)
+        .fetch_all(pool)
+        .await?;
+    Ok(rows.into_iter().map(|(name,)| name).collect())
+}
+
+/// Fast count of distinct case-insensitive visible person names across
+/// `visible_library_ids` without joining `media_entities`.
+/// Reads the exact same canonical `people` + `EXISTS (person_credits)` source as
+/// [`list_person_page_fast`] so `TotalRecordCount` always matches paginated items
+/// even when refreshed `people.name` values differ from historical credit names.
+pub async fn count_person_taxonomy_fast(
+    pool: &PgPool,
+    visible_library_ids: &[i64],
+) -> AppResult<i64> {
+    if visible_library_ids.is_empty() {
+        return Ok(0);
+    }
+    let total: i64 = sqlx::query_scalar(
+        r#"SELECT COUNT(*)::BIGINT
+             FROM (
+                 SELECT DISTINCT LOWER(BTRIM(p.name))
+                   FROM people p
+                  WHERE BTRIM(p.name) <> ''
+                    AND EXISTS (
+                        SELECT 1
+                          FROM person_credits pc
+                         WHERE pc.identity_key = p.identity_key
+                           AND pc.library_id = ANY($1)
+                    )
+             ) AS distinct_names"#,
+    )
+    .bind(visible_library_ids)
+    .fetch_one(pool)
+    .await?;
+    Ok(total)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn list_person_page(
     pool: &PgPool,
@@ -371,6 +528,23 @@ pub async fn list_person_page_scoped(
 ) -> AppResult<Vec<(Option<String>, i64)>> {
     if visible_library_ids.is_empty() || scoped_entity_ids.is_some_and(|ids| ids.is_empty()) {
         return Ok(Vec::new());
+    }
+    if can_use_fast_person_taxonomy(
+        video_item_types,
+        include_item_types,
+        parent_id,
+        parental_rating_limit,
+        policy_tags,
+        scoped_entity_ids,
+        search,
+    ) {
+        let names =
+            list_person_page_fast(pool, visible_library_ids, descending, start, limit).await?;
+        let total = count_person_taxonomy_fast(pool, visible_library_ids).await?;
+        if names.is_empty() {
+            return Ok(vec![(None, total)]);
+        }
+        return Ok(names.into_iter().map(|name| (Some(name), total)).collect());
     }
     let parent_scope = parent_scope_sql("media_items", "$4", "$5");
     let (normalized_tags, policy_filter) =
@@ -782,4 +956,100 @@ pub async fn list_dictionary_values_scoped(
         .fetch_all(pool)
         .await?;
     Ok(rows)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ALL_VIDEO_ITEM_TYPES, can_use_fast_person_taxonomy};
+
+    #[test]
+    fn fast_person_taxonomy_eligibility_requires_unfiltered_video_scope() {
+        assert!(can_use_fast_person_taxonomy(
+            ALL_VIDEO_ITEM_TYPES,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        ));
+        // Whitespace-only search and empty policy tags are equivalent to None.
+        let empty_tags = vec!["   ".to_string()];
+        assert!(can_use_fast_person_taxonomy(
+            ALL_VIDEO_ITEM_TYPES,
+            None,
+            None,
+            None,
+            Some(&empty_tags),
+            None,
+            Some("   "),
+        ));
+
+        let movie_only = vec!["movie".to_string()];
+        let tag = vec!["kids".to_string()];
+        let entity_ids = vec![42_i64];
+        assert!(!can_use_fast_person_taxonomy(
+            &["Movie"],
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        ));
+        assert!(!can_use_fast_person_taxonomy(
+            ALL_VIDEO_ITEM_TYPES,
+            Some(&movie_only),
+            None,
+            None,
+            None,
+            None,
+            None,
+        ));
+        assert!(!can_use_fast_person_taxonomy(
+            ALL_VIDEO_ITEM_TYPES,
+            None,
+            Some(1),
+            None,
+            None,
+            None,
+            None,
+        ));
+        assert!(!can_use_fast_person_taxonomy(
+            ALL_VIDEO_ITEM_TYPES,
+            None,
+            None,
+            Some(13),
+            None,
+            None,
+            None,
+        ));
+        assert!(!can_use_fast_person_taxonomy(
+            ALL_VIDEO_ITEM_TYPES,
+            None,
+            None,
+            None,
+            Some(&tag),
+            None,
+            None,
+        ));
+        assert!(!can_use_fast_person_taxonomy(
+            ALL_VIDEO_ITEM_TYPES,
+            None,
+            None,
+            None,
+            None,
+            Some(&entity_ids),
+            None,
+        ));
+        assert!(!can_use_fast_person_taxonomy(
+            ALL_VIDEO_ITEM_TYPES,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some("tom"),
+        ));
+    }
 }

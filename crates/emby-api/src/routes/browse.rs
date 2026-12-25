@@ -3,10 +3,11 @@
 use axum::{
     Json, Router,
     extract::{Extension, Path, Query, RawQuery, State},
-    http::StatusCode,
+    http::{StatusCode, header},
     response::{IntoResponse, Response},
     routing::{get, post},
 };
+use bytes::Bytes;
 use emby_core::error::{AppError, AppResult};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -24,9 +25,10 @@ use crate::routes::access::{
     require_admin, require_item_access, require_item_row_access,
 };
 use crate::routes::items::{
-    ItemListOptions, ItemProjection, empty_items_value, favorite_filter, finalize_inline_rows,
-    find_person_record_for_user, next_up_episode_rows, next_up_global_scoped_episode_rows,
-    played_filter, project_items_with_image_options, rows_to_list_dtos_with_server_id,
+    ItemListOptions, ItemProjection, catalog_cache_key_fragment, empty_items_value,
+    favorite_filter, finalize_inline_rows, find_person_record_for_user, next_up_episode_rows,
+    next_up_global_scoped_episode_rows, played_filter, project_items_with_image_options,
+    rows_to_list_dtos_with_server_id,
 };
 use crate::state::{ApiState, SearchSortFlags};
 use emby_core::state::MediaResourceKind;
@@ -975,13 +977,10 @@ async fn get_seasons(
     apply_show_item_filters(&q, &mut query, user_id);
     let result = emby_db::repo::items::query_items(&state.db, &query).await?;
     let rows = apply_show_id_filter_pagination(result.items, &q, &id_filter);
-    let items = finalize_inline_rows(
-        &state,
-        rows,
-        user_id,
-        q.list_options(ItemProjection::ShowBrowse, true),
-    )
-    .await?;
+    let items = q
+        .list_options(ItemProjection::ShowBrowse, true)
+        .finalize_rows_with_parent_series(&state, rows, user_id, Some(&series_row))
+        .await?;
     let total = browse_total_record_count(&q, result.total_count as i32);
     Ok(Json(json!({
         "Items": items,
@@ -989,20 +988,7 @@ async fn get_seasons(
     })))
 }
 
-async fn get_episodes(
-    State(state): State<ApiState>,
-    Extension(auth): Extension<AuthenticatedUser>,
-    Path(id): Path<String>,
-    Query(q): Query<BrowseQuery>,
-) -> AppResult<impl IntoResponse> {
-    let show_target = require_show_episodes_target(&state, &id).await?;
-    let user_id = user_id_from_query(&auth, q.user_id.as_deref())?;
-    if let Some(ref item) = show_target.access_item_row {
-        require_item_row_access(&state, user_id, item).await?;
-    } else {
-        require_item_access(&state, user_id, show_target.access_item_id).await?;
-    }
-    let id_filter = show_id_filter(&q)?;
+fn episode_window_anchors(q: &BrowseQuery) -> (Option<i64>, Option<i64>) {
     let start_item_id = q
         .start_item_id
         .as_deref()
@@ -1018,45 +1004,164 @@ async fn get_episodes(
     } else {
         None
     };
-    let manual_episode_window = start_item_id.is_some() || adjacent_to_id.is_some();
-    let start_item_entity_id = match start_item_id {
-        Some(target) => emby_db::repo::items::entity_id_for_version(&state.db, target).await?,
-        None => None,
+    (start_item_id, adjacent_to_id)
+}
+
+const SHOW_EPISODES_CACHE_TTL: Duration = Duration::from_secs(60);
+const SHOW_EPISODES_LOCAL_CACHE_MAX_BYTES: usize = 512 * 1024;
+
+fn show_episodes_cache_key(
+    user_id: Uuid,
+    path_item_id: i64,
+    q: &BrowseQuery,
+    enable_pinyin_sort: bool,
+    access: &UserAccessContext,
+) -> Option<String> {
+    if q.search_term.is_some()
+        || q.parent_id
+            .as_deref()
+            .is_some_and(|value| !value.trim().is_empty())
+        || has_nonempty_csv_value(q.ids.as_deref())
+        || has_nonempty_csv_value(q.exclude_item_ids.as_deref())
+        || q.filters
+            .as_deref()
+            .is_some_and(|value| !value.trim().is_empty())
+        || q.is_played.is_some()
+        || q.is_favorite.is_some()
+        || q.has_overview.is_some()
+        || q.has_subtitles.is_some()
+        || q.is_special_season.is_some()
+    {
+        return None;
+    }
+    let (sort_by, sort_order) = show_sort_options(q);
+    let (start_item_id, adjacent_to_id) = episode_window_anchors(q);
+    let scope = catalog_cache_key_fragment(access, Some(path_item_id), false, None);
+    let key_payload = serde_json::to_vec(&json!({
+        "PathItemId": path_item_id,
+        "SeasonId": q.season_id.as_deref().map(str::trim).filter(|v| !v.is_empty()),
+        "Season": q.season.as_deref().map(str::trim).filter(|v| !v.is_empty()),
+        "SortBy": sort_by,
+        "SortOrder": sort_order,
+        "EnablePinyinSort": enable_pinyin_sort,
+        "StartIndex": q.start_index.unwrap_or(0).max(0),
+        "Limit": q.limit,
+        "Fields": q.fields.as_deref().map(str::trim).filter(|v| !v.is_empty()),
+        "EnableImages": q.enable_images,
+        "EnableImageTypes": q.enable_image_types.as_deref(),
+        "ImageTypeLimit": q.image_type_limit,
+        "EnableUserData": q.enable_user_data,
+        "EnableTotalRecordCount": q.enable_total_record_count,
+        "StartItemId": start_item_id,
+        "AdjacentTo": adjacent_to_id,
+        "CanDownload": access.can_download,
+        "Scope": scope,
+    }))
+    .ok()?;
+    Some(format!(
+        "show-episodes:{user_id}:{path_item_id}:{}",
+        hex::encode(sha2::Sha256::digest(key_payload))
+    ))
+}
+
+async fn cached_show_episodes_bytes(
+    state: &ApiState,
+    user_id: Uuid,
+    cache_key: &str,
+    cache_epoch: u64,
+) -> AppResult<Option<Bytes>> {
+    if let Some(bytes) = state.cached_item_detail_response_locally(cache_key) {
+        return Ok(Some(bytes));
+    }
+    if let Some(value) = state.cached_user_media_read_json(user_id, cache_key).await {
+        let bytes = Bytes::from(serde_json::to_vec(&value).map_err(|error| {
+            AppError::InternalError(format!("Cannot encode show episodes: {error}"))
+        })?);
+        if bytes.len() <= SHOW_EPISODES_LOCAL_CACHE_MAX_BYTES
+            && state.media_read_cache_epoch() == cache_epoch
+        {
+            state.cache_item_detail_response_locally(
+                cache_key.to_owned(),
+                bytes.clone(),
+                SHOW_EPISODES_CACHE_TTL,
+            );
+        }
+        return Ok(Some(bytes));
+    }
+    Ok(None)
+}
+
+async fn get_episodes(
+    State(state): State<ApiState>,
+    Extension(auth): Extension<AuthenticatedUser>,
+    Path(id): Path<String>,
+    Query(q): Query<BrowseQuery>,
+) -> AppResult<Response> {
+    let Some(path_item_id) = parse_media_id(&id) else {
+        return Err(requested_show_item_not_found());
     };
-    let adjacent_to_entity_id = match adjacent_to_id {
-        Some(target) => emby_db::repo::items::entity_id_for_version(&state.db, target).await?,
-        None => None,
-    };
-    let (sort_by, sort_order) = show_sort_options(&q);
-    let SearchSortFlags {
-        enable_chinese_search,
-        enable_pinyin_sort,
-    } = state.search_sort_flags().await;
+    let user_id = user_id_from_query(&auth, q.user_id.as_deref())?;
+    let cache_epoch = state.media_read_cache_epoch();
+    let sort_flags = state.search_sort_flags().await;
     let access = UserAccessContext::load(&state, user_id).await?;
-    let mut query = ItemQuery {
-        item_type: Some("Episode".into()),
-        sort_by: Some(sort_by),
-        sort_order: Some(sort_order),
-        enable_chinese_search,
-        enable_pinyin_sort,
-        ids: id_filter.ids.clone(),
-        exclude_ids: id_filter.exclude_ids.clone(),
-        start_index: if manual_episode_window {
-            0
-        } else {
-            show_id_filter_start_index(&q, &id_filter)
-        },
-        limit: if manual_episode_window {
-            None
-        } else {
-            show_id_filter_limit(&q, &id_filter)
-        },
-        skip_total_count: q.enable_total_record_count == Some(false),
-        collapse_media_versions: true,
-        ..Default::default()
+    let cache_key = show_episodes_cache_key(
+        user_id,
+        path_item_id,
+        &q,
+        sort_flags.enable_pinyin_sort,
+        &access,
+    );
+    let Some(cache_key) = cache_key else {
+        let value = compute_show_episodes(&state, user_id, &id, &q, &access, sort_flags).await?;
+        return Ok(Json(value).into_response());
     };
-    access.apply_to_item_query(&mut query);
-    apply_show_item_filters(&q, &mut query, user_id);
+    if let Some(bytes) =
+        cached_show_episodes_bytes(&state, user_id, &cache_key, cache_epoch).await?
+    {
+        return Ok(([(header::CONTENT_TYPE, "application/json")], bytes).into_response());
+    }
+    let cache_lock = state.media_read_cache_lock(cache_key.clone());
+    let _guard = cache_lock.lock().await;
+    if let Some(bytes) =
+        cached_show_episodes_bytes(&state, user_id, &cache_key, cache_epoch).await?
+    {
+        return Ok(([(header::CONTENT_TYPE, "application/json")], bytes).into_response());
+    }
+    let value = compute_show_episodes(&state, user_id, &id, &q, &access, sort_flags).await?;
+    let bytes = Bytes::from(serde_json::to_vec(&value).map_err(|error| {
+        AppError::InternalError(format!("Cannot encode show episodes: {error}"))
+    })?);
+    if state.media_read_cache_epoch() == cache_epoch {
+        state
+            .cache_user_media_read_json(user_id, &cache_key, &value, SHOW_EPISODES_CACHE_TTL)
+            .await;
+        if bytes.len() <= SHOW_EPISODES_LOCAL_CACHE_MAX_BYTES {
+            state.cache_item_detail_response_locally(
+                cache_key,
+                bytes.clone(),
+                SHOW_EPISODES_CACHE_TTL,
+            );
+        }
+    }
+    Ok(([(header::CONTENT_TYPE, "application/json")], bytes).into_response())
+}
+
+async fn compute_show_episodes(
+    state: &ApiState,
+    user_id: Uuid,
+    id: &str,
+    q: &BrowseQuery,
+    access: &UserAccessContext,
+    sort_flags: SearchSortFlags,
+) -> AppResult<Value> {
+    let mut show_target = require_show_episodes_target(state, id).await?;
+    let preloaded_series = match show_target.access_item_row.take() {
+        Some(item) => {
+            require_item_row_access(state, user_id, &item).await?;
+            item
+        }
+        None => require_item_access(state, user_id, show_target.access_item_id).await?,
+    };
     if let Some(parent_id) = q
         .parent_id
         .as_deref()
@@ -1066,14 +1171,50 @@ async fn get_episodes(
         // TvShowsService does not use it to replace the series path scope.
         validate_recommendation_parent_id(parent_id)?;
     }
+    let id_filter = show_id_filter(q)?;
+    let (start_item_id, adjacent_to_id) = episode_window_anchors(q);
+    let manual_episode_window = start_item_id.is_some() || adjacent_to_id.is_some();
+    let start_item_entity_id = match start_item_id {
+        Some(target) => emby_db::repo::items::entity_id_for_version(&state.db, target).await?,
+        None => None,
+    };
+    let adjacent_to_entity_id = match adjacent_to_id {
+        Some(target) => emby_db::repo::items::entity_id_for_version(&state.db, target).await?,
+        None => None,
+    };
+    let (sort_by, sort_order) = show_sort_options(q);
+    let mut query = ItemQuery {
+        item_type: Some("Episode".into()),
+        sort_by: Some(sort_by),
+        sort_order: Some(sort_order),
+        enable_chinese_search: sort_flags.enable_chinese_search,
+        enable_pinyin_sort: sort_flags.enable_pinyin_sort,
+        ids: id_filter.ids.clone(),
+        exclude_ids: id_filter.exclude_ids.clone(),
+        start_index: if manual_episode_window {
+            0
+        } else {
+            show_id_filter_start_index(q, &id_filter)
+        },
+        limit: if manual_episode_window {
+            None
+        } else {
+            show_id_filter_limit(q, &id_filter)
+        },
+        skip_total_count: q.enable_total_record_count == Some(false),
+        collapse_media_versions: true,
+        ..Default::default()
+    };
+    access.apply_to_item_query(&mut query);
+    apply_show_item_filters(q, &mut query, user_id);
     let requested_season_id = if let Some(season_id) = q
         .season_id
         .as_deref()
         .filter(|value| !value.trim().is_empty())
     {
         // A supplied SeasonId takes precedence over the series path and may
-        // intentionally point to a season from another show.
-        Some(require_show_season_id(&state, season_id).await?)
+        // intentionally point to a season from another accessible show.
+        Some(require_show_season_id(state, season_id, access).await?)
     } else {
         None
     };
@@ -1088,7 +1229,15 @@ async fn get_episodes(
     query.series_id = series_id;
     query.season_id = season_id;
     query.parent_index_number = parent_index_number;
-    let result = emby_db::repo::items::query_items(&state.db, &query).await?;
+
+    let list_options = q.list_options(ItemProjection::ShowBrowse, false);
+    let result = if list_options.can_use_episode_lite_projection()
+        && emby_db::repo::items::can_use_episode_browse_fast_path(&query)
+    {
+        emby_db::repo::items::query_episodes_lite(&state.db, &query).await?
+    } else {
+        emby_db::repo::items::query_items(&state.db, &query).await?
+    };
     let mut total_count = result.total_count as i32;
     let rows = if manual_episode_window {
         let mut all_rows = result.items;
@@ -1129,20 +1278,16 @@ async fn get_episodes(
             all_rows
         }
     } else {
-        apply_show_id_filter_pagination(result.items, &q, &id_filter)
+        apply_show_id_filter_pagination(result.items, q, &id_filter)
     };
-    let items = finalize_inline_rows(
-        &state,
-        rows,
-        user_id,
-        q.list_options(ItemProjection::ShowBrowse, false),
-    )
-    .await?;
-    let total = browse_total_record_count(&q, total_count);
-    Ok(Json(json!({
+    let items = list_options
+        .finalize_rows_with_parent_series(state, rows, user_id, Some(&preloaded_series))
+        .await?;
+    let total = browse_total_record_count(q, total_count);
+    Ok(json!({
         "Items": items,
         "TotalRecordCount": total
-    })))
+    }))
 }
 
 struct ShowEpisodesTarget {
@@ -1205,7 +1350,11 @@ async fn require_show_series(state: &ApiState, id: &str) -> AppResult<MediaItemR
     }
 }
 
-async fn require_show_season_id(state: &ApiState, id: &str) -> AppResult<i64> {
+async fn require_show_season_id(
+    state: &ApiState,
+    id: &str,
+    access: &UserAccessContext,
+) -> AppResult<i64> {
     if !is_well_formed_media_id(id) {
         return Err(emby_guid_format_error());
     }
@@ -1213,7 +1362,11 @@ async fn require_show_season_id(state: &ApiState, id: &str) -> AppResult<i64> {
         return Err(requested_show_item_not_found());
     };
     match emby_db::repo::items::get_by_id(&state.db, item_id).await? {
-        Some(item) if item.r#type == "Season" => Ok(item_id),
+        Some(item)
+            if item.r#type == "Season" && access.visible_library_ids.contains(&item.library_id) =>
+        {
+            Ok(item_id)
+        }
         Some(_) | None => Err(requested_show_item_not_found()),
     }
 }
@@ -2124,5 +2277,161 @@ mod tests {
         let mut empty = Vec::new();
         append_library_folder_ancestors(&mut empty, None, true, &library, "srv");
         assert!(empty.is_empty());
+    }
+
+    #[test]
+    fn episode_lite_projection_guard_blocks_omitted_jsonb_fields() {
+        let default_q = BrowseQuery {
+            fields: Some("Overview,PrimaryImageAspectRatio,ProviderIds,Path".into()),
+            ..Default::default()
+        };
+        assert!(
+            default_q
+                .list_options(ItemProjection::ShowBrowse, false)
+                .can_use_episode_lite_projection()
+        );
+        assert!(
+            BrowseQuery::default()
+                .list_options(ItemProjection::ShowBrowse, false)
+                .can_use_episode_lite_projection()
+        );
+
+        for heavy_fields in [
+            "People",
+            "MediaSources",
+            "MediaStreams",
+            "Chapters",
+            "ExternalUrls",
+            "RemoteTrailers",
+            "Genres",
+            "GenreItems",
+            "Studios",
+            "Tags",
+            "TagItems",
+            "LockedFields",
+            "Bitrate",
+            "RealFrameRate",
+            "Overview,People",
+        ] {
+            let q = BrowseQuery {
+                fields: Some(heavy_fields.into()),
+                ..Default::default()
+            };
+            assert!(
+                !q.list_options(ItemProjection::ShowBrowse, false)
+                    .can_use_episode_lite_projection(),
+                "expected lite projection disabled for Fields={heavy_fields}"
+            );
+        }
+    }
+
+    #[test]
+    fn show_episodes_cache_key_skips_high_cardinality_filters_and_tracks_all_params() {
+        let user_a = Uuid::from_u128(1);
+        let user_b = Uuid::from_u128(2);
+        let base_access = UserAccessContext {
+            is_admin: false,
+            can_download: true,
+            visible_library_ids: vec![10, 20],
+            parental_rating_limit: None,
+            tag_visibility_policy: None,
+        };
+        let base_query = BrowseQuery {
+            fields: Some("Overview,PrimaryImageAspectRatio".into()),
+            ..Default::default()
+        };
+        let base_key = show_episodes_cache_key(user_a, 67257, &base_query, false, &base_access)
+            .expect("standard browse query should be cacheable");
+
+        // Uncached high-cardinality / rare filter parameters return None.
+        type BrowseMutation = fn(&mut BrowseQuery);
+        let uncached_cases: &[(&str, BrowseMutation)] = &[
+            ("search_term", |q| q.search_term = Some("ep".into())),
+            ("parent_id", |q| q.parent_id = Some("10".into())),
+            ("ids", |q| q.ids = Some("100,101".into())),
+            ("exclude_item_ids", |q| {
+                q.exclude_item_ids = Some("100".into())
+            }),
+            ("filters", |q| q.filters = Some("IsPlayed".into())),
+            ("is_played", |q| q.is_played = Some(true)),
+            ("is_favorite", |q| q.is_favorite = Some(true)),
+            ("has_overview", |q| q.has_overview = Some(true)),
+            ("has_subtitles", |q| q.has_subtitles = Some(true)),
+            ("is_special_season", |q| q.is_special_season = Some(false)),
+        ];
+        for &(label, mutate) in uncached_cases {
+            let mut q = BrowseQuery {
+                fields: base_query.fields.clone(),
+                ..Default::default()
+            };
+            mutate(&mut q);
+            assert!(
+                show_episodes_cache_key(user_a, 67257, &q, false, &base_access).is_none(),
+                "expected cache bypass for {label}"
+            );
+        }
+
+        // Changing any output-affecting parameter produces a distinct cache key.
+        assert_ne!(
+            show_episodes_cache_key(user_b, 67257, &base_query, false, &base_access).unwrap(),
+            base_key
+        );
+        assert_ne!(
+            show_episodes_cache_key(user_a, 67258, &base_query, false, &base_access).unwrap(),
+            base_key
+        );
+        assert_ne!(
+            show_episodes_cache_key(user_a, 67257, &base_query, true, &base_access).unwrap(),
+            base_key
+        );
+        let mut rated_access = base_access.clone();
+        rated_access.parental_rating_limit = Some(8);
+        assert_ne!(
+            show_episodes_cache_key(user_a, 67257, &base_query, false, &rated_access).unwrap(),
+            base_key
+        );
+        let mut no_download_access = base_access.clone();
+        no_download_access.can_download = false;
+        assert_ne!(
+            show_episodes_cache_key(user_a, 67257, &base_query, false, &no_download_access)
+                .unwrap(),
+            base_key
+        );
+
+        let variants: &[(&str, BrowseMutation)] = &[
+            ("season_id", |q| q.season_id = Some("99".into())),
+            ("season", |q| q.season = Some("2".into())),
+            ("sort_by", |q| q.sort_by = Some("DateCreated".into())),
+            ("start_index", |q| q.start_index = Some(10)),
+            ("limit", |q| q.limit = Some(20)),
+            ("fields", |q| q.fields = Some("People".into())),
+            ("enable_images", |q| q.enable_images = Some(false)),
+            ("enable_image_types_empty", |q| {
+                q.enable_image_types = Some(String::new());
+            }),
+            ("enable_image_types_primary", |q| {
+                q.enable_image_types = Some("Primary".into());
+            }),
+            ("image_type_limit", |q| q.image_type_limit = Some(1)),
+            ("enable_user_data", |q| q.enable_user_data = Some(false)),
+            ("enable_total_record_count", |q| {
+                q.enable_total_record_count = Some(false);
+            }),
+            ("start_item_id", |q| q.start_item_id = Some("555".into())),
+            ("adjacent_to", |q| q.adjacent_to = Some("555".into())),
+        ];
+        for &(label, mutate) in variants {
+            let mut q = BrowseQuery {
+                fields: base_query.fields.clone(),
+                ..Default::default()
+            };
+            mutate(&mut q);
+            let variant_key =
+                show_episodes_cache_key(user_a, 67257, &q, false, &base_access).unwrap();
+            assert_ne!(
+                variant_key, base_key,
+                "cache key must vary when {label} changes"
+            );
+        }
     }
 }

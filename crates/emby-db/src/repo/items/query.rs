@@ -10,8 +10,8 @@ use super::{
 };
 use crate::models::MediaItemRow;
 use crate::repo::{
-    SearchPattern, can_use_bigram_index, normalize_policy_tags, push_normalized_tag_filter,
-    push_parental_rating_filter, search_patterns,
+    SearchPattern, can_use_bigram_index, can_use_catalog_search_index, normalize_policy_tags,
+    push_normalized_tag_filter, push_parental_rating_filter, search_patterns,
 };
 
 // Real Emby accepts five-digit Items pages (verified through 12,000 rows).
@@ -24,14 +24,61 @@ pub(super) fn escaped_substring_pattern(value: &str) -> String {
     crate::repo::escape_like_substring(&value.to_lowercase())
 }
 
+#[derive(sqlx::FromRow)]
+struct MediaItemRowWithCount {
+    #[sqlx(flatten)]
+    row: MediaItemRow,
+    #[sqlx(rename = "__linlang_total_count")]
+    total_count: i64,
+}
+
+fn should_use_window_total_count(q: &ItemQuery, effective_limit: Option<i64>) -> bool {
+    !q.skip_total_count
+        && effective_limit != Some(0)
+        && q.name_contains
+            .as_deref()
+            .is_some_and(|term| !term.trim().is_empty())
+}
+
+fn push_indexed_search_branch_predicate(
+    qb: &mut QueryBuilder<Postgres>,
+    search: &SearchPattern,
+    catalog_only: bool,
+) {
+    qb.push("SELECT search_entity.id FROM media_entities search_entity WHERE ");
+    // Keep the partial catalog GIN predicate visible in every branch.
+    if catalog_only {
+        qb.push(
+            "search_entity.type IN ('Movie', 'Series') \
+             AND search_entity.primary_version_id IS NOT NULL AND ",
+        );
+    }
+    let index_fn = if search.has_bigrams() {
+        "linlang_search_bigrams"
+    } else {
+        "linlang_search_cjk_unigrams"
+    };
+    qb.push("search_entity.search_text <> '' AND ")
+        .push(index_fn)
+        .push("(search_entity.search_text) @> ")
+        .push(index_fn)
+        .push("(")
+        .push_bind(&search.term)
+        .push(") AND ");
+}
+
 fn push_item_search_filter(
     qb: &mut QueryBuilder<Postgres>,
     patterns: &[SearchPattern],
     entity_fast_path: bool,
     catalog_only: bool,
 ) {
-    let use_bigram_index = can_use_bigram_index(patterns);
-    let alias = if use_bigram_index {
+    let use_search_index = if catalog_only {
+        can_use_catalog_search_index(patterns)
+    } else {
+        can_use_bigram_index(patterns)
+    };
+    let alias = if use_search_index {
         qb.push(if entity_fast_path {
             " AND media_items.id IN ("
         } else {
@@ -50,23 +97,10 @@ fn push_item_search_filter(
 
     for (index, search) in patterns.iter().enumerate() {
         if index > 0 {
-            qb.push(if use_bigram_index { " UNION " } else { " OR " });
+            qb.push(if use_search_index { " UNION " } else { " OR " });
         }
-        if use_bigram_index {
-            qb.push("SELECT search_entity.id FROM media_entities search_entity WHERE ");
-            // Keep the partial catalog GIN predicate visible in every branch.
-            if catalog_only {
-                qb.push(
-                    "search_entity.type IN ('Movie', 'Series') \
-                     AND search_entity.primary_version_id IS NOT NULL AND ",
-                );
-            }
-            qb.push(
-                "search_entity.search_text <> '' \
-                 AND linlang_search_bigrams(search_entity.search_text) @> linlang_search_bigrams(",
-            )
-            .push_bind(&search.term)
-            .push(") AND ");
+        if use_search_index {
+            push_indexed_search_branch_predicate(qb, search, catalog_only);
         }
         if search.raw {
             qb.push("LOWER(")
@@ -77,7 +111,7 @@ fn push_item_search_filter(
         }
         qb.push_bind(&search.pattern).push(" ESCAPE '\\'");
     }
-    qb.push(if use_bigram_index { ")" } else { "))" });
+    qb.push(if use_search_index { ")" } else { "))" });
 }
 
 pub(super) fn effective_item_query_limit(query: &ItemQuery) -> Option<i64> {
@@ -906,7 +940,11 @@ async fn execute_item_query(
     let name_patterns: Option<Vec<_>> = q.name_contains.as_deref().map(|term| {
         search_patterns(term, q.enable_chinese_search, escaped_substring_pattern).collect()
     });
-    let page_before_projection = entity_fast_path || collapse_version_groups;
+    let effective_limit = effective_item_query_limit(q);
+    let use_window_total_count = should_use_window_total_count(q, effective_limit);
+    let page_before_projection = entity_fast_path
+        || collapse_version_groups
+        || (use_window_total_count && !use_virtual_pool_cte);
     let sort_user_id = (sort_spec.needs_user_data() && !entity_fast_path)
         .then_some(q.user_id)
         .flatten();
@@ -1461,11 +1499,6 @@ async fn execute_item_query(
 
     let primary_dir = sort_spec.primary_direction.sql();
     let start_index = q.start_index.max(0);
-    // A missing Limit in an Emby list request means the caller did not ask
-    // for pagination.  Do not silently turn that into a 50-item page: doing
-    // so breaks episode queues and makes TotalRecordCount disagree with the
-    // returned list.  Explicit limits remain bounded at the public API cap.
-    let effective_limit = effective_item_query_limit(q);
 
     if targets_only {
         if let Some(vr) = q.virtual_rule.as_ref().filter(|_| use_virtual_pool_cte) {
@@ -1556,16 +1589,27 @@ async fn execute_item_query(
         return Ok(ItemQueryExecution::Targets(pairs));
     }
 
+    let window_total_col = if use_window_total_count {
+        ", COUNT(*) OVER()::BIGINT AS __linlang_total_count"
+    } else {
+        ""
+    };
+    let page_window_total_col = if use_window_total_count {
+        ", page.__linlang_total_count"
+    } else {
+        ""
+    };
+
     // Count-only queries (`limit == Some(0)`) skip constructing and executing
     // the full data-fetch CTE and wide JSONB projection altogether.
-    let rows = if effective_limit == Some(0) {
+    let (rows, window_total_count) = if effective_limit == Some(0) {
         if q.skip_total_count {
             return Ok(ItemQueryExecution::Rows(PagedResult {
                 items: Vec::new(),
                 total_count: 0,
             }));
         }
-        Vec::new()
+        (Vec::new(), None)
     } else {
         let mut select_qb: QueryBuilder<Postgres> =
             if let Some(vr) = q.virtual_rule.as_ref().filter(|_| use_virtual_pool_cte) {
@@ -1586,14 +1630,14 @@ async fn execute_item_query(
                     "WITH page AS (\
                      SELECT media_items.id AS _selected_entity_id, \
                             media_items.primary_version_id AS _selected_version_id\
-                            {projected_sort_cols} \
+                            {projected_sort_cols}{window_total_col} \
                      FROM media_entities media_items \
                      WHERE media_items.primary_version_id IS NOT NULL"
                 ))
-            } else if page_before_projection {
+            } else if collapse_version_groups {
                 QueryBuilder::new(format!(
                     "WITH page AS (\
-                     SELECT * FROM (\
+                     SELECT *{window_total_col} FROM (\
                          SELECT DISTINCT ON (_version_group) * \
                          FROM (\
                              SELECT version.id AS _selected_version_id, \
@@ -1602,9 +1646,19 @@ async fn execute_item_query(
                                     {projected_sort_cols} \
                              FROM {MEDIA_ITEM_FROM}{collection_join}"
                 ))
+            } else if page_before_projection {
+                // Narrow uncollapsed windowed search CTE: compute COUNT(*) OVER()
+                // and slice OFFSET/LIMIT on IDs + sort keys before fetching wide
+                // SELECT_COLS JSONB columns for only the returned page.
+                QueryBuilder::new(format!(
+                    "WITH page AS (\
+                     SELECT version.id AS _selected_version_id\
+                            {projected_sort_cols}{window_total_col} \
+                     FROM {MEDIA_ITEM_FROM}{collection_join}"
+                ))
             } else {
                 QueryBuilder::new(format!(
-                    "SELECT {SELECT_COLS} FROM {MEDIA_ITEM_FROM}{collection_join}"
+                    "SELECT {SELECT_COLS}{window_total_col} FROM {MEDIA_ITEM_FROM}{collection_join}"
                 ))
             };
         if !entity_fast_path {
@@ -1658,14 +1712,16 @@ async fn execute_item_query(
             if let Some(cap) = vr.max_pool_items {
                 select_qb.push(" LIMIT ").push_bind(cap.max(0));
             }
-            select_qb.push("), page AS (SELECT * FROM bounded_pool ORDER BY ");
+            select_qb.push(format!(
+                "), page AS (SELECT *{window_total_col} FROM bounded_pool ORDER BY "
+            ));
             select_qb.push(&final_order);
             select_qb.push(" OFFSET ").push_bind(start_index);
             if let Some(limit) = effective_limit {
                 select_qb.push(" LIMIT ").push_bind(limit);
             }
             select_qb.push(format!(
-                ") SELECT {SELECT_COLS} \
+                ") SELECT {SELECT_COLS}{page_window_total_col} \
                    FROM page \
                    JOIN media_versions version ON version.id = page._selected_version_id \
                    JOIN media_entities media_items ON media_items.id = version.entity_id \
@@ -1689,7 +1745,7 @@ async fn execute_item_query(
             let use_projected_sort_aliases = collapse_version_groups && !entity_fast_path;
             let stable_id_col = if entity_fast_path {
                 "media_items.id"
-            } else if page_before_projection {
+            } else if collapse_version_groups {
                 "_selected_version_id"
             } else {
                 "version.id"
@@ -1738,7 +1794,7 @@ async fn execute_item_query(
                     "JOIN media_entities media_items ON media_items.id = version.entity_id"
                 };
                 select_qb.push(format!(
-                    ") SELECT {SELECT_COLS} \
+                    ") SELECT {SELECT_COLS}{page_window_total_col} \
                        FROM page \
                        JOIN media_versions version ON version.id = page._selected_version_id \
                        {entity_join}"
@@ -1761,14 +1817,32 @@ async fn execute_item_query(
             }
         }
 
-        select_qb
-            .build_query_as::<MediaItemRow>()
-            .fetch_all(pool)
-            .await
-            .map_err(AppError::DatabaseError)?
+        if use_window_total_count {
+            let rows_with_count = select_qb
+                .build_query_as::<MediaItemRowWithCount>()
+                .fetch_all(pool)
+                .await
+                .map_err(AppError::DatabaseError)?;
+            let total = rows_with_count.first().map(|entry| entry.total_count);
+            let rows = rows_with_count.into_iter().map(|entry| entry.row).collect();
+            (rows, total)
+        } else {
+            let rows = select_qb
+                .build_query_as::<MediaItemRow>()
+                .fetch_all(pool)
+                .await
+                .map_err(AppError::DatabaseError)?;
+            (rows, None)
+        }
     };
 
     let mut total_count = if q.skip_total_count {
+        0
+    } else if let Some(total) = window_total_count {
+        total
+    } else if use_window_total_count && start_index == 0 {
+        // Windowed search on page 0 returned no rows, so no items matched.
+        // Paging past the end (`start_index > 0`) still falls back to COUNT(*).
         0
     } else if let Some(derived) = derived_total_from_page(start_index, effective_limit, rows.len())
     {
@@ -1836,30 +1910,7 @@ async fn execute_item_query(
     }))
 }
 
-/// Returns the exact total record count directly from the fetched page whenever
-/// no additional rows can exist beyond what was already returned (unpaged
-/// queries starting at 0, or partial pages strictly smaller than `LIMIT`).
-pub(super) fn derived_total_from_page(
-    start_index: i64,
-    effective_limit: Option<i64>,
-    row_count: usize,
-) -> Option<i64> {
-    let count = i64::try_from(row_count).ok()?;
-    if start_index == 0 {
-        match effective_limit {
-            None => Some(count),
-            Some(limit) if count < limit => Some(count),
-            Some(_) => None,
-        }
-    } else if count > 0
-        && let Some(limit) = effective_limit
-        && count < limit
-    {
-        start_index.checked_add(count)
-    } else {
-        None
-    }
-}
+use super::derived_total_from_page;
 
 pub(super) fn item_query_can_include_series(query: &ItemQuery) -> bool {
     if let Some(item_types) = query.item_types.as_deref() {
@@ -2037,4 +2088,75 @@ async fn count_compact_library_items(
     .fetch_one(pool)
     .await?;
     Ok(count.filter(|total| *total >= min_expected))
+}
+
+#[cfg(test)]
+mod unit_tests {
+    use super::*;
+
+    #[test]
+    fn window_total_count_targets_non_empty_search_queries_only() {
+        let mut query = ItemQuery::default();
+        assert!(!should_use_window_total_count(&query, Some(30)));
+
+        query.name_contains = Some("   ".into());
+        assert!(!should_use_window_total_count(&query, Some(30)));
+
+        query.name_contains = Some("猫".into());
+        assert!(should_use_window_total_count(&query, Some(30)));
+        assert!(should_use_window_total_count(&query, None));
+        assert!(!should_use_window_total_count(&query, Some(0)));
+
+        query.skip_total_count = true;
+        assert!(!should_use_window_total_count(&query, Some(30)));
+    }
+
+    #[test]
+    fn push_item_search_filter_routes_catalog_cjk_unigrams_to_partial_gin() {
+        let render = |term: &str, chinese: bool, catalog_only: bool| {
+            let patterns: Vec<_> =
+                search_patterns(term, chinese, escaped_substring_pattern).collect();
+            let mut qb =
+                QueryBuilder::<Postgres>::new("SELECT 1 FROM media_entities media_items WHERE 1=1");
+            push_item_search_filter(&mut qb, &patterns, true, catalog_only);
+            qb.sql().as_str().to_owned()
+        };
+
+        let cat_cjk = render("猫", true, true);
+        assert!(cat_cjk.contains("search_entity.type IN ('Movie', 'Series')"));
+        assert!(cat_cjk.contains(
+            "linlang_search_cjk_unigrams(search_entity.search_text) \
+             @> linlang_search_cjk_unigrams("
+        ));
+        assert!(!cat_cjk.contains("linlang_search_bigrams("));
+
+        let cat_trad = render("貓", true, true);
+        assert_eq!(cat_trad.matches("linlang_search_cjk_unigrams(").count(), 4);
+        assert!(cat_trad.contains(" UNION "));
+
+        let cat_mixed = render("猫.", true, true);
+        assert_eq!(cat_mixed.matches("linlang_search_bigrams(").count(), 2);
+        assert_eq!(cat_mixed.matches("linlang_search_cjk_unigrams(").count(), 2);
+
+        let cat_bigram = render("蝙蝠侠", true, true);
+        assert_eq!(cat_bigram.matches("linlang_search_bigrams(").count(), 2);
+        assert!(!cat_bigram.contains("linlang_search_cjk_unigrams("));
+
+        let non_cat_cjk = render("猫", true, false);
+        assert!(!non_cat_cjk.contains("linlang_search_cjk_unigrams("));
+        assert!(!non_cat_cjk.contains("search_entity"));
+
+        for short_ascii in ["a", "1"] {
+            let sql = render(short_ascii, true, true);
+            assert!(
+                !sql.contains("linlang_search_cjk_unigrams("),
+                "{short_ascii}: {sql}"
+            );
+            assert!(
+                !sql.contains("linlang_search_bigrams("),
+                "{short_ascii}: {sql}"
+            );
+            assert!(!sql.contains("search_entity"), "{short_ascii}: {sql}");
+        }
+    }
 }

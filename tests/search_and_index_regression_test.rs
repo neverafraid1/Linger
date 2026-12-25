@@ -619,21 +619,23 @@ async fn test_pg18_short_search_across_repositories() {
     values.sort_unstable();
     assert_eq!(values, vec!["D", "D.", "X", "谍影", "龍", "龙"]);
 
-    for (term, chinese, expected, indexed_branches) in [
-        ("d", true, vec!["D", "D.", "谍影"], 0_usize),
-        ("d.", true, vec!["D", "D.", "谍影"], 0),
-        ("Ｄ.", true, vec!["D", "D.", "谍影"], 0),
-        ("龙", true, vec!["龍", "龙"], 0),
-        ("d", false, vec!["D", "D."], 0),
-        ("d.", false, vec!["D."], 1),
-        ("龙", false, vec!["龙"], 0),
-        ("谍影", true, vec!["谍影"], 1),
-        ("谍.影", true, vec!["谍影"], 2),
+    for (term, chinese, expected, bigram_branches, catalog_unigram_branches) in [
+        ("d", true, vec!["D", "D.", "谍影"], 0_usize, 0_usize),
+        ("d.", true, vec!["D", "D.", "谍影"], 0, 0),
+        ("Ｄ.", true, vec!["D", "D.", "谍影"], 0, 0),
+        ("龙", true, vec!["龍", "龙"], 0, 1),
+        ("龍", true, vec!["龍", "龙"], 0, 2),
+        ("d", false, vec!["D", "D."], 0, 0),
+        ("d.", false, vec!["D."], 1, 0),
+        ("龙", false, vec!["龙"], 0, 1),
+        ("龍", false, vec!["龍"], 0, 1),
+        ("谍影", true, vec!["谍影"], 1, 0),
+        ("谍.影", true, vec!["谍影"], 2, 0),
     ] {
         let case = format!("term={term:?} chinese={chinese}");
         clear_search_statements(&pool).await;
 
-        // A full page also exercises the separate count query.
+        // A full page verifies single-pass COUNT(*) OVER() (no second COUNT(*) query).
         let query = catalog_search_query(library_id, term, chinese, expected.len() as i64);
         let page = items::query_items(&pool, &query).await.unwrap();
         assert_eq!(page.total_count, expected.len() as i64, "items {case}");
@@ -710,24 +712,46 @@ async fn test_pg18_short_search_across_repositories() {
         .fetch_all(&pool)
         .await
         .unwrap();
-        assert_eq!(statements.len(), 5, "{case}: {statements:#?}");
+        assert_eq!(statements.len(), 4, "{case}: {statements:#?}");
+        let mut items_sql_count = 0_usize;
         for sql in statements {
+            let is_items_sql = sql.contains("media_items.primary_version_id");
             // Each indexed branch calls the function on both the column and the term.
             assert_eq!(
                 sql.matches("linlang_search_bigrams(").count(),
-                2 * indexed_branches,
+                2 * bigram_branches,
                 "{case}: {sql}"
             );
-            if indexed_branches == 0 {
-                assert!(!sql.contains("search_entity"), "{case}: {sql}");
-                if sql.contains("media_items.primary_version_id") {
+            if is_items_sql {
+                items_sql_count += 1;
+                assert!(
+                    sql.contains("COUNT(*) OVER()::BIGINT AS __linlang_total_count"),
+                    "{case}: expected single-pass windowed count: {sql}"
+                );
+                assert_eq!(
+                    sql.matches("linlang_search_cjk_unigrams(").count(),
+                    2 * catalog_unigram_branches,
+                    "{case}: {sql}"
+                );
+                if bigram_branches == 0 && catalog_unigram_branches == 0 {
+                    assert!(!sql.contains("search_entity"), "{case}: {sql}");
                     assert!(
                         sql.contains("media_items.search_text <> ''"),
                         "{case}: {sql}"
                     );
+                } else {
+                    assert!(sql.contains("search_entity"), "{case}: {sql}");
                 }
+            } else {
+                assert_eq!(
+                    sql.matches("linlang_search_cjk_unigrams(").count(),
+                    0,
+                    "{case}: {sql}"
+                );
+                assert!(!sql.contains("search_entity"), "{case}: {sql}");
             }
         }
+        assert_eq!(items_sql_count, 1, "{case}");
     }
 }
 
@@ -1699,4 +1723,583 @@ async fn test_pg18_core_home_and_credits_explain_plans() {
     assert!(!leftovers, "rollback left rows for {prefix}");
     })
     .await;
+}
+
+fn collect_explain_json_nodes_and_indexes(plan: &serde_json::Value) -> (Vec<String>, Vec<String>) {
+    let mut node_types = Vec::new();
+    let mut used_indexes = Vec::new();
+    let mut pending = vec![&plan[0]["Plan"]];
+    while let Some(node) = pending.pop() {
+        if let Some(node_type) = node["Node Type"].as_str() {
+            node_types.push(node_type.to_string());
+        }
+        if let Some(index) = node["Index Name"].as_str()
+            && node["Actual Loops"].as_f64().is_some_and(|n| n > 0.0)
+        {
+            used_indexes.push(index.to_string());
+        }
+        if let Some(children) = node["Plans"].as_array() {
+            pending.extend(children.iter());
+        }
+    }
+    (node_types, used_indexes)
+}
+
+#[tokio::test]
+#[ignore]
+async fn test_pg18_catalog_cjk_unigram_index_and_single_pass_count() {
+    with_isolated_planner_db(|pool, capture| async move {
+        let suffix = Uuid::new_v4().simple().to_string();
+
+        // 1. Verify schema index & SQL unigram extractor directly.
+        let unigram_idx_def: String = sqlx::query_scalar(
+            "SELECT indexdef FROM pg_indexes
+             WHERE schemaname = 'public'
+               AND indexname = 'media_entities_catalog_cjk_unigram_idx'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert!(
+            unigram_idx_def.contains("USING gin")
+                && unigram_idx_def.contains("linlang_search_cjk_unigrams(search_text)"),
+            "unexpected unigram indexdef: {unigram_idx_def}"
+        );
+
+        for (input, expected) in [
+            ("abc123猫龙猫!@#", vec!["猫", "龙"]),
+            (
+                "\u{3400}\u{F900}\u{20000}a1",
+                vec!["\u{3400}", "\u{F900}", "\u{20000}"],
+            ),
+            ("", vec![]),
+            ("hello 123 あが。", vec![]),
+        ] {
+            let mut got: Vec<String> =
+                sqlx::query_scalar("SELECT linlang_search_cjk_unigrams($1)")
+                    .bind(input)
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap();
+            got.sort_unstable();
+            let mut exp: Vec<String> = expected.into_iter().map(str::to_string).collect();
+            exp.sort_unstable();
+            assert_eq!(got, exp, "linlang_search_cjk_unigrams({input:?})");
+        }
+
+        // 2. Seed catalog Movies/Series + a non-catalog Episode + 4,000 filler Movies.
+        let movies_lib = emby_db::repo::libraries::insert(
+            &pool,
+            &format!("CjkUnigramMovies_{suffix}"),
+            "movies",
+            &json!([format!("/tmp/cjk_movies_{suffix}")]),
+            &json!({}),
+        )
+        .await
+        .unwrap();
+        let tv_lib = emby_db::repo::libraries::insert(
+            &pool,
+            &format!("CjkUnigramTv_{suffix}"),
+            "tvshows",
+            &json!([format!("/tmp/cjk_tv_{suffix}")]),
+            &json!({}),
+        )
+        .await
+        .unwrap();
+
+        for (title, fname) in [
+            ("猫和老鼠", "tom_jerry.mkv"),
+            ("黑貓警長", "black_cat.mkv"),
+            ("蝙蝠侠：黑暗骑士", "batman.mkv"),
+        ] {
+            items::insert(
+                &pool,
+                &movie_insert(
+                    movies_lib,
+                    title,
+                    format!("/tmp/cjk_movies_{suffix}/{fname}"),
+                    json!([]),
+                    json!([]),
+                ),
+            )
+            .await
+            .unwrap();
+        }
+
+        items::insert(
+            &pool,
+            &MediaItemInsert {
+                name: "龙猫".to_string(),
+                sort_name: Some("龙猫".to_string()),
+                item_type: "Series".to_string(),
+                is_folder: true,
+                is_synthetic: true,
+                path: None,
+                library_id: tv_lib,
+                ..MediaItemInsert::empty_json_defaults()
+            },
+        )
+        .await
+        .unwrap();
+        let ordinary_show_id = items::insert(
+            &pool,
+            &MediaItemInsert {
+                name: "Ordinary Show".to_string(),
+                sort_name: Some("ordinary show".to_string()),
+                item_type: "Series".to_string(),
+                is_folder: true,
+                is_synthetic: true,
+                path: None,
+                library_id: tv_lib,
+                ..MediaItemInsert::empty_json_defaults()
+            },
+        )
+        .await
+        .unwrap();
+        items::insert(
+            &pool,
+            &MediaItemInsert {
+                name: "猫之日".to_string(),
+                sort_name: Some("猫之日".to_string()),
+                item_type: "Episode".to_string(),
+                parent_id: Some(ordinary_show_id),
+                series_id: Some(ordinary_show_id),
+                path: Some(format!("/tmp/cjk_tv_{suffix}/ep_cat.mkv")),
+                library_id: tv_lib,
+                container: Some("mkv".to_string()),
+                ..MediaItemInsert::empty_json_defaults()
+            },
+        )
+        .await
+        .unwrap();
+
+        let mut tx = pool.begin().await.unwrap();
+        sqlx::query(
+            r#"INSERT INTO media_entities (library_id, name, sort_name, type, is_folder, search_text)
+               SELECT $1,
+                      'Filler ' || chr(21000 + (i % 500)) || chr(22000 + ((i * 7) % 500)) || ' ' || i,
+                      'filler ' || i,
+                      'Movie',
+                      FALSE,
+                      'filler ' || chr(21000 + (i % 500)) || chr(22000 + ((i * 7) % 500)) || ' ' || i
+               FROM generate_series(1, 4000) AS g(i)"#,
+        )
+        .bind(movies_lib)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        add_plan_versions(&mut tx, &[movies_lib]).await;
+        tx.commit().await.unwrap();
+
+        sqlx::query("ANALYZE media_entities, media_presentations, media_versions")
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let visible_libs = vec![movies_lib, tv_lib];
+        let expected_cat_titles = sorted_names(
+            ["猫和老鼠", "龙猫", "黑貓警長"]
+                .into_iter()
+                .map(str::to_string),
+        );
+        let cat_query = |term: &str, chinese: bool, start_index: i64, limit: i64| ItemQuery {
+            library_ids: Some(visible_libs.clone()),
+            item_types: Some(vec!["Movie".into(), "Series".into()]),
+            name_contains: Some(term.into()),
+            enable_chinese_search: chinese,
+            collapse_media_versions: true,
+            start_index,
+            limit: Some(limit),
+            ..Default::default()
+        };
+        let capture_statements = |pool: sqlx::PgPool| async move {
+            sqlx::query_scalar::<_, String>(
+                "SELECT statement FROM pg_prepared_statements
+                 WHERE statement LIKE '%media_entities%'
+                   AND statement NOT LIKE '%pg_prepared_statements%'",
+            )
+            .fetch_all(&pool)
+            .await
+            .unwrap()
+        };
+
+        // 3. SearchTerm=猫 page 1 (StartIndex=0, Limit=1): hits CJK unigram GIN + single-pass COUNT(*) OVER().
+        clear_search_statements(&capture).await;
+        let p1 = items::query_items(&capture, &cat_query("猫", true, 0, 1))
+            .await
+            .unwrap();
+        assert_eq!(p1.total_count, 3);
+        assert_eq!(p1.items.len(), 1);
+        let stmts = capture_statements(capture.clone()).await;
+        assert_eq!(
+            stmts.len(),
+            1,
+            "expected 1 single-pass statement: {stmts:#?}"
+        );
+        assert!(
+            stmts[0].contains("COUNT(*) OVER()::BIGINT AS __linlang_total_count"),
+            "missing windowed count: {}",
+            stmts[0]
+        );
+        let cat_plan: serde_json::Value = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "EXPLAIN (ANALYZE, FORMAT JSON) {}",
+            stmts[0]
+        )))
+        .bind(&visible_libs)
+        .bind("猫")
+        .bind("%猫%")
+        .bind(0_i64)
+        .bind(1_i64)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let (nodes, indexes) = collect_explain_json_nodes_and_indexes(&cat_plan);
+        assert!(
+            indexes
+                .iter()
+                .any(|idx| idx == "media_entities_catalog_cjk_unigram_idx"),
+            "expected media_entities_catalog_cjk_unigram_idx for SearchTerm=猫, got indexes={indexes:?}\n{cat_plan:#}"
+        );
+        assert!(
+            nodes.iter().any(|n| n == "WindowAgg"),
+            "expected WindowAgg for single-pass COUNT(*) OVER(), got nodes={nodes:?}\n{cat_plan:#}"
+        );
+
+        // 4. SearchTerm=猫 page 2 (StartIndex=1, Limit=1) and page 3 (StartIndex=2, Limit=1).
+        clear_search_statements(&capture).await;
+        let p2 = items::query_items(&capture, &cat_query("猫", true, 1, 1))
+            .await
+            .unwrap();
+        assert_eq!(p2.total_count, 3);
+        assert_eq!(p2.items.len(), 1);
+        assert_ne!(p2.items[0].id, p1.items[0].id);
+        assert_eq!(capture_statements(capture.clone()).await.len(), 1);
+
+        let p3 = items::query_items(&capture, &cat_query("猫", true, 2, 1))
+            .await
+            .unwrap();
+        assert_eq!(p3.total_count, 3);
+        assert_eq!(p3.items.len(), 1);
+        let paged_names = sorted_names(
+            [
+                p1.items[0].name.clone(),
+                p2.items[0].name.clone(),
+                p3.items[0].name.clone(),
+            ]
+            .into_iter(),
+        );
+        assert_eq!(paged_names, expected_cat_titles);
+
+        // 5. Empty past-end page (StartIndex=100, Limit=10) still reports exact TotalRecordCount = 3.
+        let past_end = items::query_items(&capture, &cat_query("猫", true, 100, 10))
+            .await
+            .unwrap();
+        assert!(past_end.items.is_empty());
+        assert_eq!(past_end.total_count, 3);
+
+        // 6. Empty page 1 (StartIndex=0, Limit=10) returns 0 without a second COUNT(*) query.
+        clear_search_statements(&capture).await;
+        let miss = items::query_items(&capture, &cat_query("不存在的电影", true, 0, 10))
+            .await
+            .unwrap();
+        assert!(miss.items.is_empty());
+        assert_eq!(miss.total_count, 0);
+        assert_eq!(capture_statements(capture.clone()).await.len(), 1);
+
+        // 7. Multi-char SearchTerm=蝙蝠侠 still hits catalog bigram GIN + single-pass WindowAgg.
+        clear_search_statements(&capture).await;
+        let batman = items::query_items(&capture, &cat_query("蝙蝠侠", true, 0, 10))
+            .await
+            .unwrap();
+        assert_eq!(batman.total_count, 1);
+        assert_eq!(batman.items.len(), 1);
+        assert_eq!(batman.items[0].name, "蝙蝠侠：黑暗骑士");
+        let stmts = capture_statements(capture.clone()).await;
+        assert_eq!(stmts.len(), 1, "expected 1 statement for 蝙蝠侠: {stmts:#?}");
+        let batman_plan: serde_json::Value = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "EXPLAIN (ANALYZE, FORMAT JSON) {}",
+            stmts[0]
+        )))
+        .bind(&visible_libs)
+        .bind("蝙蝠侠")
+        .bind("%蝙蝠侠%")
+        .bind(0_i64)
+        .bind(10_i64)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let (nodes, indexes) = collect_explain_json_nodes_and_indexes(&batman_plan);
+        assert!(
+            indexes
+                .iter()
+                .any(|idx| idx == "media_entities_catalog_chinese_search_bigram_idx"),
+            "expected media_entities_catalog_chinese_search_bigram_idx for SearchTerm=蝙蝠侠, got indexes={indexes:?}\n{batman_plan:#}"
+        );
+        assert!(
+            nodes.iter().any(|n| n == "WindowAgg"),
+            "expected WindowAgg for 蝙蝠侠, got nodes={nodes:?}\n{batman_plan:#}"
+        );
+
+        // 8. Traditional Chinese single-char SearchTerm=貓 finds simplified 猫 titles and uses unigram GIN.
+        clear_search_statements(&capture).await;
+        let trad = items::query_items(&capture, &cat_query("貓", true, 0, 10))
+            .await
+            .unwrap();
+        assert_eq!(trad.total_count, 3);
+        assert_eq!(
+            sorted_names(trad.items.into_iter().map(|r| r.name)),
+            expected_cat_titles
+        );
+        let stmts = capture_statements(capture.clone()).await;
+        assert_eq!(stmts.len(), 1, "expected 1 statement for 貓: {stmts:#?}");
+        let trad_plan: serde_json::Value = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "EXPLAIN (ANALYZE, FORMAT JSON) {}",
+            stmts[0]
+        )))
+        .bind(&visible_libs)
+        .bind("猫")
+        .bind("%猫%")
+        .bind("貓")
+        .bind("%貓%")
+        .bind(0_i64)
+        .bind(10_i64)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let (nodes, indexes) = collect_explain_json_nodes_and_indexes(&trad_plan);
+        assert!(
+            indexes
+                .iter()
+                .any(|idx| idx == "media_entities_catalog_cjk_unigram_idx"),
+            "expected media_entities_catalog_cjk_unigram_idx for SearchTerm=貓, got indexes={indexes:?}\n{trad_plan:#}"
+        );
+        assert!(
+            nodes.iter().any(|n| n == "WindowAgg"),
+            "expected WindowAgg for 貓, got nodes={nodes:?}\n{trad_plan:#}"
+        );
+
+        // Strict enable_chinese_search=false parity on single-char CJK.
+        let trad_strict = items::query_items(&capture, &cat_query("貓", false, 0, 10))
+            .await
+            .unwrap();
+        assert_eq!(trad_strict.total_count, 1);
+        assert_eq!(
+            sorted_names(trad_strict.items.into_iter().map(|r| r.name)),
+            vec!["黑貓警長"]
+        );
+        let simp_strict = items::query_items(&capture, &cat_query("猫", false, 0, 10))
+            .await
+            .unwrap();
+        assert_eq!(simp_strict.total_count, 2);
+        assert_eq!(
+            sorted_names(simp_strict.items.into_iter().map(|r| r.name)),
+            sorted_names(["猫和老鼠", "龙猫"].into_iter().map(str::to_string))
+        );
+
+        // 9. Single-char Latin stays off the CJK/bigram GIN path.
+        clear_search_statements(&capture).await;
+        let _ = items::query_items(&capture, &cat_query("a", true, 0, 10))
+            .await
+            .unwrap();
+        let stmts = capture_statements(capture.clone()).await;
+        assert_eq!(stmts.len(), 1);
+        assert!(!stmts[0].contains("linlang_search_cjk_unigrams("));
+        assert!(!stmts[0].contains("linlang_search_bigrams("));
+
+        // 10. Non-fast-path DISTINCT ON (global search including Episode) and uncollapsed shapes
+        //     also compute exact single-pass totals and handle past-end pagination.
+        clear_search_statements(&capture).await;
+        let global_p1 = items::query_items(
+            &capture,
+            &ItemQuery {
+                library_ids: Some(visible_libs.clone()),
+                name_contains: Some("猫".into()),
+                enable_chinese_search: true,
+                collapse_media_versions: true,
+                start_index: 0,
+                limit: Some(1),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(global_p1.items.len(), 1);
+        assert_eq!(global_p1.total_count, 4);
+        assert_eq!(capture_statements(capture.clone()).await.len(), 1);
+        let global_past_end = items::query_items(
+            &capture,
+            &ItemQuery {
+                library_ids: Some(visible_libs.clone()),
+                name_contains: Some("猫".into()),
+                enable_chinese_search: true,
+                collapse_media_versions: true,
+                start_index: 100,
+                limit: Some(10),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert!(global_past_end.items.is_empty());
+        assert_eq!(global_past_end.total_count, 4);
+
+        clear_search_statements(&capture).await;
+        let raw_p1 = items::query_items(
+            &capture,
+            &ItemQuery {
+                library_ids: Some(vec![movies_lib]),
+                item_type: Some("Movie".into()),
+                name_contains: Some("猫".into()),
+                enable_chinese_search: true,
+                collapse_media_versions: false,
+                start_index: 0,
+                limit: Some(1),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(raw_p1.items.len(), 1);
+        assert_eq!(raw_p1.total_count, 2);
+        assert_eq!(capture_statements(capture.clone()).await.len(), 1);
+        let raw_past_end = items::query_items(
+            &capture,
+            &ItemQuery {
+                library_ids: Some(vec![movies_lib]),
+                item_type: Some("Movie".into()),
+                name_contains: Some("猫".into()),
+                enable_chinese_search: true,
+                collapse_media_versions: false,
+                start_index: 100,
+                limit: Some(10),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert!(raw_past_end.items.is_empty());
+        assert_eq!(raw_past_end.total_count, 2);
+    })
+    .await;
+}
+
+#[tokio::test]
+#[ignore]
+async fn test_http_cjk_unigram_search_pagination_and_traditional_matching() {
+    let app = TestApp::spawn().await;
+    let pool = test_pool().await;
+    let suffix = Uuid::new_v4().simple().to_string();
+    let (admin_id, token, _) = app
+        .create_and_login_user(&pool, &format!("cjk_http_{suffix}"), true)
+        .await;
+
+    let lib_id = emby_db::repo::libraries::insert(
+        &pool,
+        &format!("CjkHttpMixed_{suffix}"),
+        "mixed",
+        &json!([format!("/tmp/cjk_http_{suffix}")]),
+        &json!({}),
+    )
+    .await
+    .unwrap();
+
+    for (title, fname) in [
+        ("猫和老鼠", "tom_jerry.mkv"),
+        ("黑貓警長", "black_cat.mkv"),
+        ("蝙蝠侠：黑暗骑士", "batman.mkv"),
+    ] {
+        items::insert(
+            &pool,
+            &movie_insert(
+                lib_id,
+                title,
+                format!("/tmp/cjk_http_{suffix}/{fname}"),
+                json!([]),
+                json!([]),
+            ),
+        )
+        .await
+        .unwrap();
+    }
+    items::insert(
+        &pool,
+        &MediaItemInsert {
+            name: "龙猫".to_string(),
+            sort_name: Some("龙猫".to_string()),
+            item_type: "Series".to_string(),
+            is_folder: true,
+            is_synthetic: true,
+            path: None,
+            library_id: lib_id,
+            ..MediaItemInsert::empty_json_defaults()
+        },
+    )
+    .await
+    .unwrap();
+
+    let fetch_search = |term: &str, start: i64, limit: i64| {
+        let req = app
+            .get(&format!("/Users/{admin_id}/Items"))
+            .header("X-Emby-Token", &token)
+            .query(&[
+                ("ParentId", lib_id.to_string()),
+                ("IncludeItemTypes", "Movie,Series".to_string()),
+                ("Recursive", "true".to_string()),
+                ("SearchTerm", term.to_string()),
+                ("StartIndex", start.to_string()),
+                ("Limit", limit.to_string()),
+            ]);
+        async move {
+            let resp = req.send().await.unwrap();
+            assert_eq!(resp.status(), 200);
+            resp.json::<serde_json::Value>().await.unwrap()
+        }
+    };
+
+    let expected_titles = sorted_names(
+        ["猫和老鼠", "龙猫", "黑貓警長"]
+            .into_iter()
+            .map(str::to_string),
+    );
+
+    let p1 = fetch_search("猫", 0, 1).await;
+    assert_eq!(p1["TotalRecordCount"], 3);
+    assert_eq!(p1["Items"].as_array().unwrap().len(), 1);
+
+    let p2 = fetch_search("猫", 1, 1).await;
+    assert_eq!(p2["TotalRecordCount"], 3);
+    assert_eq!(p2["Items"].as_array().unwrap().len(), 1);
+    assert_ne!(p2["Items"][0]["Id"], p1["Items"][0]["Id"]);
+
+    let p3 = fetch_search("猫", 2, 1).await;
+    assert_eq!(p3["TotalRecordCount"], 3);
+    assert_eq!(p3["Items"].as_array().unwrap().len(), 1);
+
+    let paged = sorted_names(
+        [&p1, &p2, &p3]
+            .into_iter()
+            .map(|body| body["Items"][0]["Name"].as_str().unwrap().to_string()),
+    );
+    assert_eq!(paged, expected_titles);
+
+    // Emby HTTP pagination contract: past-end empty pages report TotalRecordCount=0,
+    // while Limit=0 count-only queries report the exact total count.
+    let past_end = fetch_search("猫", 100, 10).await;
+    assert_eq!(past_end["TotalRecordCount"], 0);
+    assert!(past_end["Items"].as_array().unwrap().is_empty());
+
+    let count_only = fetch_search("猫", 0, 0).await;
+    assert_eq!(count_only["TotalRecordCount"], 3);
+    assert!(count_only["Items"].as_array().unwrap().is_empty());
+
+    let trad = fetch_search("貓", 0, 10).await;
+    assert_eq!(trad["TotalRecordCount"], 3);
+    let trad_names = sorted_names(
+        trad["Items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| item["Name"].as_str().unwrap().to_string()),
+    );
+    assert_eq!(trad_names, expected_titles);
 }

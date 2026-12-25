@@ -1051,6 +1051,7 @@ fn catalog_cache_scope_sorts_without_normalizing_or_deduplicating_tags() {
 
     let access = UserAccessContext {
         is_admin: false,
+        can_download: true,
         visible_library_ids: vec![30, 10, 30],
         parental_rating_limit: Some(12),
         tag_visibility_policy: Some(TagVisibilityPolicy {

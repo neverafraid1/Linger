@@ -1699,3 +1699,518 @@ async fn public_library_options_update_retains_import_marker_and_path_credential
     libraries::delete(&pool, id).await.unwrap();
     users::delete(&pool, user).await.unwrap();
 }
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL 18"]
+async fn show_episodes_lite_fast_path_preserves_parity_and_rich_fields() {
+    use crate::common::{empty_media_insert, insert_test_library, unique_tmdb_id};
+    use emby_db::repo::{items, libraries, users};
+    use serde_json::{Value, json};
+
+    let app = TestApp::spawn().await;
+    let pool = test_pool().await;
+    let name = format!("ep-fast-{}", uuid::Uuid::new_v4().simple());
+    let tmdb = unique_tmdb_id();
+    let library = insert_test_library(&pool, &name, "tvshows").await;
+    let (user_id, token, _) = app.create_and_login_user(&pool, &name, true).await;
+
+    let mut series_insert = empty_media_insert(format!("Show {name}"), "Series", library);
+    series_insert.is_folder = true;
+    series_insert.path = Some(format!("/media/{name}"));
+    series_insert.provider_ids = json!({ "Tmdb": tmdb.to_string() });
+    series_insert.image_tags = json!({
+        "Primary": "series-primary-tag",
+        "Logo": "series-logo-tag"
+    });
+    series_insert.backdrop_image_tags = json!(["series-bd-1"]);
+    let series_id = items::insert(&pool, &series_insert).await.unwrap();
+
+    let mut season1_insert = empty_media_insert("Season 1".into(), "Season", library);
+    season1_insert.is_folder = true;
+    season1_insert.path = Some(format!("/media/{name}/Season 1"));
+    season1_insert.parent_id = Some(series_id);
+    season1_insert.series_id = Some(series_id);
+    season1_insert.index_number = Some(1);
+    let season1_id = items::insert(&pool, &season1_insert).await.unwrap();
+
+    let mut season2_insert = empty_media_insert("Season 2".into(), "Season", library);
+    season2_insert.is_folder = true;
+    season2_insert.path = Some(format!("/media/{name}/Season 2"));
+    season2_insert.parent_id = Some(series_id);
+    season2_insert.series_id = Some(series_id);
+    season2_insert.index_number = Some(2);
+    let season2_id = items::insert(&pool, &season2_insert).await.unwrap();
+
+    // Insert out of natural order to confirm (ParentIndexNumber, IndexNumber, SortName) sorting.
+    let mut ep_s2e1_insert = empty_media_insert("Season 2 Premiere".into(), "Episode", library);
+    ep_s2e1_insert.parent_id = Some(season2_id);
+    ep_s2e1_insert.series_id = Some(series_id);
+    ep_s2e1_insert.season_id = Some(season2_id);
+    ep_s2e1_insert.parent_index_number = Some(2);
+    ep_s2e1_insert.index_number = Some(1);
+    ep_s2e1_insert.path = Some(format!("/media/{name}/S02E01.mkv"));
+    ep_s2e1_insert.overview = Some("Episode 2-1 overview".into());
+    ep_s2e1_insert.run_time_ticks = Some(27_000_000_000);
+    ep_s2e1_insert.width = Some(1920);
+    ep_s2e1_insert.height = Some(1080);
+    ep_s2e1_insert.image_tags = json!({ "Primary": "ep-s2e1-tag" });
+    let ep_s2e1 = items::insert(&pool, &ep_s2e1_insert).await.unwrap();
+
+    let mut ep_s1e2_insert = empty_media_insert("Second Chapter".into(), "Episode", library);
+    ep_s1e2_insert.parent_id = Some(season1_id);
+    ep_s1e2_insert.series_id = Some(series_id);
+    ep_s1e2_insert.season_id = Some(season1_id);
+    ep_s1e2_insert.parent_index_number = Some(1);
+    ep_s1e2_insert.index_number = Some(2);
+    ep_s1e2_insert.path = Some(format!("/media/{name}/S01E02.mkv"));
+    ep_s1e2_insert.overview = Some("Episode 1-2 overview".into());
+    ep_s1e2_insert.run_time_ticks = Some(24_000_000_000);
+    ep_s1e2_insert.width = Some(1920);
+    ep_s1e2_insert.height = Some(1080);
+    ep_s1e2_insert.container = Some("mkv".into());
+    ep_s1e2_insert.size = Some(1_200_000_000);
+    ep_s1e2_insert.image_tags = json!({ "Primary": "ep-s1e2-tag" });
+    ep_s1e2_insert.media_sources = json!([{
+        "Container": "mkv",
+        "RunTimeTicks": 25_000_000_000_i64,
+        "Bitrate": 8_500_000,
+        "Size": 1_200_000_000_i64
+    }]);
+    ep_s1e2_insert.media_streams = json!([
+        {
+            "Index": 0,
+            "Type": "Video",
+            "Codec": "h264",
+            "Width": 1920,
+            "Height": 1080,
+            "BitRate": 8_000_000,
+            "RealFrameRate": 23.976
+        },
+        {
+            "Index": 1,
+            "Type": "Audio",
+            "Codec": "aac",
+            "Language": "chi",
+            "Channels": 2,
+            "BitRate": 500_000,
+            "IsDefault": true
+        }
+    ]);
+    ep_s1e2_insert.people = json!([{
+        "Name": "Lead Actor",
+        "Id": format!("tmdb:person:{tmdb}"),
+        "Role": "Protagonist",
+        "Type": "Actor",
+        "PrimaryImageTag": "actor-portrait-tag"
+    }]);
+    ep_s1e2_insert.chapters = json!([
+        { "StartPositionTicks": 0, "Name": "Opening" },
+        { "StartPositionTicks": 900_000_000_i64, "Name": "Main" }
+    ]);
+    let ep_s1e2 = items::insert(&pool, &ep_s1e2_insert).await.unwrap();
+
+    let mut ep_s1e1_v1_insert = empty_media_insert("First Chapter".into(), "Episode", library);
+    ep_s1e1_v1_insert.parent_id = Some(season1_id);
+    ep_s1e1_v1_insert.series_id = Some(series_id);
+    ep_s1e1_v1_insert.season_id = Some(season1_id);
+    ep_s1e1_v1_insert.parent_index_number = Some(1);
+    ep_s1e1_v1_insert.index_number = Some(1);
+    ep_s1e1_v1_insert.path = Some(format!("/media/{name}/S01E01.1080p.mkv"));
+    ep_s1e1_v1_insert.overview = Some("Episode 1-1 overview".into());
+    ep_s1e1_v1_insert.run_time_ticks = Some(26_000_000_000);
+    ep_s1e1_v1_insert.width = Some(1920);
+    ep_s1e1_v1_insert.height = Some(1080);
+    ep_s1e1_v1_insert.image_tags = json!({ "Primary": "ep-s1e1-tag" });
+    let ep_s1e1_v1 = items::insert(&pool, &ep_s1e1_v1_insert).await.unwrap();
+
+    let mut ep_s1e1_v2_insert = empty_media_insert("First Chapter".into(), "Episode", library);
+    ep_s1e1_v2_insert.parent_id = Some(season1_id);
+    ep_s1e1_v2_insert.series_id = Some(series_id);
+    ep_s1e1_v2_insert.season_id = Some(season1_id);
+    ep_s1e1_v2_insert.parent_index_number = Some(1);
+    ep_s1e1_v2_insert.index_number = Some(1);
+    ep_s1e1_v2_insert.path = Some(format!("/media/{name}/S01E01.4K.mkv"));
+    ep_s1e1_v2_insert.run_time_ticks = Some(26_000_000_000);
+    let ep_s1e1_v2 = items::insert(&pool, &ep_s1e1_v2_insert).await.unwrap();
+    items::merge_versions_into_primary(&pool, ep_s1e1_v1, &[ep_s1e1_v2])
+        .await
+        .unwrap();
+
+    // STRM episode whose duration lives only in media_sources[0].RunTimeTicks
+    // (row.run_time_ticks = None, size = None) plus partial playback progress.
+    let mut ep_s1e3_strm_insert = empty_media_insert("Third STRM".into(), "Episode", library);
+    ep_s1e3_strm_insert.parent_id = Some(season1_id);
+    ep_s1e3_strm_insert.series_id = Some(series_id);
+    ep_s1e3_strm_insert.season_id = Some(season1_id);
+    ep_s1e3_strm_insert.parent_index_number = Some(1);
+    ep_s1e3_strm_insert.index_number = Some(3);
+    ep_s1e3_strm_insert.path = Some(format!("/media/{name}/S01E03.strm"));
+    ep_s1e3_strm_insert.overview = Some("Episode 1-3 STRM overview".into());
+    ep_s1e3_strm_insert.container = Some("strm".into());
+    ep_s1e3_strm_insert.media_sources = json!([{
+        "Container": "mp4",
+        "RunTimeTicks": 30_000_000_000_i64
+    }]);
+    let ep_s1e3_strm = items::insert(&pool, &ep_s1e3_strm_insert).await.unwrap();
+    emby_db::repo::playstate::update_from_user_data(
+        &pool,
+        user_id,
+        ep_s1e3_strm,
+        6_000_000_000,
+        false,
+        None,
+    )
+    .await
+    .unwrap();
+
+    // Verify direct DB parity between query_episodes_lite and query_items.
+    let db_query = items::ItemQuery {
+        item_type: Some("Episode".into()),
+        series_id: Some(series_id),
+        library_ids: Some(vec![library]),
+        sort_by: Some("ParentIndexNumber".into()),
+        sort_order: Some("Ascending".into()),
+        collapse_media_versions: true,
+        ..Default::default()
+    };
+    let lite_res = items::query_episodes_lite(&pool, &db_query).await.unwrap();
+    let full_res = items::query_items(&pool, &db_query).await.unwrap();
+    assert_eq!(lite_res.total_count, 4);
+    assert_eq!(lite_res.total_count, full_res.total_count);
+    let lite_ids: Vec<i64> = lite_res.items.iter().map(|r| r.id).collect();
+    let full_ids: Vec<i64> = full_res.items.iter().map(|r| r.id).collect();
+    assert_eq!(lite_ids, full_ids);
+    assert_eq!(lite_ids, vec![ep_s1e1_v1, ep_s1e2, ep_s1e3_strm, ep_s2e1]);
+    assert_eq!(
+        lite_res.items[1].media_source_run_time_ticks,
+        Some(25_000_000_000)
+    );
+    assert_eq!(
+        lite_res.items[2].media_source_run_time_ticks,
+        Some(30_000_000_000)
+    );
+    assert_eq!(lite_res.items[1].people, json!([]));
+    assert_eq!(lite_res.items[1].media_sources, json!([]));
+    assert_eq!(lite_res.items[1].media_streams, json!([]));
+    assert_eq!(lite_res.items[1].chapters, json!([]));
+
+    // 1. Standard episode browse uses lite fast path + preloaded Series artwork and preserves exact parity.
+    let lite_page: Value = item_response(app.get_auth(
+        &format!(
+            "/Shows/{series_id}/Episodes?UserId={user_id}&Fields=Overview,PrimaryImageAspectRatio"
+        ),
+        &token,
+    ))
+    .await;
+    assert_eq!(lite_page["TotalRecordCount"], 4);
+    let lite_items = lite_page["Items"].as_array().unwrap();
+    assert_eq!(lite_items.len(), 4);
+    let page_ids: Vec<String> = lite_items
+        .iter()
+        .map(|item| item["Id"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(
+        page_ids,
+        vec![
+            ep_s1e1_v1.to_string(),
+            ep_s1e2.to_string(),
+            ep_s1e3_strm.to_string(),
+            ep_s2e1.to_string(),
+        ]
+    );
+    let ep2 = &lite_items[1];
+    assert_eq!(ep2["Overview"], "Episode 1-2 overview");
+    assert_eq!(ep2["RunTimeTicks"], 25_000_000_000_i64);
+    assert_eq!(ep2["SeriesName"], format!("Show {name}"));
+    assert_eq!(ep2["SeriesPrimaryImageTag"], "series-primary-tag");
+    assert_eq!(ep2["ParentLogoImageTag"], "series-logo-tag");
+    assert_eq!(ep2["ParentBackdropImageTags"], json!(["series-bd-1"]));
+    assert_eq!(ep2["UserData"]["Played"], false);
+    assert_eq!(ep2["UserData"]["PlaybackPositionTicks"], 0);
+    // STRM episode must preserve RunTimeTicks and PlayedPercentage on lite projection.
+    let ep3_strm = &lite_items[2];
+    assert_eq!(ep3_strm["RunTimeTicks"], 30_000_000_000_i64);
+    assert_eq!(
+        ep3_strm["UserData"]["PlaybackPositionTicks"],
+        6_000_000_000_i64
+    );
+    assert!(
+        ep3_strm["UserData"]["PlayedPercentage"]
+            .as_f64()
+            .is_some_and(|pct| (pct - 20.0).abs() < 0.01),
+        "STRM episode must preserve PlayedPercentage: {ep3_strm:#}"
+    );
+
+    // Exact JSON parity against the full query_items path (adding LockedFields bypasses lite SQL).
+    let mut full_parity_page: Value = item_response(app.get_auth(
+        &format!(
+            "/Shows/{series_id}/Episodes?UserId={user_id}&Fields=Overview,PrimaryImageAspectRatio,LockedFields"
+        ),
+        &token,
+    ))
+    .await;
+    for item in full_parity_page["Items"].as_array_mut().unwrap() {
+        item.as_object_mut().unwrap().remove("LockedFields");
+    }
+    assert_eq!(lite_page, full_parity_page);
+
+    // Verify season-scoped and paginated lite queries keep accurate totals and ordering.
+    let season1_page: Value = item_response(app.get_auth(
+        &format!(
+            "/Shows/{series_id}/Episodes?UserId={user_id}&SeasonId={season1_id}&Fields=Overview,PrimaryImageAspectRatio"
+        ),
+        &token,
+    ))
+    .await;
+    assert_eq!(season1_page["TotalRecordCount"], 3);
+    let season1_ids: Vec<String> = season1_page["Items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| item["Id"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(
+        season1_ids,
+        vec![
+            ep_s1e1_v1.to_string(),
+            ep_s1e2.to_string(),
+            ep_s1e3_strm.to_string()
+        ]
+    );
+
+    let sliced: Value = item_response(app.get_auth(
+        &format!(
+            "/Shows/{series_id}/Episodes?UserId={user_id}&StartIndex=1&Limit=1&Fields=Overview,PrimaryImageAspectRatio"
+        ),
+        &token,
+    ))
+    .await;
+    assert_eq!(sliced["TotalRecordCount"], 4);
+    assert_eq!(sliced["Items"].as_array().unwrap().len(), 1);
+    assert_eq!(sliced["Items"][0]["Id"], ep_s1e2.to_string());
+
+    // 2. Requesting heavy JSONB fields must bypass lite projection and return complete data.
+    let rich_page: Value = item_response(app.get_auth(
+        &format!(
+            "/Shows/{series_id}/Episodes?UserId={user_id}&Fields=People,MediaSources,MediaStreams,Chapters,Bitrate,RealFrameRate"
+        ),
+        &token,
+    ))
+    .await;
+    assert_eq!(rich_page["TotalRecordCount"], 4);
+    let rich_ep2 = &rich_page["Items"][1];
+    assert_eq!(rich_ep2["Id"], ep_s1e2.to_string());
+    let people = rich_ep2["People"].as_array().unwrap();
+    assert_eq!(people.len(), 1);
+    assert_eq!(people[0]["Name"], "Lead Actor");
+    let sources = rich_ep2["MediaSources"].as_array().unwrap();
+    assert_eq!(sources.len(), 1);
+    assert_eq!(sources[0]["RunTimeTicks"], 25_000_000_000_i64);
+    let streams = rich_ep2["MediaStreams"].as_array().unwrap();
+    assert_eq!(streams.len(), 2);
+    assert_eq!(streams[0]["Codec"], "h264");
+    assert_eq!(streams[1]["Codec"], "aac");
+    let chapters = rich_ep2["Chapters"].as_array().unwrap();
+    assert_eq!(chapters.len(), 2);
+    assert_eq!(chapters[0]["Name"], "Opening");
+    assert_eq!(chapters[1]["Name"], "Main");
+    assert_eq!(rich_ep2["Bitrate"], 8_500_000);
+    assert!(
+        rich_ep2["RealFrameRate"]
+            .as_f64()
+            .is_some_and(|fps| (fps - 23.976).abs() < 0.01)
+    );
+
+    // 3. Cross-show SeasonId must attach Show B's artwork (never Show A's preloaded row),
+    //    and a hidden-library SeasonId must return 404 (never act as an existence oracle).
+    let mut series_b_insert = empty_media_insert(format!("Other Show {name}"), "Series", library);
+    series_b_insert.is_folder = true;
+    series_b_insert.path = Some(format!("/media/{name}_b"));
+    series_b_insert.image_tags = json!({ "Primary": "show-b-primary-tag" });
+    let series_b_id = items::insert(&pool, &series_b_insert).await.unwrap();
+    let mut season_b_insert = empty_media_insert("Season 1".into(), "Season", library);
+    season_b_insert.is_folder = true;
+    season_b_insert.path = Some(format!("/media/{name}_b/Season 1"));
+    season_b_insert.parent_id = Some(series_b_id);
+    season_b_insert.series_id = Some(series_b_id);
+    season_b_insert.index_number = Some(1);
+    let season_b_id = items::insert(&pool, &season_b_insert).await.unwrap();
+    let mut ep_b_insert = empty_media_insert("Other Show Pilot".into(), "Episode", library);
+    ep_b_insert.parent_id = Some(season_b_id);
+    ep_b_insert.series_id = Some(series_b_id);
+    ep_b_insert.season_id = Some(season_b_id);
+    ep_b_insert.parent_index_number = Some(1);
+    ep_b_insert.index_number = Some(1);
+    ep_b_insert.path = Some(format!("/media/{name}_b/S01E01.mkv"));
+    let _ep_b_id = items::insert(&pool, &ep_b_insert).await.unwrap();
+
+    let cross_show_page: Value = item_response(app.get_auth(
+        &format!(
+            "/Shows/{series_id}/Episodes?UserId={user_id}&SeasonId={season_b_id}&Fields=Overview,PrimaryImageAspectRatio"
+        ),
+        &token,
+    ))
+    .await;
+    assert_eq!(cross_show_page["TotalRecordCount"], 1);
+    assert_eq!(
+        cross_show_page["Items"][0]["SeriesName"],
+        format!("Other Show {name}")
+    );
+    assert_eq!(
+        cross_show_page["Items"][0]["SeriesPrimaryImageTag"],
+        "show-b-primary-tag"
+    );
+
+    let hidden_lib = insert_test_library(&pool, &format!("{name}-hidden"), "tvshows").await;
+    let mut hidden_series = empty_media_insert(format!("Hidden {name}"), "Series", hidden_lib);
+    hidden_series.is_folder = true;
+    hidden_series.path = Some(format!("/media/{name}_hidden"));
+    let hidden_series_id = items::insert(&pool, &hidden_series).await.unwrap();
+    let mut hidden_season = empty_media_insert("Season 1".into(), "Season", hidden_lib);
+    hidden_season.is_folder = true;
+    hidden_season.path = Some(format!("/media/{name}_hidden/Season 1"));
+    hidden_season.parent_id = Some(hidden_series_id);
+    hidden_season.series_id = Some(hidden_series_id);
+    hidden_season.index_number = Some(1);
+    let hidden_season_id = items::insert(&pool, &hidden_season).await.unwrap();
+
+    let restricted_name = format!("{name}-restricted");
+    let restricted_policy = json!({
+        "IsAdministrator": false,
+        "IsDisabled": false,
+        "EnableAllFolders": false,
+        "EnabledFolders": [library.to_string()],
+        "EnableAllDevices": true
+    });
+    let restricted_user_id =
+        users::insert(&pool, &restricted_name, "", &restricted_policy, &json!({}))
+            .await
+            .unwrap();
+    let restricted_token = app
+        .authenticate_token(&restricted_name, &format!("dev-{restricted_name}"))
+        .await;
+    let hidden_season_resp = app
+        .get_auth(
+            &format!("/Shows/{series_id}/Episodes?UserId={restricted_user_id}&SeasonId={hidden_season_id}"),
+            &restricted_token,
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        hidden_season_resp.status(),
+        404,
+        "hidden-library SeasonId must return 404"
+    );
+
+    users::delete(&pool, restricted_user_id).await.unwrap();
+    libraries::delete(&pool, hidden_lib).await.unwrap();
+    libraries::delete(&pool, library).await.unwrap();
+    users::delete(&pool, user_id).await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL 18"]
+async fn show_episodes_cache_invalidates_on_playstate_and_metadata_updates() {
+    use crate::common::{empty_media_insert, insert_test_library, unique_tmdb_id};
+    use emby_db::repo::{items, libraries, users};
+    use serde_json::{Value, json};
+
+    let app = TestApp::spawn().await;
+    let pool = test_pool().await;
+    let name = format!("ep-cache-{}", uuid::Uuid::new_v4().simple());
+    let tmdb = unique_tmdb_id();
+    let library = insert_test_library(&pool, &name, "tvshows").await;
+    let (user_id, token, _) = app.create_and_login_user(&pool, &name, true).await;
+
+    let mut series_insert = empty_media_insert(format!("Cached Show {name}"), "Series", library);
+    series_insert.is_folder = true;
+    series_insert.path = Some(format!("/media/{name}"));
+    series_insert.provider_ids = json!({ "Tmdb": tmdb.to_string() });
+    let series_id = items::insert(&pool, &series_insert).await.unwrap();
+
+    let mut ep1_insert = empty_media_insert("Pilot".into(), "Episode", library);
+    ep1_insert.parent_id = Some(series_id);
+    ep1_insert.series_id = Some(series_id);
+    ep1_insert.parent_index_number = Some(1);
+    ep1_insert.index_number = Some(1);
+    ep1_insert.path = Some(format!("/media/{name}/S01E01.mkv"));
+    ep1_insert.overview = Some("Original overview".into());
+    ep1_insert.run_time_ticks = Some(27_000_000_000);
+    let ep1_id = items::insert(&pool, &ep1_insert).await.unwrap();
+
+    let mut ep2_insert = empty_media_insert("Second".into(), "Episode", library);
+    ep2_insert.parent_id = Some(series_id);
+    ep2_insert.series_id = Some(series_id);
+    ep2_insert.parent_index_number = Some(1);
+    ep2_insert.index_number = Some(2);
+    ep2_insert.path = Some(format!("/media/{name}/S01E02.mkv"));
+    ep2_insert.overview = Some("Second overview".into());
+    ep2_insert.run_time_ticks = Some(27_000_000_000);
+    let ep2_id = items::insert(&pool, &ep2_insert).await.unwrap();
+
+    let url = format!(
+        "/Shows/{series_id}/Episodes?UserId={user_id}&Fields=Overview,PrimaryImageAspectRatio"
+    );
+    let initial: Value = item_response(app.get_auth(&url, &token)).await;
+    assert_eq!(initial["TotalRecordCount"], 2);
+    assert_eq!(initial["Items"][0]["Id"], ep1_id.to_string());
+    assert_eq!(initial["Items"][0]["Name"], "Pilot");
+    assert_eq!(initial["Items"][0]["Overview"], "Original overview");
+    assert_eq!(initial["Items"][0]["UserData"]["Played"], false);
+    assert_eq!(initial["Items"][1]["Id"], ep2_id.to_string());
+    assert_eq!(initial["Items"][1]["UserData"]["Played"], false);
+
+    // Mutate ep1's overview directly in PostgreSQL (bypassing API invalidation) to prove
+    // that the second request genuinely hits the in-process L1 encoded response cache.
+    sqlx::query(
+        "UPDATE media_entities SET overview = 'Out-of-band DB change'
+         WHERE id = (SELECT entity_id FROM media_versions WHERE id = $1)",
+    )
+    .bind(ep1_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let cached_hit: Value = item_response(app.get_auth(&url, &token)).await;
+    assert_eq!(
+        cached_hit["Items"][0]["Overview"], "Original overview",
+        "warm L1 cache must serve the cached response before invalidation"
+    );
+
+    // Marking ep1 played must immediately invalidate L1 + L2 and flip UserData.Played
+    // (as well as revealing the fresh DB overview) on the very next call.
+    let played_resp = app
+        .post_auth(&format!("/Users/{user_id}/PlayedItems/{ep1_id}"), &token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(played_resp.status(), 200);
+
+    let after_played: Value = item_response(app.get_auth(&url, &token)).await;
+    assert_eq!(after_played["Items"][0]["UserData"]["Played"], true);
+    assert_eq!(
+        after_played["Items"][0]["Overview"],
+        "Out-of-band DB change"
+    );
+    assert_eq!(after_played["Items"][1]["UserData"]["Played"], false);
+
+    // Updating ep1 metadata must immediately reflect the new name and overview.
+    let update_resp = app
+        .post_auth(&format!("/Items/{ep1_id}"), &token)
+        .json(&json!({
+            "Name": "Pilot Revised",
+            "Overview": "Updated overview"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(update_resp.status(), 204);
+
+    let after_update: Value = item_response(app.get_auth(&url, &token)).await;
+    assert_eq!(after_update["Items"][0]["Name"], "Pilot Revised");
+    assert_eq!(after_update["Items"][0]["Overview"], "Updated overview");
+    assert_eq!(after_update["Items"][0]["UserData"]["Played"], true);
+
+    libraries::delete(&pool, library).await.unwrap();
+    users::delete(&pool, user_id).await.unwrap();
+}
