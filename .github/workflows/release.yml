@@ -393,20 +393,21 @@ jobs:
               trap '\''chown -R "${HOST_UID}:${HOST_GID}" /app/target /cargo /out >/dev/null 2>&1 || true'\'' EXIT
               apt-get update && apt-get install -y --no-install-recommends \
                 pkg-config libclang-dev clang mold nasm cmake make
-              cat <<'\''EOF'\'' > /tmp/ff9_cuda_shim.h
-              typedef struct CUarray_st *CUarray;
-              typedef struct CUDA_ARRAY3D_DESCRIPTOR_st {
-                  unsigned long Width;
-                  unsigned long Height;
-                  unsigned long Depth;
-                  int Format;
-                  unsigned int NumChannels;
-                  unsigned int Flags;
-              } CUDA_ARRAY3D_DESCRIPTOR;
-              EOF
+              printf "%s\n" \
+                "typedef struct CUarray_st *CUarray;" \
+                "typedef struct CUDA_ARRAY3D_DESCRIPTOR_st {" \
+                "    unsigned long Width;" \
+                "    unsigned long Height;" \
+                "    unsigned long Depth;" \
+                "    int Format;" \
+                "    unsigned int NumChannels;" \
+                "    unsigned int Flags;" \
+                "} CUDA_ARRAY3D_DESCRIPTOR;" \
+                > /tmp/ff9_cuda_shim.h
               cargo build --release --locked --bin linlang-server
               install -m 755 target/release/linlang-server /out/linlang-server
             '
+          test -x "${RUNNER_TEMP}/linlang-ctx/bin/linlang-server"
 
       - name: Build and push native platform image
         id: build
