@@ -17,7 +17,7 @@ use chrono::Utc;
 use flate2::read::MultiGzDecoder;
 use serde::{Deserialize, Serialize};
 use tokio::{process::Command, sync::watch};
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 use uuid::Uuid;
 
 use emby_core::{
@@ -332,7 +332,8 @@ async fn create_archive(config: &AppConfig, staging: &Path, archive: &Path) -> A
         let source = (spec.live_path)(config);
         let target = data.join(spec.name);
         if directory_exists(&source).await? {
-            copy_directory(&source, &target, Some(&mut limits)).await?;
+            let allow_transient_missing = spec.name == "cache";
+            copy_directory(&source, &target, Some(&mut limits), allow_transient_missing).await?;
         } else if !spec.preserve_if_missing {
             // A fresh installation may have no artwork yet.
             limits.record_entry(0)?;
@@ -991,37 +992,113 @@ async fn ensure_no_symlinks(root: &Path) -> AppResult<()> {
 }
 
 /// Only new archives have limits. Recovery copies must preserve the entire
-/// previous tree even if it is larger than the incoming archive.
+/// previous tree even if it is larger than the incoming archive. During online
+/// backup of `cache`, transient files/subdirectories that disappear concurrently
+/// with `ErrorKind::NotFound` are skipped at `debug!` instead of aborting.
 async fn copy_directory(
     source: &Path,
     destination: &Path,
     mut limits: Option<&mut ArchiveLimits>,
+    allow_transient_missing: bool,
 ) -> AppResult<()> {
     let mut pending = vec![(source.to_owned(), destination.to_owned())];
     while let Some((from, to)) = pending.pop() {
+        let mut entries = match tokio::fs::read_dir(&from).await {
+            Ok(entries) => entries,
+            Err(error)
+                if allow_transient_missing
+                    && from != source
+                    && error.kind() == std::io::ErrorKind::NotFound =>
+            {
+                debug!(
+                    path = %from.display(),
+                    "Skipping transient cache directory removed during online backup"
+                );
+                continue;
+            }
+            Err(error) => return Err(error.into()),
+        };
         if let Some(budget) = limits.as_deref_mut() {
             budget.record_entry(0)?;
         }
         tokio::fs::create_dir_all(&to).await?;
-        let mut entries = tokio::fs::read_dir(&from).await?;
         while let Some(entry) = entries.next_entry().await? {
-            let kind = entry.file_type().await?;
-            let destination = to.join(entry.file_name());
-            if kind.is_dir() {
-                pending.push((entry.path(), destination));
-                continue;
-            }
-            if !kind.is_file() {
-                return Err(AppError::ValidationError(format!(
-                    "Cannot snapshot unsupported file {}",
-                    entry.path().display()
-                )));
-            }
-            if let Some(budget) = limits.as_deref_mut() {
-                budget.record_entry(entry.metadata().await?.len())?;
-            }
-            tokio::fs::copy(entry.path(), destination).await?;
+            copy_directory_entry(
+                entry,
+                &to,
+                &mut pending,
+                limits.as_deref_mut(),
+                allow_transient_missing,
+            )
+            .await?;
         }
+    }
+    Ok(())
+}
+
+async fn copy_directory_entry(
+    entry: tokio::fs::DirEntry,
+    to: &Path,
+    pending: &mut Vec<(PathBuf, PathBuf)>,
+    mut limits: Option<&mut ArchiveLimits>,
+    allow_transient_missing: bool,
+) -> AppResult<()> {
+    let entry_path = entry.path();
+    let kind = match entry.file_type().await {
+        Ok(kind) => kind,
+        Err(error) if allow_transient_missing && error.kind() == std::io::ErrorKind::NotFound => {
+            debug!(
+                path = %entry_path.display(),
+                "Skipping transient cache file removed during online backup"
+            );
+            return Ok(());
+        }
+        Err(error) => return Err(error.into()),
+    };
+    let destination = to.join(entry.file_name());
+    if kind.is_dir() {
+        pending.push((entry_path, destination));
+        return Ok(());
+    }
+    if !kind.is_file() {
+        return Err(AppError::ValidationError(format!(
+            "Cannot snapshot unsupported file {}",
+            entry_path.display()
+        )));
+    }
+    let recorded_len = if let Some(budget) = limits.as_deref_mut() {
+        let len = match entry.metadata().await {
+            Ok(meta) => meta.len(),
+            Err(error)
+                if allow_transient_missing && error.kind() == std::io::ErrorKind::NotFound =>
+            {
+                debug!(
+                    path = %entry_path.display(),
+                    "Skipping transient cache file removed during online backup"
+                );
+                return Ok(());
+            }
+            Err(error) => return Err(error.into()),
+        };
+        budget.record_entry(len)?;
+        Some(len)
+    } else {
+        None
+    };
+    if let Err(error) = tokio::fs::copy(&entry_path, &destination).await {
+        if allow_transient_missing && error.kind() == std::io::ErrorKind::NotFound {
+            if let (Some(budget), Some(len)) = (limits, recorded_len) {
+                budget.entries = budget.entries.saturating_sub(1);
+                budget.uncompressed_bytes = budget.uncompressed_bytes.saturating_sub(len);
+            }
+            let _ = tokio::fs::remove_file(&destination).await;
+            debug!(
+                path = %entry_path.display(),
+                "Skipping transient cache file removed during online backup"
+            );
+            return Ok(());
+        }
+        return Err(error.into());
     }
     Ok(())
 }
@@ -1081,7 +1158,7 @@ impl RestorePoint {
                 Err(error) if is_cross_device_or_busy(&error) => {
                     // A bind mount cannot move. Do not touch its contents until
                     // the copy is complete and the snapshot is registered.
-                    copy_directory(live, &previous, None).await?;
+                    copy_directory(live, &previous, None, false).await?;
                 }
                 Err(error) => return Err(error.into()),
             }
@@ -1169,14 +1246,16 @@ impl RestorePoint {
 async fn install_directory(restored: &Path, live: &Path) -> AppResult<()> {
     if directory_exists(live).await? {
         clear_directory_contents(live).await?;
-        return copy_directory(restored, live, None).await;
+        return copy_directory(restored, live, None, false).await;
     }
     if let Some(parent) = live.parent() {
         tokio::fs::create_dir_all(parent).await?;
     }
     match tokio::fs::rename(restored, live).await {
         Ok(()) => Ok(()),
-        Err(error) if is_cross_device_or_busy(&error) => copy_directory(restored, live, None).await,
+        Err(error) if is_cross_device_or_busy(&error) => {
+            copy_directory(restored, live, None, false).await
+        }
         Err(error) => Err(error.into()),
     }
 }
@@ -1195,7 +1274,7 @@ impl ReplacedDirectory {
         if exists {
             clear_directory_contents(&self.live).await?;
         }
-        copy_directory(previous, &self.live, None).await
+        copy_directory(previous, &self.live, None, false).await
     }
 }
 
@@ -1295,15 +1374,35 @@ mod tests {
         };
         let runtime = test_runtime();
         let error = runtime
-            .block_on(copy_directory(&source, &copy, Some(&mut limits)))
+            .block_on(copy_directory(&source, &copy, Some(&mut limits), false))
             .unwrap_err();
         assert!(matches!(error, AppError::ValidationError(_)));
         assert!(!copy.join("file").exists());
         // Recovery copies have no archive budget.
         runtime
-            .block_on(copy_directory(&source, &copy, None))
+            .block_on(copy_directory(&source, &copy, None, false))
             .unwrap();
         assert_eq!(std::fs::read(copy.join("file")).unwrap(), b"too much");
+    }
+
+    #[test]
+    fn online_cache_copy_skips_transient_missing_subtrees_without_corrupting_limits() {
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("cache");
+        let copy = root.path().join("copy");
+        write_fixture(&source.join("keep.jpg"), b"poster");
+        let transient_sub = source.join("rendered_tmp");
+        write_fixture(&transient_sub.join("gone.webp"), b"temp");
+
+        std::fs::remove_dir_all(&transient_sub).unwrap();
+        let mut limits = ArchiveLimits::default();
+        let runtime = test_runtime();
+        runtime
+            .block_on(copy_directory(&source, &copy, Some(&mut limits), true))
+            .unwrap();
+        assert_eq!(std::fs::read(copy.join("keep.jpg")).unwrap(), b"poster");
+        assert_eq!(limits.entries, 2);
+        assert_eq!(limits.uncompressed_bytes, 6);
     }
 
     #[test]

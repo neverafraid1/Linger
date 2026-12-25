@@ -150,6 +150,7 @@ async fn media_updated(
     Extension(auth): Extension<AuthenticatedUser>,
     Json(body): Json<Value>,
 ) -> AppResult<impl IntoResponse> {
+    require_admin(&auth)?;
     let libraries = load_visible_libraries(&state, auth.user_id).await?;
 
     if let Some(updates) = body.get("Updates").and_then(|v| v.as_array()) {

@@ -15,7 +15,6 @@ use emby_core::error::{AppError, AppResult};
 use emby_media::{
     command::{HlsClock, TranscodeParams},
     strm::{MediaSource, StrmRelayHandler, redact_media_url},
-    subtitle::HlsSubtitleSegment,
 };
 use serde::Deserialize;
 use serde_json::Value;
@@ -110,8 +109,14 @@ pub fn router() -> Router<ApiState> {
             get(hls_segment_dynamic).head(hls_segment_dynamic),
         )
         // Audio streams
-        .route("/Audio/{id}/stream", get(audio_stream))
-        .route("/Audio/{id}/stream.{container}", get(stream_container))
+        .route(
+            "/Audio/{id}/stream",
+            get(audio_stream).head(audio_stream_head),
+        )
+        .route(
+            "/Audio/{id}/stream.{container}",
+            get(stream_container).head(stream_container_head),
+        )
         // Active encodings
         .route(
             "/Videos/ActiveEncodings",
@@ -213,15 +218,7 @@ async fn video_stream_head(
     Path(id): Path<String>,
     Query(q): Query<StreamQuery>,
 ) -> Response {
-    stream_item_head(
-        &state,
-        &auth,
-        &id,
-        q.media_source_id.as_deref(),
-        "video/mp4",
-        false,
-    )
-    .await
+    stream_item_head(&state, &auth, &id, &q, "video/mp4", false).await
 }
 
 async fn stream_container(
@@ -256,15 +253,17 @@ async fn stream_container_head(
     Query(q): Query<StreamQuery>,
 ) -> Response {
     let content_type = container_to_mime(&container);
-    stream_item_head(
-        &state,
-        &auth,
-        &id,
-        q.media_source_id.as_deref(),
-        content_type,
-        true,
-    )
-    .await
+    stream_item_head(&state, &auth, &id, &q, content_type, true).await
+}
+
+fn is_original_stream_file(stream_file_name: &str) -> bool {
+    stream_file_name
+        .split_once('.')
+        .is_some_and(|(stem, _)| stem.eq_ignore_ascii_case("original"))
+}
+
+fn is_direct_stream_request(q: &StreamQuery) -> bool {
+    q.static_param.unwrap_or(false)
 }
 
 async fn video_stream_file(
@@ -277,10 +276,7 @@ async fn video_stream_file(
     connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
 ) -> Response {
     let container = infer_stream_container(&stream_file_name, q.container.as_deref());
-    if stream_file_name
-        .split_once('.')
-        .is_some_and(|(stem, _)| stem.eq_ignore_ascii_case("original"))
-    {
+    if is_original_stream_file(&stream_file_name) {
         q.static_param = Some(true);
     }
     stream_container(
@@ -299,9 +295,12 @@ async fn video_stream_file_head(
     state: State<ApiState>,
     auth: Extension<AuthenticatedUser>,
     Path((id, stream_file_name)): Path<(String, String)>,
-    Query(q): Query<StreamQuery>,
+    Query(mut q): Query<StreamQuery>,
 ) -> Response {
     let container = infer_stream_container(&stream_file_name, q.container.as_deref());
+    if is_original_stream_file(&stream_file_name) {
+        q.static_param = Some(true);
+    }
     stream_container_head(state, auth, Path((id, container)), Query(q)).await
 }
 
@@ -327,6 +326,15 @@ async fn audio_stream(
         false,
     )
     .await
+}
+
+async fn audio_stream_head(
+    State(state): State<ApiState>,
+    Extension(auth): Extension<AuthenticatedUser>,
+    Path(id): Path<String>,
+    Query(q): Query<StreamQuery>,
+) -> Response {
+    stream_item_head(&state, &auth, &id, &q, "audio/mpeg", false).await
 }
 
 async fn feature_policy_denial(
@@ -461,14 +469,15 @@ async fn stream_item_head(
     state: &ApiState,
     auth: &AuthenticatedUser,
     id: &str,
-    media_source_id: Option<&str>,
+    q: &StreamQuery,
     content_type: &str,
     explicit_container: bool,
 ) -> Response {
-    let (_item_id, row) = match resolve_streaming_item(state, auth, id, media_source_id).await {
-        Ok(item) => item,
-        Err(response) => return response,
-    };
+    let (_item_id, row) =
+        match resolve_streaming_item(state, auth, id, q.media_source_id.as_deref()).await {
+            Ok(item) => item,
+            Err(response) => return response,
+        };
     if let Some(response) = media_playback_denial(state, auth.user_id).await {
         return response;
     }
@@ -477,6 +486,21 @@ async fn stream_item_head(
         Some(p) => p,
         None => return (StatusCode::NOT_FOUND, "Item has no file path").into_response(),
     };
+
+    if q.static_param == Some(false) {
+        let video_codec = normalize_requested_video_codec(q.video_codec.as_deref(), "copy");
+        let audio_codec = normalize_requested_audio_codec(q.audio_codec.as_deref(), "copy");
+        if let Some(response) =
+            transcode_policy_denial(state, auth.user_id, &video_codec, &audio_codec).await
+        {
+            return response;
+        }
+        return Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, content_type)
+            .body(Body::empty())
+            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
+    }
 
     let content_type = direct_stream_content_type(&row, &path, content_type, explicit_container);
     let metadata_len = if is_remote_play_path(&path) {
@@ -565,6 +589,10 @@ async fn stream_item(
     connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
     explicit_container: bool,
 ) -> Response {
+    if method == Method::HEAD {
+        return stream_item_head(state, auth, id, &q, content_type, explicit_container).await;
+    }
+
     let (item_id, row) =
         match resolve_streaming_item(state, auth, id, q.media_source_id.as_deref()).await {
             Ok(item) => item,
@@ -580,22 +608,20 @@ async fn stream_item(
     }
 
     // Check if direct play (static=true)
-    if q.static_param.unwrap_or(false) {
-        // Axum also dispatches HEAD to GET for audio routes without a HEAD handler.
-        if method == Method::GET
-            && let Some(response) = try_direct_link_redirect(
-                state,
-                auth,
-                &row,
-                &path,
-                DirectLinkRequest {
-                    request_type: DirectLinkRequestType::Stream,
-                    headers: &headers,
-                    connect_info,
-                    play_session_id: q.play_session_id.as_deref(),
-                },
-            )
-            .await
+    if is_direct_stream_request(&q) {
+        if let Some(response) = try_direct_link_redirect(
+            state,
+            auth,
+            &row,
+            &path,
+            DirectLinkRequest {
+                request_type: DirectLinkRequestType::Stream,
+                headers: &headers,
+                connect_info,
+                play_session_id: q.play_session_id.as_deref(),
+            },
+        )
+        .await
         {
             if response.status() == StatusCode::FOUND
                 && let Some(cd_path) = clouddrive_local_media_path(&row)
@@ -1297,6 +1323,117 @@ async fn start_hls_playlist_with_optional_fallback(
     }
 }
 
+enum FastHlsReuseOutcome {
+    Served(Response),
+    FallThrough { force_software_fallback: bool },
+}
+
+async fn try_reuse_fast_hls_playlist(
+    state: &ApiState,
+    auth: &AuthenticatedUser,
+    q: &StreamQuery,
+    parsed_id: i64,
+    media_source_id: &Option<String>,
+    user_id_str: &str,
+) -> FastHlsReuseOutcome {
+    let candidate = hls_playback(q, auth, parsed_id);
+    if !state
+        .transcode_manager
+        .has_hls_session(&candidate.session_id)
+    {
+        return FastHlsReuseOutcome::FallThrough {
+            force_software_fallback: false,
+        };
+    }
+    if let Some(response) = media_playback_denial(state, auth.user_id).await {
+        return FastHlsReuseOutcome::Served(response);
+    }
+    if let Some(response) = transcode_policy_denial(
+        state,
+        auth.user_id,
+        &candidate.video_codec,
+        &candidate.audio_codec,
+    )
+    .await
+    {
+        return FastHlsReuseOutcome::Served(response);
+    }
+    let request_meta = emby_media::transcode::HlsRequestMetadata {
+        requested_item_id: parsed_id.to_string(),
+        media_source_id: media_source_id.clone(),
+        access_epoch: state.visible_library_ids_epoch(),
+        catalog_epoch: state.media_read_cache_epoch(),
+    };
+    let candidate_params = build_transcode_params_without_item(
+        state,
+        q,
+        candidate.video_codec,
+        candidate.audio_codec,
+        "hls".into(),
+        Some(3),
+        Some(candidate.session_id.clone()),
+    )
+    .await;
+    let Some(handle) = state.transcode_manager.try_reuse_hls_session(
+        &candidate.session_id,
+        &candidate.device_id,
+        user_id_str,
+        &request_meta,
+        &candidate_params,
+    ) else {
+        return FastHlsReuseOutcome::FallThrough {
+            force_software_fallback: false,
+        };
+    };
+    match wait_for_playlist(
+        &handle.playlist_path,
+        handle.exit_rx,
+        std::time::Duration::from_secs(12),
+    )
+    .await
+    {
+        Ok(content) => FastHlsReuseOutcome::Served(hls_playlist_ok_response(
+            &content,
+            auth,
+            q.media_source_id.as_deref(),
+        )),
+        Err(error) => {
+            let allow_hw_fallback = candidate_params.hw_accel.is_some()
+                && state
+                    .runtime_config
+                    .read()
+                    .await
+                    .allow_hw_transcode_software_fallback;
+            if allow_hw_fallback
+                && handle
+                    .exit_failed
+                    .load(std::sync::atomic::Ordering::Acquire)
+            {
+                tracing::debug!(
+                    session_id = %candidate.session_id,
+                    item_id = %request_meta.requested_item_id,
+                    %error,
+                    "Hardware HLS session failed during fast-path reuse; switching directly to software fallback"
+                );
+                FastHlsReuseOutcome::FallThrough {
+                    force_software_fallback: true,
+                }
+            } else {
+                tracing::warn!(
+                    session_id = %candidate.session_id,
+                    item_id = %request_meta.requested_item_id,
+                    playlist = %handle.playlist_path.display(),
+                    %error,
+                    "HLS playlist did not become ready"
+                );
+                FastHlsReuseOutcome::Served(
+                    (StatusCode::SERVICE_UNAVAILABLE, "Playlist not ready yet").into_response(),
+                )
+            }
+        }
+    }
+}
+
 async fn hls_media_playlist(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
@@ -1305,97 +1442,27 @@ async fn hls_media_playlist(
 ) -> Response {
     let media_source_id = normalized_media_source_id(&q);
     let user_id_str = auth.user_id.to_string();
+    let mut force_software_fallback = false;
 
     // Fast path for repeated `main.m3u8` refreshes on an already-authorized HLS
     // session: reuse in memory with zero PG queries as long as permissions,
     // catalog epochs, and transcode/encoder parameters are unchanged.
     if let Some(parsed_id) = parse_media_id(&id) {
-        let candidate = hls_playback(&q, &auth, parsed_id);
-        if state
-            .transcode_manager
-            .has_hls_session(&candidate.session_id)
+        match try_reuse_fast_hls_playlist(
+            &state,
+            &auth,
+            &q,
+            parsed_id,
+            &media_source_id,
+            &user_id_str,
+        )
+        .await
         {
-            if let Some(response) = media_playback_denial(&state, auth.user_id).await {
-                return response;
-            }
-            if let Some(response) = transcode_policy_denial(
-                &state,
-                auth.user_id,
-                &candidate.video_codec,
-                &candidate.audio_codec,
-            )
-            .await
-            {
-                return response;
-            }
-            let request_meta = emby_media::transcode::HlsRequestMetadata {
-                requested_item_id: parsed_id.to_string(),
-                media_source_id: media_source_id.clone(),
-                access_epoch: state.visible_library_ids_epoch(),
-                catalog_epoch: state.media_read_cache_epoch(),
-            };
-            let candidate_params = build_transcode_params_without_item(
-                &state,
-                &q,
-                candidate.video_codec,
-                candidate.audio_codec,
-                "hls".into(),
-                Some(3),
-                Some(candidate.session_id.clone()),
-            )
-            .await;
-            if let Some(handle) = state.transcode_manager.try_reuse_hls_session(
-                &candidate.session_id,
-                &candidate.device_id,
-                &user_id_str,
-                &request_meta,
-                &candidate_params,
-            ) {
-                match wait_for_playlist(
-                    &handle.playlist_path,
-                    handle.exit_rx,
-                    std::time::Duration::from_secs(12),
-                )
-                .await
-                {
-                    Ok(content) => {
-                        return hls_playlist_ok_response(
-                            &content,
-                            &auth,
-                            q.media_source_id.as_deref(),
-                        );
-                    }
-                    Err(error) => {
-                        let allow_hw_fallback = candidate_params.hw_accel.is_some()
-                            && state
-                                .runtime_config
-                                .read()
-                                .await
-                                .allow_hw_transcode_software_fallback;
-                        if allow_hw_fallback
-                            && handle
-                                .exit_failed
-                                .load(std::sync::atomic::Ordering::Acquire)
-                        {
-                            tracing::debug!(
-                                session_id = %candidate.session_id,
-                                item_id = %request_meta.requested_item_id,
-                                %error,
-                                "Hardware HLS session failed during fast-path reuse; falling through for software fallback"
-                            );
-                        } else {
-                            tracing::warn!(
-                                session_id = %candidate.session_id,
-                                item_id = %request_meta.requested_item_id,
-                                playlist = %handle.playlist_path.display(),
-                                %error,
-                                "HLS playlist did not become ready"
-                            );
-                            return (StatusCode::SERVICE_UNAVAILABLE, "Playlist not ready yet")
-                                .into_response();
-                        }
-                    }
-                }
+            FastHlsReuseOutcome::Served(response) => return response,
+            FastHlsReuseOutcome::FallThrough {
+                force_software_fallback: fallback,
+            } => {
+                force_software_fallback = fallback;
             }
         }
     }
@@ -1447,6 +1514,34 @@ async fn hls_media_playlist(
         access_epoch,
         catalog_epoch,
     };
+
+    if force_software_fallback {
+        let item_id_str = item_id.to_string();
+        return match state
+            .transcode_manager
+            .start_hls_software_fallback(
+                params,
+                session_id.clone(),
+                device_id,
+                item_id_str.clone(),
+                user_id_str,
+                request_meta,
+            )
+            .await
+        {
+            Ok(sw_handle) => {
+                hls_playlist_response(
+                    sw_handle,
+                    &session_id,
+                    &item_id_str,
+                    &auth,
+                    q.media_source_id.as_deref(),
+                )
+                .await
+            }
+            Err(e) => e.into_response(),
+        };
+    }
 
     let allow_hw_fallback = params.hw_accel.is_some()
         && state
@@ -1953,13 +2048,18 @@ fn hls_subtitle_playlist(request: SubtitlePlaylist<'_>) -> String {
             manifest_subtitles
         };
         let duration = runtime_ticks.saturating_add(TICKS_PER_SECOND - 1) / TICKS_PER_SECOND;
+        let mut direct_query = format!("AddVttTimeMap=true&{timing_query}");
+        if !encoded_token.is_empty() {
+            direct_query.push_str("&api_key=");
+            direct_query.push_str(encoded_token);
+        }
         playlist.push_str(&format!(
             "#EXT-X-TARGETDURATION:{duration}\n\
              #EXT-X-VERSION:3\n\
              #EXT-X-MEDIA-SEQUENCE:0\n\
              #EXT-X-PLAYLIST-TYPE:VOD\n\
              #EXTINF:{duration},\n\
-             {media_source_id}/Subtitles/{current_subtitle_stream_index}/Stream.{manifest_subtitles}?AddVttTimeMap=true&{timing_query}\n\
+             {media_source_id}/Subtitles/{current_subtitle_stream_index}/Stream.{manifest_subtitles}?{direct_query}\n\
              #EXT-X-ENDLIST\n"
         ));
         return playlist;
@@ -2131,12 +2231,12 @@ fn subtitle_segment_window(
     length: i32,
     runtime_ticks: Option<i64>,
     clock: HlsClock,
-) -> Option<HlsSubtitleSegment> {
+) -> Option<subtitles::HlsSubtitleWindow> {
     let (index, extension) = split_hls_segment_file(segment_file)?;
     if !extension.eq_ignore_ascii_case("vtt") {
         return None;
     }
-    HlsSubtitleSegment::at_clock(index.parse().ok()?, length, runtime_ticks?, clock)
+    subtitles::HlsSubtitleWindow::at_clock(index.parse().ok()?, length, runtime_ticks?, clock)
 }
 
 async fn serve_hls_subtitle_segment(
@@ -2273,11 +2373,16 @@ async fn serve_hls_segment_file(
     if include_body {
         match tokio::fs::File::open(path).await {
             Ok(file) => {
+                let content_length = file.metadata().await.ok().map(|meta| meta.len());
                 let stream =
                     ReaderStream::with_capacity(file, crate::media_io::MEDIA_STREAM_BUFFER_BYTES);
-                Response::builder()
+                let mut builder = Response::builder()
                     .status(StatusCode::OK)
-                    .header(header::CONTENT_TYPE, content_type)
+                    .header(header::CONTENT_TYPE, content_type);
+                if let Some(len) = content_length {
+                    builder = builder.header(header::CONTENT_LENGTH, len.to_string());
+                }
+                builder
                     .body(Body::from_stream(stream))
                     .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
             }
@@ -2350,19 +2455,25 @@ fn missing_dynamic_hls_segment_response(include_body: bool) -> Response {
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
 
+const MISSING_HLS_SUBTITLE_SEGMENT_ERROR: &str =
+    "Exception of type 'MediaBrowser.Common.Extensions.ResourceNotFoundException' was thrown.";
+
 fn missing_hls_subtitle_segment_response(include_body: bool) -> Response {
     if include_body {
         return (
             StatusCode::NOT_FOUND,
             [(header::CONTENT_TYPE, "text/plain")],
-            "Exception of type 'MediaBrowser.Common.Extensions.ResourceNotFoundException' was thrown.",
+            MISSING_HLS_SUBTITLE_SEGMENT_ERROR,
         )
             .into_response();
     }
     Response::builder()
         .status(StatusCode::NOT_FOUND)
         .header(header::CONTENT_TYPE, "text/plain")
-        .header(header::CONTENT_LENGTH, "230")
+        .header(
+            header::CONTENT_LENGTH,
+            MISSING_HLS_SUBTITLE_SEGMENT_ERROR.len().to_string(),
+        )
         .body(Body::empty())
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
@@ -2810,6 +2921,27 @@ mod tests {
              #EXT-X-ENDLIST\n"
         );
         assert_eq!(hls_subtitle_duration_text(12_500_000), "1.25");
+
+        let with_token = hls_subtitle_playlist(SubtitlePlaylist {
+            media_source_id: "mediasource_42",
+            current_subtitle_stream_index: 3,
+            subtitle_segment_length: 0,
+            runtime_ticks: Some(15_725_120_000),
+            manifest_subtitles: "vtt",
+            encoded_token: "tok123",
+            clock: HlsClock::new(None, Some(112_500)),
+            ..Default::default()
+        });
+        assert!(with_token.contains(
+            "mediasource_42/Subtitles/3/Stream.vtt?AddVttTimeMap=true&VttTimestampMap=112500&api_key=tok123"
+        ));
+
+        let head_missing = missing_hls_subtitle_segment_response(false);
+        assert_eq!(head_missing.status(), StatusCode::NOT_FOUND);
+        assert_eq!(
+            head_missing.headers()[header::CONTENT_LENGTH],
+            MISSING_HLS_SUBTITLE_SEGMENT_ERROR.len().to_string()
+        );
     }
 
     #[test]
@@ -3071,6 +3203,7 @@ mod tests {
         .unwrap();
         let seg_resp = routes.oneshot(seg_req).await.unwrap();
         assert_eq!(seg_resp.status(), StatusCode::OK);
+        assert_eq!(seg_resp.headers()[header::CONTENT_LENGTH], "8");
         let seg_bytes = to_bytes(seg_resp.into_body(), 4096).await.unwrap();
         assert_eq!(&seg_bytes[..], b"ts-bytes");
 

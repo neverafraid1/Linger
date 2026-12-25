@@ -141,6 +141,7 @@ pub(super) async fn get_remote_images(
     Path(id): Path<String>,
     Query(q): Query<RemoteImagesQuery>,
 ) -> AppResult<impl IntoResponse> {
+    require_admin(&auth)?;
     let row = match require_metadata_read_resource(&state, &auth, &id).await? {
         MetadataReadResource::Collection(collection) => {
             return get_collection_remote_images(&state, &collection, &q).await;
@@ -574,7 +575,9 @@ pub(super) async fn download_remote_image(
 
     let download = async move {
         let _download_claim = download_claim;
-        save_remote_image(&state, owner_type, item_id, &image_type, None, &url).await
+        save_remote_image(&state, owner_type, item_id, &image_type, None, &url).await?;
+        state.broadcast_image_change(item_id);
+        Ok::<(), AppError>(())
     };
     if query.wait {
         download.await?;

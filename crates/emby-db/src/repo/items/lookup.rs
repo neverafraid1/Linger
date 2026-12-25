@@ -816,30 +816,48 @@ pub async fn get_similar_items(
         ""
     };
     let similar_sql = format!(
-        r#"SELECT * FROM (
-               SELECT DISTINCT ON (CASE WHEN media_items.type = 'Movie' THEN media_items.id ELSE version.id END)
-                      {SELECT_COLS}
-                 FROM media_versions version
-                 JOIN media_entities media_items ON media_items.id = version.entity_id
-                WHERE version.id != $1
-                  AND (media_items.type <> 'Movie' OR media_items.id <> (
-                      SELECT entity_id FROM media_versions WHERE id = $1
-                  ))
+        r#"WITH ranked_entities AS (
+               SELECT media_items.id,
+                      media_items.primary_version_id,
+                      media_items.community_rating,
+                      media_items.date_created
+                 FROM media_entities media_items
+                WHERE media_items.primary_version_id IS NOT NULL
+                  AND media_items.id <> (SELECT entity_id FROM media_versions WHERE id = $1)
                   AND media_items.type = $2
                   {partial_genres_guard}
                   AND media_items.library_id = ANY($4)
                   AND (media_items.type = 'Series' OR media_items.is_folder = FALSE)
-                  AND media_items.genres ?| (SELECT array_agg(g) FROM jsonb_array_elements_text(
-                      (SELECT entity.genres FROM media_versions selected JOIN media_entities entity ON entity.id = selected.entity_id WHERE selected.id = $1)
-                  ) g)
+                  AND media_items.genres ?| (
+                      SELECT array_agg(g)
+                        FROM jsonb_array_elements_text(
+                            COALESCE(
+                                (
+                                    SELECT CASE
+                                               WHEN jsonb_typeof(entity.genres) = 'array' THEN entity.genres
+                                               ELSE '[]'::jsonb
+                                           END
+                                      FROM media_versions selected
+                                      JOIN media_entities entity ON entity.id = selected.entity_id
+                                     WHERE selected.id = $1
+                                ),
+                                '[]'::jsonb
+                            )
+                        ) AS g
+                  )
                   AND {policy_filter}
-                ORDER BY CASE WHEN media_items.type = 'Movie' THEN media_items.id ELSE version.id END,
-                         media_items.community_rating DESC NULLS LAST,
+                ORDER BY media_items.community_rating DESC NULLS LAST,
                          media_items.date_created DESC,
-                         version.id ASC
-           ) AS ranked_items
-           ORDER BY ranked_items.community_rating DESC NULLS LAST, ranked_items.date_created DESC
-           LIMIT $3"#,
+                         media_items.id ASC
+                LIMIT $3
+           )
+           SELECT {SELECT_COLS}
+             FROM ranked_entities
+             JOIN media_versions version ON version.id = ranked_entities.primary_version_id
+             JOIN media_entities media_items ON media_items.id = ranked_entities.id
+            ORDER BY ranked_entities.community_rating DESC NULLS LAST,
+                     ranked_entities.date_created DESC,
+                     ranked_entities.id ASC"#,
     );
     let rows = sqlx::query_as::<_, MediaItemRow>(sqlx::AssertSqlSafe(similar_sql))
         .bind(item_id)

@@ -1,10 +1,12 @@
 //! Use XML events to identify direct children. Copy untouched byte ranges
 //! verbatim so vendor extensions do not go through a lossy serialization.
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 
 use quick_xml::{Reader, events::Event};
 
 use crate::nfo::{NfoActor, field_locked, parse_str};
+
+const MANAGED_PROVIDER_TAGS: [&str; 4] = ["tmdbid", "imdbid", "tvdbid", "bangumiid"];
 
 struct Child<'a> {
     name: String,
@@ -21,6 +23,7 @@ struct Document<'a> {
 
 impl<'a> Document<'a> {
     fn parse(xml: &'a str) -> Option<Self> {
+        let xml = xml.strip_prefix('\u{FEFF}').unwrap_or(xml);
         let mut reader = Reader::from_str(xml);
         reader.config_mut().check_comments = true;
         let mut children = Vec::new();
@@ -104,15 +107,81 @@ fn child<'a>(xml: &'a str, start: usize, end: usize, name: &[u8]) -> Option<Chil
 }
 
 pub(super) fn apply(existing: &str, generated: &str) -> Option<String> {
-    let original = Document::parse(existing)?;
-    let local = parse_str(existing).ok()?;
+    let stripped = existing.strip_prefix('\u{FEFF}').unwrap_or(existing);
+    let original = Document::parse(stripped)?;
+    let local = parse_str(stripped).ok()?;
     if local.lock_data {
         return Some(existing.to_owned());
     }
-    patch(original, generated, &local.locked_fields, false)
+    let generated_meta = parse_str(generated).ok()?;
+    let identity_changed =
+        managed_provider_identity_changed(&local.provider_ids, &generated_meta.provider_ids);
+    patch(
+        original,
+        generated,
+        &local.locked_fields,
+        false,
+        identity_changed,
+    )
 }
 
-fn patch(original: Document<'_>, generated: &str, locks: &[String], actor: bool) -> Option<String> {
+fn managed_provider_identity_changed(
+    existing_ids: &HashMap<String, String>,
+    generated_ids: &HashMap<String, String>,
+) -> bool {
+    const PROVIDERS: [&str; 4] = ["Tmdb", "Imdb", "Tvdb", "Bangumi"];
+    let has_generated = PROVIDERS
+        .iter()
+        .any(|key| generated_ids.get(*key).is_some_and(|v| !v.is_empty()));
+    if !has_generated {
+        return false;
+    }
+    PROVIDERS.iter().any(
+        |key| match (existing_ids.get(*key), generated_ids.get(*key)) {
+            (Some(old), Some(new)) => !old.eq_ignore_ascii_case(new),
+            (Some(_), None) => true,
+            _ => false,
+        },
+    )
+}
+
+fn is_managed_uniqueid_element(xml: &str) -> bool {
+    let mut reader = Reader::from_str(xml);
+    loop {
+        match reader.read_event() {
+            Ok(Event::Start(ref tag) | Event::Empty(ref tag)) => {
+                return tag
+                    .attributes()
+                    .flatten()
+                    .find(|attr| attr.key.as_ref().eq_ignore_ascii_case(b"type"))
+                    .is_some_and(|attr| {
+                        let provider = String::from_utf8_lossy(attr.value.as_ref());
+                        matches!(
+                            provider.trim().to_ascii_lowercase().as_str(),
+                            "tmdb"
+                                | "themoviedb"
+                                | "imdb"
+                                | "tvdb"
+                                | "thetvdb"
+                                | "bangumi"
+                                | "bgm"
+                                | "bgm.tv"
+                        )
+                    });
+            }
+            Ok(Event::Comment(_)) => continue,
+            _ => return false,
+        }
+    }
+}
+
+fn patch(
+    original: Document<'_>,
+    generated: &str,
+    locks: &[String],
+    actor: bool,
+    identity_changed: bool,
+) -> Option<String> {
     let mut fields = BTreeMap::<String, VecDeque<&str>>::new();
     let mut actors = Vec::new();
     for item in Document::parse(generated)?.children {
@@ -127,13 +196,36 @@ fn patch(original: Document<'_>, generated: &str, locks: &[String], actor: bool)
             fields.entry(item.name).or_default().push_back(item.xml);
         }
     }
+
+    let replace_provider_ids = !actor
+        && !field_locked(locks, "providerids")
+        && MANAGED_PROVIDER_TAGS
+            .iter()
+            .any(|tag| fields.contains_key(*tag));
+    if replace_provider_ids {
+        for tag in MANAGED_PROVIDER_TAGS {
+            fields.entry(tag.to_owned()).or_default();
+        }
+    }
+    let replace_actors =
+        !actor && !field_locked(locks, "actor") && (!actors.is_empty() || identity_changed);
+
     let mut out = String::with_capacity(original.xml.len());
     let mut cursor = 0;
     for item in &original.children {
         out.push_str(original.xml.get(cursor..item.start)?);
         cursor = item.start + item.xml.len();
-        if item.name == "actor" && !actors.is_empty() {
-            out.push_str(&patch_actor(item.xml, &mut actors)?);
+        let after = original.xml.get(cursor..).unwrap_or_default();
+        if item.name == "actor" && replace_actors {
+            match patch_actor(item.xml, &mut actors)? {
+                Some(patched_actor) => out.push_str(&patched_actor),
+                None => remove_element(&mut out, item.xml, after),
+            }
+        } else if item.name == "uniqueid"
+            && replace_provider_ids
+            && is_managed_uniqueid_element(item.xml)
+        {
+            remove_element(&mut out, item.xml, after);
         } else if item.name == "set"
             || (actor
                 && matches!(
@@ -144,7 +236,10 @@ fn patch(original: Document<'_>, generated: &str, locks: &[String], actor: bool)
             fields.remove(&item.name);
             out.push_str(item.xml);
         } else if let Some(values) = fields.get_mut(&item.name) {
-            replace_field(&mut out, item.xml, values.pop_front());
+            match values.pop_front() {
+                Some(replacement) => replace_field(&mut out, item.xml, Some(replacement)),
+                None => remove_element(&mut out, item.xml, after),
+            }
         } else {
             out.push_str(item.xml);
         }
@@ -155,6 +250,21 @@ fn patch(original: Document<'_>, generated: &str, locks: &[String], actor: bool)
         .chain(actors.into_iter().map(|(_, xml)| xml))
         .collect();
     original.finish(out, cursor, additions)
+}
+
+fn remove_element(out: &mut String, original: &str, after: &str) {
+    if !original.contains("<!--") && (after.starts_with('\n') || after.starts_with("\r\n")) {
+        let trimmed = out.trim_end_matches([' ', '\t']);
+        if let Some(without_lf) = trimmed.strip_suffix("\r\n") {
+            out.truncate(without_lf.len());
+            return;
+        }
+        if let Some(without_lf) = trimmed.strip_suffix('\n') {
+            out.truncate(without_lf.len());
+            return;
+        }
+    }
+    replace_field(out, original, None);
 }
 
 // Comments within a managed leaf can be interleaved with the old text.
@@ -185,10 +295,8 @@ fn read_actor(xml: &str) -> Option<NfoActor> {
         .pop()
 }
 
-fn patch_actor(existing: &str, actors: &mut Vec<(NfoActor, &str)>) -> Option<String> {
-    let Some(actor) = read_actor(existing) else {
-        return Some(existing.to_owned());
-    };
+fn patch_actor(existing: &str, actors: &mut Vec<(NfoActor, &str)>) -> Option<Option<String>> {
+    let actor = read_actor(existing)?;
     let index = actors
         .iter()
         .position(|(other, _)| {
@@ -203,8 +311,8 @@ fn patch_actor(existing: &str, actors: &mut Vec<(NfoActor, &str)>) -> Option<Str
                 .position(|(other, _)| actor.name.eq_ignore_ascii_case(&other.name))
         });
     let Some(index) = index else {
-        return Some(existing.to_owned());
+        return Some(None);
     };
     let (_, updated) = actors.remove(index);
-    patch(Document::parse(existing)?, updated, &[], true)
+    patch(Document::parse(existing)?, updated, &[], true, false).map(Some)
 }

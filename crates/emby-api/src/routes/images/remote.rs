@@ -1,6 +1,23 @@
 use super::*;
 use crate::routes::access::require_admin;
 
+fn broadcast_owner_image_change(state: &ApiState, id: &str, owner: ImageOwner) {
+    if let Some(public_id) = parse_media_id(id).or_else(|| {
+        (owner.storage_type != "Entity" && owner.storage_id > 3).then_some(owner.storage_id)
+    }) {
+        state.broadcast_image_change(public_id);
+    }
+}
+
+fn remote_image_lock_key(
+    owner_type: &str,
+    owner_id: i64,
+    canonical_image_type: &str,
+    index: Option<i32>,
+) -> String {
+    format!("remote-image:{owner_type}:{owner_id}:{canonical_image_type}:{index:?}")
+}
+
 async fn save_uploaded_image(
     state: &ApiState,
     auth: &AuthenticatedUser,
@@ -23,11 +40,7 @@ async fn save_uploaded_image(
     )
     .await?;
     clear_taxonomy_auto_image(state, owner.storage_type, owner.storage_id, image_type).await?;
-    if owner.storage_type == "Entity"
-        && let Some(item_id) = parse_media_id(id)
-    {
-        state.broadcast_image_change(item_id);
-    }
+    broadcast_owner_image_change(state, id, owner);
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -49,11 +62,7 @@ async fn delete_owned_image(
     )
     .await?;
     clear_taxonomy_auto_image(state, owner.storage_type, owner.storage_id, image_type).await?;
-    if owner.storage_type == "Entity"
-        && let Some(item_id) = parse_media_id(id)
-    {
-        state.broadcast_image_change(item_id);
-    }
+    broadcast_owner_image_change(state, id, owner);
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -123,6 +132,7 @@ pub(super) async fn update_image_index(
         return Err(AppError::NotFound("Image not found".into()));
     }
     state.invalidate_media_read_cache().await;
+    broadcast_owner_image_change(&state, &id, owner);
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -144,6 +154,7 @@ pub(super) async fn update_image_from_url(
     )
     .await?;
     clear_taxonomy_auto_image(&state, owner.storage_type, owner.storage_id, &image_type).await?;
+    broadcast_owner_image_change(&state, &id, owner);
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -155,9 +166,12 @@ pub(crate) async fn save_remote_image(
     index: Option<i32>,
     url: &str,
 ) -> AppResult<()> {
-    let lock = state.remote_image_download_lock(format!(
-        "remote-image:{owner_type}:{owner_id}:{}:{url}",
-        image_type.to_ascii_lowercase()
+    let canonical_type = canonical_image_type(image_type);
+    let lock = state.remote_image_download_lock(remote_image_lock_key(
+        owner_type,
+        owner_id,
+        &canonical_type,
+        index,
     ));
     let _guard = lock.lock().await;
     let _permit = state.acquire_remote_image_download_permit().await?;
@@ -178,7 +192,7 @@ pub(crate) async fn save_remote_image(
         state,
         owner_type,
         owner_id,
-        image_type,
+        &canonical_type,
         index,
         &bytes,
         content_type.as_deref(),
@@ -462,4 +476,28 @@ pub(super) async fn get_remote_image(
         _ => return (StatusCode::BAD_REQUEST, "image_url required").into_response(),
     };
     proxy_remote_image_response(&state, &url).await
+}
+
+#[cfg(test)]
+mod remote_tests {
+    use super::*;
+
+    #[test]
+    fn remote_image_lock_key_serializes_same_slot_across_urls_and_separates_indices() {
+        let primary_a =
+            remote_image_lock_key("Entity", 42, &canonical_image_type("primary"), Some(0));
+        let primary_b =
+            remote_image_lock_key("Entity", 42, &canonical_image_type("PRIMARY"), Some(0));
+        assert_eq!(primary_a, "remote-image:Entity:42:Primary:Some(0)");
+        assert_eq!(primary_a, primary_b);
+
+        let backdrop_0 =
+            remote_image_lock_key("Entity", 42, &canonical_image_type("backdrop"), Some(0));
+        let backdrop_1 =
+            remote_image_lock_key("Entity", 42, &canonical_image_type("backdrop"), Some(1));
+        let backdrop_append =
+            remote_image_lock_key("Entity", 42, &canonical_image_type("backdrop"), None);
+        assert_ne!(backdrop_0, backdrop_1);
+        assert_ne!(backdrop_0, backdrop_append);
+    }
 }

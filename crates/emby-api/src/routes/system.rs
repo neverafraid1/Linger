@@ -31,7 +31,9 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::middleware::auth::AuthenticatedUser;
-use crate::routes::access::{client_network_settings, is_in_endpoint_network, resolve_client_ip};
+use crate::routes::access::{
+    client_network_settings, is_in_endpoint_network, resolve_client_ip_with_networks,
+};
 use crate::routes::library::emby_date;
 use crate::state::{ApiState, ServerControl, WsConnectionGuard, normalize_log_level};
 use std::{
@@ -759,7 +761,8 @@ async fn get_endpoint_info(
 ) -> AppResult<impl IntoResponse> {
     let (is_behind_proxy, local_networks) = client_network_settings(&state).await?;
     let peer_ip = connect_info.map(|Extension(ConnectInfo(addr))| addr.ip());
-    let client_ip = resolve_client_ip(&headers, peer_ip, is_behind_proxy);
+    let client_ip =
+        resolve_client_ip_with_networks(&headers, peer_ip, is_behind_proxy, &local_networks);
 
     Ok(Json(endpoint_info(client_ip, &local_networks)))
 }
@@ -1169,6 +1172,7 @@ async fn update_configuration(
     Json(body): Json<Value>,
 ) -> AppResult<impl IntoResponse> {
     require_server_feature(&state, &auth, "ManageServer").await?;
+    let _config_guard = state.system_config_update_lock.lock().await;
 
     let mut db_updates: Vec<(&'static str, Option<String>)> = Vec::new();
 
@@ -1499,12 +1503,21 @@ async fn update_configuration(
             }
         });
 
+    let branding_updated = body
+        .get("LoginDisclaimer")
+        .and_then(Value::as_str)
+        .is_some()
+        || body.get("CustomCss").and_then(Value::as_str).is_some();
+
     // 2. 单事务提交所有持久化配置
     let batch_refs: Vec<(&str, Option<&str>)> = db_updates
         .iter()
         .map(|(key, value)| (*key, value.as_deref()))
         .collect();
     emby_db::repo::settings::apply_batch(&state.db, &batch_refs).await?;
+    if branding_updated {
+        crate::routes::misc::invalidate_branding_cache(&state);
+    }
 
     // 3. 应用进程内日志级别并一次性获取写锁热更新 RuntimeConfig
     if let Some(level) = validated_log_level {
@@ -1739,6 +1752,7 @@ async fn update_config_section(
     Json(body): Json<Value>,
 ) -> AppResult<impl IntoResponse> {
     require_server_feature(&state, &auth, "ManageServer").await?;
+    let _config_guard = state.system_config_update_lock.lock().await;
 
     let defaults = config_section_defaults(&key).ok_or_else(|| AppError::PlainText {
         status: StatusCode::INTERNAL_SERVER_ERROR,
@@ -1973,6 +1987,36 @@ struct LogLinesQuery {
     sanitize: Option<bool>,
 }
 
+async fn scan_log_lines_from_reader<R: tokio::io::AsyncRead + Unpin>(
+    reader: R,
+    log_name: &str,
+    start: usize,
+    limit: usize,
+) -> AppResult<(Vec<String>, i64)> {
+    let mut lines = Vec::with_capacity(limit.min(1_024));
+    let mut total = 0_usize;
+    let mut reader = BufReader::new(reader);
+    let mut buf = Vec::with_capacity(512);
+    loop {
+        buf.clear();
+        let bytes_read = reader.read_until(b'\n', &mut buf).await.map_err(|error| {
+            AppError::InternalError(format!("Cannot read log file '{log_name}': {error}"))
+        })?;
+        if bytes_read == 0 {
+            break;
+        }
+        if total >= start && lines.len() < limit {
+            let mut slice = buf.as_slice();
+            if let Some(without_lf) = slice.strip_suffix(b"\n") {
+                slice = without_lf.strip_suffix(b"\r").unwrap_or(without_lf);
+            }
+            lines.push(String::from_utf8_lossy(slice).into_owned());
+        }
+        total += 1;
+    }
+    Ok((lines, total as i64))
+}
+
 async fn get_log_lines(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
@@ -1984,17 +2028,7 @@ async fn get_log_lines(
     // Emby reports the total line count by default but returns no line bodies
     // until the caller explicitly asks for a Limit.
     let limit = q.limit.unwrap_or(0).max(0) as usize;
-    let mut lines = Vec::with_capacity(limit.min(1_024));
-    let mut total = 0_i64;
-    let mut reader = BufReader::new(file).lines();
-    while let Some(line) = reader.next_line().await.map_err(|error| {
-        AppError::InternalError(format!("Cannot read log file '{name}': {error}"))
-    })? {
-        if total >= start as i64 && lines.len() < limit {
-            lines.push(line);
-        }
-        total += 1;
-    }
+    let (lines, total) = scan_log_lines_from_reader(file, &name, start, limit).await?;
 
     Ok(Json(serde_json::json!({
         "Items": lines,
@@ -2204,9 +2238,11 @@ mod tests {
     use super::{
         available_type_options_for_content_type, config_section_defaults,
         config_section_setting_key, config_value_matches_default, default_library_options,
-        effective_library_options, endpoint_info, normalize_mac_address, resolve_client_ip,
-        resolved_hardware_acceleration_setting, server_feature_denied_message, stage_bounded_i64,
+        effective_library_options, endpoint_info, normalize_mac_address,
+        resolve_client_ip_with_networks, resolved_hardware_acceleration_setting,
+        scan_log_lines_from_reader, server_feature_denied_message, stage_bounded_i64,
     };
+    use crate::routes::access::resolve_client_ip;
     use axum::http::{HeaderMap, HeaderValue};
     use emby_core::error::AppError;
     use serde_json::json;
@@ -2343,10 +2379,11 @@ mod tests {
             HeaderValue::from_static("::ffff:127.0.0.1"),
         );
         let peer = Some("::ffff:203.0.113.9".parse()?);
-        let forwarded = resolve_client_ip(&headers, peer, true);
+        let mapped_subnet = ["::ffff:203.0.113.0/120".into()];
+        assert_eq!(resolve_client_ip(&headers, peer, true), peer);
+        let forwarded = resolve_client_ip_with_networks(&headers, peer, true, &mapped_subnet);
         let mapped = resolve_client_ip(&headers, peer, false);
         let ipv4 = Some("203.0.113.9".parse()?);
-        let mapped_subnet = ["::ffff:203.0.113.0/120".into()];
         let mapped_host = ["::ffff:203.0.113.9".into()];
         let outside = json!({ "IsLocal": false, "IsInNetwork": false });
         let inside = json!({ "IsLocal": false, "IsInNetwork": true });
@@ -2415,5 +2452,30 @@ mod tests {
                     .contains("Bangumi")
             );
         }
+    }
+
+    #[tokio::test]
+    async fn scan_log_lines_reuses_byte_buffer_and_converts_only_requested_window() {
+        let payload = b"line-0\nline-1\r\nline-2\xff\nline-3";
+        let (empty, count_only) = scan_log_lines_from_reader(&payload[..], "test.log", 0, 0)
+            .await
+            .unwrap();
+        assert!(empty.is_empty());
+        assert_eq!(count_only, 4);
+
+        let (window, total) = scan_log_lines_from_reader(&payload[..], "test.log", 1, 2)
+            .await
+            .unwrap();
+        assert_eq!(total, 4);
+        assert_eq!(
+            window,
+            vec!["line-1".to_string(), "line-2\u{fffd}".to_string()]
+        );
+
+        let (tail, total_tail) = scan_log_lines_from_reader(&payload[..], "test.log", 3, 10)
+            .await
+            .unwrap();
+        assert_eq!(total_tail, 4);
+        assert_eq!(tail, vec!["line-3".to_string()]);
     }
 }

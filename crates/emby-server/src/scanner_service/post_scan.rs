@@ -130,6 +130,49 @@ async fn run_media_phase<O: MediaPhaseOps>(
     Ok(())
 }
 
+/// Scrape all `Series` items concurrently up to `concurrency`, wait for the
+/// phase barrier so parent provider IDs and any duplicate-series merges commit,
+/// and then scrape all `Season` items concurrently up to `concurrency`.
+async fn run_hierarchy_phases<O: MediaPhaseOps>(
+    ops: &Arc<O>,
+    hierarchy_items: &[QueuedMetadataItem],
+    concurrency: usize,
+    cancel_rx: Option<&tokio::sync::watch::Receiver<bool>>,
+) -> anyhow::Result<()> {
+    let mut series_items = Vec::new();
+    let mut season_items = Vec::new();
+    for item in hierarchy_items {
+        if item.item_type.eq_ignore_ascii_case("Series") {
+            series_items.push(item.clone());
+        } else {
+            season_items.push(item.clone());
+        }
+    }
+    if !series_items.is_empty() && !media_phase_cancelled(cancel_rx) {
+        run_media_phase(
+            ops,
+            &series_items,
+            None,
+            concurrency,
+            cancel_rx,
+            MediaPhase::Metadata,
+        )
+        .await?;
+    }
+    if !season_items.is_empty() && !media_phase_cancelled(cancel_rx) {
+        run_media_phase(
+            ops,
+            &season_items,
+            None,
+            concurrency,
+            cancel_rx,
+            MediaPhase::Metadata,
+        )
+        .await?;
+    }
+    Ok(())
+}
+
 /// Decouple metadata scraping (Phase 1) from slow background `ffprobe` work
 /// (Phase 2) so cloud mounts with `media_info_concurrency = 1` never block
 /// concurrent metadata enrichment or delay publishing scraped titles/artwork.
@@ -355,24 +398,20 @@ impl PostScan {
     }
 
     async fn process_hierarchy(self: &Arc<Self>, hierarchy_items: &[QueuedMetadataItem]) {
-        if !self.scan.refresh_metadata {
+        if !self.scan.refresh_metadata || hierarchy_items.is_empty() {
             return;
         }
-        // Resolve series provider IDs before processing seasons and episodes.
-        for chunk in hierarchy_items.chunks(POST_SCAN_LOAD_CHUNK) {
-            if scan_is_cancelled(&self.scan.cancel_rx) {
-                break;
-            }
-            let mut preloaded = self.preload(chunk).await;
-            for queued in chunk {
-                if scan_is_cancelled(&self.scan.cancel_rx) {
-                    return;
-                }
-                let row = preloaded.remove(&queued.id);
-                Arc::clone(self)
-                    .scrape_and_notify_item(queued.clone(), row)
-                    .await;
-            }
+        // Resolve Series provider IDs concurrently first, await the phase barrier,
+        // and then resolve Season items concurrently.
+        if let Err(error) = run_hierarchy_phases(
+            self,
+            hierarchy_items,
+            self.scan.enhancements.metadata_scrape_concurrency,
+            self.scan.cancel_rx.as_ref(),
+        )
+        .await
+        {
+            warn!("Hierarchy metadata processing failed: {error}");
         }
     }
 
@@ -1069,6 +1108,74 @@ mod tests {
 
         assert!(!ops.scraped_ids.lock().unwrap().is_empty());
         assert!(ops.probed_ids.lock().unwrap().is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn hierarchy_phases_scrape_series_in_parallel_before_parallel_seasons()
+    -> anyhow::Result<()> {
+        let interleaved = vec![
+            QueuedMetadataItem {
+                id: 1,
+                name: "Show A".into(),
+                item_type: "Series".into(),
+                ..Default::default()
+            },
+            QueuedMetadataItem {
+                id: 101,
+                name: "Show A Season 1".into(),
+                item_type: "Season".into(),
+                ..Default::default()
+            },
+            QueuedMetadataItem {
+                id: 2,
+                name: "Show B".into(),
+                item_type: "Series".into(),
+                ..Default::default()
+            },
+            QueuedMetadataItem {
+                id: 102,
+                name: "Show B Season 1".into(),
+                item_type: "Season".into(),
+                ..Default::default()
+            },
+            QueuedMetadataItem {
+                id: 3,
+                name: "Show C".into(),
+                item_type: "Series".into(),
+                ..Default::default()
+            },
+            QueuedMetadataItem {
+                id: 103,
+                name: "Show C Season 1".into(),
+                item_type: "Season".into(),
+                ..Default::default()
+            },
+        ];
+        let entities = [(1, 1), (2, 2), (3, 3), (101, 101), (102, 102), (103, 103)];
+        let mut mock = MockPostScan::new(true, &entities, &[]);
+        // Barrier(3) on ids 1..=3 proves all 3 Series run concurrently.
+        mock.scrape_barrier = Some(Arc::new(Barrier::new(3)));
+        let ops = Arc::new(mock);
+
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            run_hierarchy_phases(&ops, &interleaved, 3, None),
+        )
+        .await??;
+
+        assert_eq!(ops.max_scrape_concurrency.load(Ordering::Relaxed), 3);
+        let scraped = ops.scraped_ids.lock().unwrap().clone();
+        assert_eq!(scraped.len(), 6);
+        // Every Series (1, 2, 3) completed before any Season (101, 102, 103).
+        assert!(
+            scraped[..3].iter().all(|&id| id <= 3),
+            "scraped={scraped:?}"
+        );
+        assert!(
+            scraped[3..].iter().all(|&id| id >= 100),
+            "scraped={scraped:?}"
+        );
         Ok(())
     }
 }

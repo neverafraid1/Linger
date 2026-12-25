@@ -17,7 +17,7 @@ use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
 use crate::middleware::auth::AuthenticatedUser;
-use crate::routes::access::parse_emby_path_user_id;
+use crate::routes::access::{authorized_item_path_user_id, parse_emby_path_user_id};
 use crate::routes::ensure_json_object;
 use crate::state::ApiState;
 
@@ -193,10 +193,7 @@ fn user_settings_target_user_id(
     auth: &AuthenticatedUser,
     requested_user_id: &str,
 ) -> AppResult<Uuid> {
-    if auth.is_admin {
-        return parse_emby_path_user_id(requested_user_id);
-    }
-    request_user_id(auth, Some(requested_user_id))
+    authorized_item_path_user_id(auth, requested_user_id)
 }
 
 fn display_preferences_user_id(
@@ -416,5 +413,47 @@ mod tests {
             "Looking up client='Emby' must match stored lowercase 'emby' preferences"
         );
         assert_eq!(found.unwrap()["CustomPrefs"]["theme"], "dark");
+    }
+
+    #[test]
+    fn user_settings_target_user_id_validates_uuid_and_forbids_cross_user_access() {
+        let own_id = Uuid::new_v4();
+        let other_id = Uuid::new_v4();
+        let mut auth = AuthenticatedUser {
+            user_id: own_id,
+            user_name: Some("member".into()),
+            is_admin: false,
+            is_api_key: false,
+            device_id: "dev".into(),
+            client_name: None,
+            token: "tok".into(),
+            session_id: "sess".into(),
+        };
+
+        assert_eq!(
+            user_settings_target_user_id(&auth, &own_id.to_string()).unwrap(),
+            own_id
+        );
+        assert_eq!(
+            user_settings_target_user_id(&auth, &own_id.simple().to_string()).unwrap(),
+            own_id
+        );
+        assert!(matches!(
+            user_settings_target_user_id(&auth, &other_id.to_string()),
+            Err(AppError::Forbidden(_))
+        ));
+        assert!(matches!(
+            user_settings_target_user_id(&auth, "not-a-valid-guid"),
+            Err(AppError::PlainText {
+                status: StatusCode::INTERNAL_SERVER_ERROR,
+                ..
+            })
+        ));
+
+        auth.is_admin = true;
+        assert_eq!(
+            user_settings_target_user_id(&auth, &other_id.to_string()).unwrap(),
+            other_id
+        );
     }
 }

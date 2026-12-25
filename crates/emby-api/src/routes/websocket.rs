@@ -25,8 +25,16 @@ use tracing::{debug, info, warn};
 use uuid::Uuid;
 
 use crate::state::{ApiState, WsConnectionGuard};
-use crate::{middleware::auth::AuthenticatedUser, routes::sessions::subscribe_sessions};
+use crate::{
+    middleware::auth::{
+        AuthenticatedUser, device_is_disabled, user_is_disabled, user_policy_allows_device,
+    },
+    routes::sessions::subscribe_sessions,
+};
 use tokio::sync::broadcast;
+
+const WS_SEND_TIMEOUT: Duration = Duration::from_secs(10);
+const WS_CLOSE_SEND_TIMEOUT: Duration = Duration::from_secs(2);
 
 pub fn router() -> Router<ApiState> {
     Router::new()
@@ -94,6 +102,14 @@ async fn handle_socket(
     );
     let _connection_guard = WsConnectionGuard::new(state.clone(), session_id, connection_id);
 
+    // Re-verify token and device active status after registration so revocations
+    // that raced the HTTP 101 WebSocket upgrade window terminate immediately.
+    if !is_ws_auth_still_active(&state, &auth, &device_id).await {
+        info!("WebSocket token revoked during upgrade window: device={device_id}");
+        send_ws_close(&mut socket).await;
+        return;
+    }
+
     let mut ping_interval = tokio::time::interval(Duration::from_secs(30));
     ping_interval.tick().await; // 跳过第一次立即触发
 
@@ -103,10 +119,14 @@ async fn handle_socket(
             msg = socket.recv() => {
                 match msg {
                     Some(Ok(Message::Text(text))) => {
-                        handle_client_message(&mut socket, &state, &auth, &mut sessions_rx, &text).await;
+                        if !handle_client_message(&mut socket, &state, &auth, &mut sessions_rx, &text).await {
+                            break;
+                        }
                     }
                     Some(Ok(Message::Ping(data))) => {
-                        let _ = socket.send(Message::Pong(data)).await;
+                        if !send_ws_message(&mut socket, Message::Pong(data)).await {
+                            break;
+                        }
                     }
                     Some(Ok(Message::Close(_))) | None => {
                         info!("WebSocket disconnected: device={device_id}");
@@ -124,7 +144,7 @@ async fn handle_socket(
             message = broadcast_rx.recv() => {
                 match message {
                     Ok(msg) => {
-                        if socket.send(Message::Text(msg.into())).await.is_err() {
+                        if !send_ws_message(&mut socket, Message::Text(msg.into())).await {
                             break;
                         }
                     }
@@ -138,7 +158,7 @@ async fn handle_socket(
             message = recv_optional(&mut admin_broadcast_rx) => {
                 match message {
                     Ok(msg) => {
-                        if socket.send(Message::Text(msg.into())).await.is_err() {
+                        if !send_ws_message(&mut socket, Message::Text(msg.into())).await {
                             break;
                         }
                     }
@@ -152,7 +172,7 @@ async fn handle_socket(
             message = recv_optional(&mut sessions_rx) => {
                 match message {
                     Ok(msg) => {
-                        if socket.send(Message::Text(msg.into())).await.is_err() {
+                        if !send_ws_message(&mut socket, Message::Text(msg.into())).await {
                             break;
                         }
                     }
@@ -165,7 +185,7 @@ async fn handle_socket(
             message = session_rx.recv() => {
                 match message {
                     Ok(msg) => {
-                        if socket.send(Message::Text(msg.into())).await.is_err() {
+                        if !send_ws_message(&mut socket, Message::Text(msg.into())).await {
                             break;
                         }
                     }
@@ -173,35 +193,107 @@ async fn handle_socket(
                         debug!(skipped, "WebSocket session receiver lagged");
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Closed) => {
-                        let _ = socket.send(Message::Close(None)).await;
+                        send_ws_close(&mut socket).await;
                         break;
                     }
                 }
             }
 
-            // 定期 KeepAlive
+            // 定期 KeepAlive + WebSocket Ping 探测半开连接
             _ = ping_interval.tick() => {
                 let msg = json!({
                     "MessageType": "KeepAlive",
                     "MessageId": Uuid::new_v4().simple().to_string(),
                 });
                 if let Ok(text) = serde_json::to_string(&msg)
-                    && socket.send(Message::Text(text.into())).await.is_err() {
-                        break;
-                    }
+                    && !send_ws_message(&mut socket, Message::Text(text.into())).await
+                {
+                    break;
+                }
+                if !send_ws_message(&mut socket, Message::Ping(axum::body::Bytes::new())).await {
+                    break;
+                }
             }
         }
     }
 }
 
-/// 处理客户端发来的消息
+async fn send_ws_message(socket: &mut WebSocket, message: Message) -> bool {
+    matches!(
+        tokio::time::timeout(WS_SEND_TIMEOUT, socket.send(message)).await,
+        Ok(Ok(()))
+    )
+}
+
+async fn send_ws_close(socket: &mut WebSocket) {
+    let _ = tokio::time::timeout(WS_CLOSE_SEND_TIMEOUT, socket.send(Message::Close(None))).await;
+}
+
+async fn is_ws_auth_still_active(
+    state: &ApiState,
+    auth: &AuthenticatedUser,
+    device_id: &str,
+) -> bool {
+    if auth.token.is_empty() {
+        return false;
+    }
+    if device_is_disabled(&state.inner, device_id)
+        .await
+        .unwrap_or(true)
+    {
+        return false;
+    }
+    if device_id != auth.device_id
+        && device_is_disabled(&state.inner, &auth.device_id)
+            .await
+            .unwrap_or(true)
+    {
+        return false;
+    }
+    if state.cached_session(&auth.token).await.is_some() {
+        return true;
+    }
+    if auth.is_api_key {
+        let Ok(Some(_)) = emby_db::repo::api_keys::get_by_key(&state.db, &auth.token).await else {
+            return false;
+        };
+        if auth.user_id.is_nil() {
+            return true;
+        }
+        return match emby_db::repo::users::get_by_id(&state.db, auth.user_id).await {
+            Ok(Some(user)) => {
+                !user_is_disabled(&user) && user_policy_allows_device(&user.policy, device_id)
+            }
+            _ => false,
+        };
+    }
+    let Ok(Some(session)) = emby_db::repo::sessions::get_by_token(&state.db, &auth.token).await
+    else {
+        return false;
+    };
+    if !session.is_active {
+        return false;
+    }
+    match session.user_id {
+        Some(user_id) => match emby_db::repo::users::get_by_id(&state.db, user_id).await {
+            Ok(Some(user)) => {
+                !user_is_disabled(&user)
+                    && user_policy_allows_device(&user.policy, &session.device_id)
+            }
+            _ => false,
+        },
+        None => true,
+    }
+}
+
+/// 处理客户端发来的消息；发送超时或断开时返回 `false` 以便主循环及时退出。
 async fn handle_client_message(
     socket: &mut WebSocket,
     state: &ApiState,
     auth: &AuthenticatedUser,
     sessions_rx: &mut Option<broadcast::Receiver<String>>,
     text: &str,
-) {
+) -> bool {
     #[derive(Deserialize)]
     struct ClientMsg {
         #[serde(rename = "MessageType")]
@@ -210,7 +302,7 @@ async fn handle_client_message(
 
     let msg: ClientMsg = match serde_json::from_str(text) {
         Ok(m) => m,
-        Err(_) => return,
+        Err(_) => return true,
     };
 
     match msg.message_type.as_deref() {
@@ -221,21 +313,28 @@ async fn handle_client_message(
                 "MessageId": Uuid::new_v4().simple().to_string(),
             });
             if let Ok(t) = serde_json::to_string(&reply) {
-                let _ = socket.send(Message::Text(t.into())).await;
+                return send_ws_message(socket, Message::Text(t.into())).await;
             }
+            true
         }
         Some("SessionsStart") if auth.is_admin => {
             sessions_rx.get_or_insert_with(|| subscribe_sessions(state));
+            true
         }
-        Some("SessionsStop") => *sessions_rx = None,
+        Some("SessionsStop") => {
+            *sessions_rx = None;
+            true
+        }
         Some("ScheduledTasksInfoStart") if auth.is_admin => {
             debug!("Client requested ScheduledTasksInfoStart");
+            true
         }
-        Some("ScheduledTasksInfoStop") => {}
+        Some("ScheduledTasksInfoStop") => true,
         Some(other) => {
             debug!("Unknown WS message type: {other}");
+            true
         }
-        None => {}
+        None => true,
     }
 }
 
@@ -245,5 +344,81 @@ async fn recv_optional(
     match receiver {
         Some(rx) => rx.recv().await,
         None => std::future::pending().await,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use emby_core::{
+        config::AppConfig,
+        state::{AppState, SessionCache},
+    };
+    use emby_media::transcode::TranscodeManager;
+    use std::sync::Arc;
+
+    #[tokio::test]
+    async fn post_upgrade_auth_reverification_detects_cached_eviction_and_disabled_devices() {
+        let config = AppConfig {
+            database_url: "postgres://localhost/unused".into(),
+            database_max_connections: 1,
+            redis_url: None,
+            redis_key_prefix: "test".into(),
+            server_host: "127.0.0.1".into(),
+            server_port: 0,
+            ffmpeg_path: "ffmpeg".into(),
+            ffprobe_path: "ffprobe".into(),
+            transcode_dir: std::env::temp_dir(),
+            cache_dir: std::env::temp_dir(),
+            config_dir: std::env::temp_dir(),
+            data_dir: std::env::temp_dir(),
+            server_id: "ws-auth-reverify".into(),
+            web_dir: None,
+        };
+        let pool = emby_db::PgPool::connect_lazy(&config.database_url).unwrap();
+        pool.close().await;
+        let tm = Arc::new(TranscodeManager::new("ffmpeg", std::env::temp_dir()));
+        let (tx, _rx) = tokio::sync::mpsc::channel(1);
+        let (app, _, _) = AppState::new(pool, config, tx, None);
+        let state = ApiState::new(app, tm);
+
+        let user_id = Uuid::new_v4();
+        let auth = AuthenticatedUser {
+            user_id,
+            user_name: Some("alice".into()),
+            is_admin: false,
+            is_api_key: false,
+            device_id: "tv-1".into(),
+            client_name: Some("Emby".into()),
+            token: "live-token".into(),
+            session_id: "sess-1".into(),
+        };
+
+        state.cache_device_disabled("tv-1".into(), false).await;
+        state
+            .cache_session(
+                "live-token".into(),
+                SessionCache {
+                    session_id: "sess-1".into(),
+                    user_id,
+                    user_name: Some("alice".into()),
+                    device_id: "tv-1".into(),
+                    is_admin: false,
+                    is_api_key: false,
+                    client_name: Some("Emby".into()),
+                    device_name: Some("TV".into()),
+                },
+            )
+            .await;
+        assert!(is_ws_auth_still_active(&state, &auth, "tv-1").await);
+
+        // Device disabled during upgrade window -> rejected immediately.
+        state.cache_device_disabled("tv-1".into(), true).await;
+        assert!(!is_ws_auth_still_active(&state, &auth, "tv-1").await);
+        state.cache_device_disabled("tv-1".into(), false).await;
+
+        // Session revoked during upgrade window -> cache evicted & DB check rejects.
+        state.remove_cached_session("live-token").await;
+        assert!(!is_ws_auth_still_active(&state, &auth, "tv-1").await);
     }
 }

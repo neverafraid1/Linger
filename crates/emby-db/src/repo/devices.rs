@@ -44,7 +44,7 @@ pub async fn count_all(pool: &PgPool) -> AppResult<i64> {
 
 pub async fn list_page(pool: &PgPool, offset: i64, limit: i64) -> AppResult<Vec<DeviceRow>> {
     let rows = sqlx::query_as::<_, DeviceRow>(trusted_sql!(
-        "SELECT {SELECT_COLS} FROM devices ORDER BY date_last_activity DESC NULLS LAST OFFSET $1 LIMIT $2"
+        "SELECT {SELECT_COLS} FROM devices ORDER BY date_last_activity DESC NULLS LAST, internal_id DESC OFFSET $1 LIMIT $2"
     ))
     .bind(offset)
     .bind(limit)

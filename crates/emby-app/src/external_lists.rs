@@ -45,6 +45,12 @@ fn sync_lock_for_list(list_id: i64) -> Arc<AsyncMutex<()>> {
         .lock_for(list_id)
 }
 
+/// Acquire the per-list mutex serializing CRUD updates/deletions against
+/// in-flight background or manual external-list synchronizations.
+pub async fn lock_external_list_sync(list_id: i64) -> tokio::sync::OwnedMutexGuard<()> {
+    sync_lock_for_list(list_id).lock_owned().await
+}
+
 fn is_cancelled(cancel_rx: Option<&watch::Receiver<bool>>) -> bool {
     cancel_rx.is_some_and(|rx| *rx.borrow())
 }
@@ -163,10 +169,36 @@ pub async fn validate_outbound_url(url: &reqwest::Url, has_proxy: bool) -> AppRe
     Ok(())
 }
 
+#[cfg(test)]
 fn is_official_tmdb_api_host(url: &reqwest::Url) -> bool {
     url.host_str()
         .map(|h| h.trim_end_matches('.'))
         .is_some_and(|h| h.eq_ignore_ascii_case(OFFICIAL_TMDB_API_HOST))
+}
+
+fn normalized_url_host(url: &reqwest::Url) -> Option<String> {
+    url.host_str()
+        .map(|host| host.trim_end_matches('.').to_ascii_lowercase())
+}
+
+fn url_matches_pinned_origin(url: &reqwest::Url, pinned: &reqwest::Url) -> bool {
+    url.scheme() == pinned.scheme()
+        && url.port_or_known_default() == pinned.port_or_known_default()
+        && match (normalized_url_host(url), normalized_url_host(pinned)) {
+            (Some(actual), Some(expected)) => actual == expected,
+            _ => false,
+        }
+}
+
+async fn resolve_pinned_tmdb_base_url(
+    tmdb_api_base_override: Option<&str>,
+    has_proxy: bool,
+) -> AppResult<reqwest::Url> {
+    let raw_base = resolve_tmdb_api_base(tmdb_api_base_override);
+    let parsed = reqwest::Url::parse(&raw_base)
+        .map_err(|_| AppError::ValidationError("TMDB API 地址格式无效".into()))?;
+    validate_outbound_url(&parsed, has_proxy).await?;
+    Ok(parsed)
 }
 
 fn redact_query_param_case_insensitive(input: &str, param_name: &str) -> String {
@@ -845,9 +877,10 @@ fn classify_http_error(context: &str, err: reqwest::Error) -> AppError {
 }
 
 /// Perform an SSRF-safe GET request with manual per-hop redirect validation
-/// (`reqwest::redirect::Policy::none()`). When `require_tmdb_host` is true,
-/// EVERY hop is additionally pinned to `api.themoviedb.org` before attaching
-/// `tmdb_api_key`, preventing credentials from ever leaking to non-TMDB hosts.
+/// (`reqwest::redirect::Policy::none()`). When `pinned_tmdb_origin` is set,
+/// EVERY hop is additionally pinned to the validated TMDB base origin
+/// `(scheme, host, port)` before attaching `tmdb_api_key`, supporting custom
+/// `tmdb_api_base_override` mirrors while preventing cross-origin credential leaks.
 #[allow(clippy::too_many_arguments)]
 async fn send_ssrf_safe_get(
     client: &reqwest::Client,
@@ -855,7 +888,7 @@ async fn send_ssrf_safe_get(
     query_params: &[(&str, &str)],
     has_proxy: bool,
     tmdb_api_key: Option<&str>,
-    require_tmdb_host: bool,
+    pinned_tmdb_origin: Option<&reqwest::Url>,
     context: &str,
 ) -> AppResult<reqwest::Response> {
     let mut current = reqwest::Url::parse(initial_url)
@@ -869,14 +902,17 @@ async fn send_ssrf_safe_get(
 
     for redirect_count in 0..=MAX_EXTERNAL_LIST_REDIRECTS {
         validate_outbound_url(&current, has_proxy).await?;
-        if require_tmdb_host && !is_official_tmdb_api_host(&current) {
-            return Err(AppError::ValidationError(
-                "TMDB 请求仅允许访问官方 api.themoviedb.org 主机".into(),
-            ));
+        if let Some(pinned) = pinned_tmdb_origin
+            && !url_matches_pinned_origin(&current, pinned)
+        {
+            let expected_host = pinned.host_str().unwrap_or(OFFICIAL_TMDB_API_HOST);
+            return Err(AppError::ValidationError(format!(
+                "TMDB 请求仅允许访问已配置的目标源 ({expected_host})，已拒绝跨源请求或重定向"
+            )));
         }
 
         let mut req = client.get(current.clone());
-        if require_tmdb_host {
+        if pinned_tmdb_origin.is_some() {
             req = apply_tmdb_auth(req, tmdb_api_key);
         }
         let response = req
@@ -940,7 +976,7 @@ async fn fetch_mdblist_items(
     has_proxy: bool,
 ) -> AppResult<Vec<UpsertExternalListItem>> {
     let url = normalize_mdblist_url(&list.source_url).map_err(AppError::ValidationError)?;
-    let response = send_ssrf_safe_get(client, &url, &[], has_proxy, None, false, "MDBList").await?;
+    let response = send_ssrf_safe_get(client, &url, &[], has_proxy, None, None, "MDBList").await?;
     let status = response.status();
     if !status.is_success() {
         return Err(AppError::BadGateway(format!(
@@ -977,6 +1013,9 @@ async fn fetch_tmdb_list_items(
         )));
     };
 
+    let pinned_base = resolve_pinned_tmdb_base_url(tmdb_api_base_override, has_proxy)
+        .await
+        .map_err(SyncStepError::Failed)?;
     let api_base = resolve_tmdb_api_base(tmdb_api_base_override);
     let endpoint = build_tmdb_endpoint(&api_base, &format!("list/{list_id}"));
     let cap = resolve_max_items(list.max_items);
@@ -1000,7 +1039,7 @@ async fn fetch_tmdb_list_items(
             &[("language", language), ("page", page_str.as_str())],
             has_proxy,
             Some(api_key),
-            true,
+            Some(&pinned_base),
             "TMDB 榜单",
         )
         .await
@@ -1150,6 +1189,9 @@ async fn fetch_tmdb_item_enrichment(
     } else {
         "movie"
     };
+    let pinned_base = resolve_pinned_tmdb_base_url(tmdb_api_base_override, has_proxy)
+        .await
+        .map_err(|err| redact_error_secrets(&err.to_string(), &[tmdb_api_key]))?;
     let api_base = resolve_tmdb_api_base(tmdb_api_base_override);
     let endpoint = build_tmdb_endpoint(&api_base, &format!("{kind}/{tmdb_id}"));
     let response = send_ssrf_safe_get(
@@ -1158,7 +1200,7 @@ async fn fetch_tmdb_item_enrichment(
         &[("language", language)],
         has_proxy,
         Some(tmdb_api_key),
-        true,
+        Some(&pinned_base),
         "TMDB 详情",
     )
     .await
@@ -1563,8 +1605,17 @@ pub async fn refresh_local_matches_and_collection(
     state: &AppState,
     list_id: i64,
 ) -> AppResult<SyncExternalListOutcome> {
-    let lock = sync_lock_for_list(list_id);
-    let _guard = lock.lock().await;
+    let guard = lock_external_list_sync(list_id).await;
+    refresh_local_matches_and_collection_locked(state, list_id, &guard).await
+}
+
+/// Variant of [`refresh_local_matches_and_collection`] for callers (such as
+/// `PUT /Linlang/ExternalLists/{id}`) that already hold [`lock_external_list_sync`].
+pub async fn refresh_local_matches_and_collection_locked(
+    state: &AppState,
+    list_id: i64,
+    _sync_guard: &tokio::sync::OwnedMutexGuard<()>,
+) -> AppResult<SyncExternalListOutcome> {
     let list = external_lists::get_by_id(&state.db, list_id)
         .await?
         .ok_or_else(|| AppError::NotFound(format!("外部榜单 {list_id} 不存在")))?;
@@ -1592,10 +1643,14 @@ pub async fn refresh_local_matches_and_collection(
     let synced_collection_items =
         sync_collection_for_external_list(state, &list, &persisted_items, &matched_map).await?;
 
-    external_lists::update_matched_entries(
+    external_lists::update_sync_status(
         &state.db,
         list.id,
+        &list.last_sync_status,
+        list.last_error.as_deref(),
+        i32::try_from(total_entries).unwrap_or(i32::MAX),
         i32::try_from(matched_entries).unwrap_or(i32::MAX),
+        None,
     )
     .await?;
     state.invalidate_media_read_cache().await;
@@ -2070,13 +2125,14 @@ mod tests {
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .unwrap();
+        let official_base = reqwest::Url::parse(DEFAULT_TMDB_API_BASE).unwrap();
         let err = send_ssrf_safe_get(
             &client,
             "https://1.1.1.1/3/list/8268023",
             &[("language", "zh-CN")],
             false,
             Some("never_leak_this_key"),
-            true,
+            Some(&official_base),
             "TMDB 榜单",
         )
         .await
@@ -2087,5 +2143,113 @@ mod tests {
             "unexpected error: {msg}"
         );
         assert!(!msg.contains("never_leak_this_key"));
+    }
+
+    #[tokio::test]
+    async fn send_ssrf_safe_get_allows_validated_tmdb_base_override_and_blocks_cross_origin_redirect()
+     {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        // 1. SSRF private/loopback overrides are rejected by resolve_pinned_tmdb_base_url.
+        for bad_override in [
+            "http://127.0.0.1:8080/3",
+            "http://169.254.169.254/latest",
+            "http://localhost:8096",
+        ] {
+            assert!(
+                resolve_pinned_tmdb_base_url(Some(bad_override), false)
+                    .await
+                    .is_err(),
+                "expected SSRF rejection for override {bad_override}"
+            );
+        }
+
+        // 2. Valid custom TMDB mirror succeeds (including same-origin redirect) via HTTP proxy,
+        //    while cross-origin redirect is blocked BEFORE sending hop 2 (never leaking api_key).
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_addr = listener.local_addr().unwrap();
+        let client = reqwest::Client::builder()
+            .proxy(reqwest::Proxy::all(format!("http://{proxy_addr}")).unwrap())
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap();
+
+        let mirror_override = "http://tmdb-mirror.example.com:8088";
+        let pinned = resolve_pinned_tmdb_base_url(Some(mirror_override), true)
+            .await
+            .expect("public mirror domain must validate");
+        let endpoint = build_tmdb_endpoint(mirror_override, "list/42");
+
+        let server = tokio::spawn(async move {
+            let mut seen_requests = Vec::new();
+            let responses = [
+                // Hop 1: same-origin redirect
+                (
+                    302_u16,
+                    Some("http://tmdb-mirror.example.com:8088/v3/list/42?language=zh-CN"),
+                    "",
+                ),
+                // Hop 2: 200 OK
+                (200_u16, None, r#"{"items":[]}"#),
+                // Second call Hop 1: malicious cross-origin redirect that must be blocked
+                (302_u16, Some("http://evil.example.org/collect"), ""),
+            ];
+            for (status, location, body) in responses {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut reader = BufReader::new(&mut stream);
+                let mut headers = String::new();
+                while !headers.ends_with("\r\n\r\n") {
+                    if reader.read_line(&mut headers).await.unwrap() == 0 {
+                        break;
+                    }
+                }
+                let first_line = headers.lines().next().unwrap_or_default().to_owned();
+                seen_requests.push(first_line);
+                let loc_header = location
+                    .map(|loc| format!("Location: {loc}\r\n"))
+                    .unwrap_or_default();
+                let resp = format!(
+                    "HTTP/1.1 {status} Reply\r\n{loc_header}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                stream.write_all(resp.as_bytes()).await.unwrap();
+            }
+            seen_requests
+        });
+
+        let ok_resp = send_ssrf_safe_get(
+            &client,
+            &endpoint,
+            &[("language", "zh-CN")],
+            true,
+            Some("mirror_secret_key"),
+            Some(&pinned),
+            "TMDB 榜单",
+        )
+        .await
+        .expect("custom TMDB mirror with same-origin redirect must succeed");
+        assert_eq!(ok_resp.status().as_u16(), 200);
+
+        let cross_origin_err = send_ssrf_safe_get(
+            &client,
+            &endpoint,
+            &[("language", "zh-CN")],
+            true,
+            Some("mirror_secret_key"),
+            Some(&pinned),
+            "TMDB 榜单",
+        )
+        .await
+        .expect_err("cross-origin redirect from custom TMDB mirror must be rejected");
+        let err_text = cross_origin_err.to_string();
+        assert!(err_text.contains("tmdb-mirror.example.com"), "{err_text}");
+        assert!(!err_text.contains("mirror_secret_key"));
+
+        let seen = server.await.unwrap();
+        assert_eq!(seen.len(), 3);
+        assert!(
+            seen.iter().all(|line| !line.contains("evil.example.org")),
+            "cross-origin redirect target must never be contacted: {seen:?}"
+        );
     }
 }

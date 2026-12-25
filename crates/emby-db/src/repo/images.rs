@@ -74,7 +74,7 @@ pub async fn prune_missing_files_for_entity(
     let (image_ids, paths): (Vec<_>, Vec<_>) =
         missing.into_iter().map(|row| (row.id, row.path)).unzip();
     let mut tx = pool.begin().await?;
-    lock_image_owner(&mut tx, "Entity", entity_id).await?;
+    let owner_exists = lock_image_owner_exists(&mut tx, "Entity", entity_id).await?;
     let types: Vec<String> = sqlx::query_scalar(
         "DELETE FROM images i USING UNNEST($1::bigint[], $2::text[]) AS missing(id, path)
          WHERE i.id = missing.id AND i.path = missing.path AND i.owner_type = 'Entity'
@@ -86,7 +86,9 @@ pub async fn prune_missing_files_for_entity(
     .fetch_all(&mut *tx)
     .await?;
     let removed = types.len() as u64;
-    finish_image_deletion(&mut tx, "Entity", entity_id, types).await?;
+    if owner_exists {
+        finish_image_deletion(&mut tx, "Entity", entity_id, types).await?;
+    }
     tx.commit().await?;
     Ok(removed)
 }
@@ -100,7 +102,7 @@ pub async fn delete_missing_file_record(
     owner_id: i64,
 ) -> Result<bool, sqlx::Error> {
     let mut tx = pool.begin().await?;
-    lock_image_owner(&mut tx, owner_type, owner_id).await?;
+    let owner_exists = lock_image_owner_exists(&mut tx, owner_type, owner_id).await?;
     let types: Vec<String> = sqlx::query_scalar(
         "DELETE FROM images WHERE id = $1 AND owner_type = $2 AND owner_id = $3 AND path = $4 RETURNING image_type",
     )
@@ -111,7 +113,9 @@ pub async fn delete_missing_file_record(
     .fetch_all(&mut *tx)
     .await?;
     let removed = !types.is_empty();
-    finish_image_deletion(&mut tx, owner_type, owner_id, types).await?;
+    if owner_exists {
+        finish_image_deletion(&mut tx, owner_type, owner_id, types).await?;
+    }
     tx.commit().await?;
     Ok(removed)
 }
@@ -151,11 +155,11 @@ async fn lock_entity_images_advisory(
 }
 
 /// Serialize mutations before reading indices, always locking the owner before its images.
-async fn lock_image_owner(
+async fn lock_image_owner_exists(
     tx: &mut Transaction<'_, Postgres>,
     owner_type: &str,
     owner_id: i64,
-) -> Result<(), sqlx::Error> {
+) -> Result<bool, sqlx::Error> {
     let sql = match owner_type {
         "Entity" => {
             lock_entity_images_advisory(tx, owner_id).await?;
@@ -165,14 +169,31 @@ async fn lock_image_owner(
         "Library" => "SELECT id FROM libraries WHERE id = $1 FOR NO KEY UPDATE",
         "Genre" => "SELECT id FROM taxonomy_items WHERE id = $1 FOR NO KEY UPDATE",
         _ => {
-            return crate::repo::lock_text_advisory_tx(
+            crate::repo::lock_text_advisory_tx(
                 tx,
                 &format!("owner-images:{owner_type}:{owner_id}"),
             )
-            .await;
+            .await?;
+            return Ok(true);
         }
     };
-    sqlx::query(sql).bind(owner_id).fetch_one(&mut **tx).await?;
+    Ok(sqlx::query(sql)
+        .bind(owner_id)
+        .fetch_optional(&mut **tx)
+        .await?
+        .is_some())
+}
+
+async fn lock_image_owner(
+    tx: &mut Transaction<'_, Postgres>,
+    owner_type: &str,
+    owner_id: i64,
+) -> emby_core::error::AppResult<()> {
+    if !lock_image_owner_exists(tx, owner_type, owner_id).await? {
+        return Err(emby_core::error::AppError::NotFound(format!(
+            "{owner_type} {owner_id} not found"
+        )));
+    }
     Ok(())
 }
 
@@ -277,6 +298,8 @@ pub struct MediaVersionImageTarget {
     pub entity_id: i64,
     pub library_id: i64,
     pub item_type: String,
+    pub official_rating: Option<String>,
+    pub tags: serde_json::Value,
     pub image: Option<crate::models::ImageRow>,
 }
 
@@ -285,6 +308,8 @@ struct MediaVersionImageTargetRow {
     entity_id: i64,
     library_id: i64,
     item_type: String,
+    official_rating: Option<String>,
+    tags: serde_json::Value,
     #[sqlx(flatten)]
     image: JoinedImage,
 }
@@ -311,6 +336,7 @@ pub async fn get_media_version_image_target(
 ) -> emby_core::error::AppResult<Option<MediaVersionImageTarget>> {
     let row = sqlx::query_as::<_, MediaVersionImageTargetRow>(
         r#"SELECT v.entity_id, e.library_id, e.type AS item_type,
+                  e.official_rating, e.tags,
                   i.id AS id, i.owner_id, i.owner_type, i.image_type,
                   i.image_index, i.path, i.tag, i.width, i.height, i.size, i.format
            FROM media_versions v
@@ -330,6 +356,8 @@ pub async fn get_media_version_image_target(
         entity_id: row.entity_id,
         library_id: row.library_id,
         item_type: row.item_type,
+        official_rating: row.official_rating,
+        tags: row.tags,
         image: row.image.0,
     }))
 }
@@ -465,11 +493,11 @@ pub async fn swap_owner_image_index(
     index: i32,
     new_index: i32,
 ) -> emby_core::error::AppResult<bool> {
-    let temp_index = i32::MIN;
-    let mut tx = pool.begin().await?;
     if index < 0 || new_index < 0 {
         return Ok(false);
     }
+    let temp_index = i32::MIN;
+    let mut tx = pool.begin().await?;
     lock_image_owner(&mut tx, owner_type, owner_id).await?;
     let _: Vec<i64> = sqlx::query_scalar(
         "SELECT id FROM images WHERE owner_type = $1 AND owner_id = $2 AND image_type = $3 ORDER BY image_index FOR UPDATE",
@@ -514,7 +542,7 @@ pub async fn list_owner_primary_tags(
            FROM images
            WHERE owner_type = $1
              AND owner_id = ANY($2)
-             AND lower(image_type) = 'primary'
+             AND image_type IN ('Primary', 'primary')
              AND image_index = 0"#
     } else {
         r#"SELECT owner_id, tag
@@ -567,14 +595,15 @@ pub async fn upsert_owner_image(
     size: impl Into<Option<i64>>,
     format: &str,
 ) -> emby_core::error::AppResult<i32> {
+    let requested_index = image_index.into();
+    if matches!(requested_index, Some(index) if index < 0) {
+        return Err(emby_core::error::AppError::ValidationError(
+            "Invalid image index".into(),
+        ));
+    }
     let mut tx = pool.begin().await?;
     lock_image_owner(&mut tx, owner_type, owner_id).await?;
-    let index = match image_index.into() {
-        Some(index) if index < 0 => {
-            return Err(emby_core::error::AppError::ValidationError(
-                "Invalid image index".into(),
-            ));
-        }
+    let index = match requested_index {
         Some(index) => index,
         None => {
             sqlx::query_scalar(
@@ -655,7 +684,9 @@ pub async fn replace_entity_images(
         .map(|image| image.image_type.as_str())
         .collect();
     let mut tx = pool.begin().await?;
-    lock_image_owner(&mut tx, "Entity", entity_id).await?;
+    if !lock_image_owner_exists(&mut tx, "Entity", entity_id).await? {
+        return Err(sqlx::Error::RowNotFound);
+    }
     let paths = sqlx::query_scalar(
         "DELETE FROM images WHERE owner_type = 'Entity' AND owner_id = $1 AND image_type = ANY($2) RETURNING path",
     )
@@ -686,11 +717,12 @@ pub struct UserPrimaryImageRow {
 async fn lock_user_owner(
     tx: &mut Transaction<'_, Postgres>,
     user_id: Uuid,
-) -> Result<(), sqlx::Error> {
+) -> emby_core::error::AppResult<()> {
     sqlx::query("SELECT id FROM users WHERE id = $1 FOR NO KEY UPDATE")
         .bind(user_id)
-        .fetch_one(&mut **tx)
-        .await?;
+        .fetch_optional(&mut **tx)
+        .await?
+        .ok_or_else(|| emby_core::error::AppError::NotFound(format!("User {user_id} not found")))?;
     Ok(())
 }
 
@@ -770,7 +802,7 @@ pub async fn list_user_primary_images(
         r#"SELECT user_id, tag, width, height
            FROM user_images
            WHERE user_id = ANY($1)
-             AND lower(image_type) = 'primary'
+             AND image_type IN ('Primary', 'primary')
              AND image_index = 0"#,
     )
     .bind(user_ids)
@@ -792,14 +824,15 @@ pub async fn upsert_user_image(
     size: impl Into<Option<i64>>,
     format: &str,
 ) -> emby_core::error::AppResult<i32> {
+    let requested_index = image_index.into();
+    if matches!(requested_index, Some(index) if index < 0) {
+        return Err(emby_core::error::AppError::ValidationError(
+            "Invalid image index".into(),
+        ));
+    }
     let mut tx = pool.begin().await?;
     lock_user_owner(&mut tx, user_id).await?;
-    let index = match image_index.into() {
-        Some(index) if index < 0 => {
-            return Err(emby_core::error::AppError::ValidationError(
-                "Invalid image index".into(),
-            ));
-        }
+    let index = match requested_index {
         Some(index) => index,
         None => {
             sqlx::query_scalar(

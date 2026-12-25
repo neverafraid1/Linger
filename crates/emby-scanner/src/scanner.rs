@@ -4,8 +4,10 @@
 //! preventing file descriptor exhaustion on large libraries.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+#[cfg(unix)]
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
 use emby_core::error::AppResult;
@@ -165,7 +167,6 @@ struct DirectoryFiles {
 
 async fn classify_file(
     files: &mut DirectoryFiles,
-    entry: &tokio::fs::DirEntry,
     path: PathBuf,
     options: &ScanOptions,
     ignored_extensions: &HashSet<String>,
@@ -185,7 +186,11 @@ async fn classify_file(
     }
     if is_media_file(&path) {
         if options.sample_ignore_size > 0 && !is_strm_file(&path) && is_sample_media_path(&path) {
-            let meta = traversal_io(timeout, entry.metadata()).await?;
+            let meta = match traversal_io(timeout, tokio::fs::metadata(&path)).await {
+                Ok(meta) => meta,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+                Err(err) => return Err(err),
+            };
             if meta.len() < options.sample_ignore_size {
                 debug!(
                     size = meta.len(),
@@ -220,17 +225,60 @@ async fn process_directory_entry(
     if options.ignore_hidden && is_hidden(&path) {
         return Some(());
     }
-    let ft = traversal_io(timeout, entry.file_type())
-        .await
-        .map_err(|error| directory_error(result, dir, error))
-        .ok()?;
+    let ft = match traversal_io(timeout, entry.file_type()).await {
+        Ok(ft) => ft,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            debug!(
+                "Skipping vanished directory entry {}: {error}",
+                path.display()
+            );
+            return Some(());
+        }
+        Err(error) => {
+            directory_error(result, dir, error);
+            return None;
+        }
+    };
     if ft.is_dir() {
         files.subdirs.push(path);
-    } else if ft.is_file() || ft.is_symlink() {
-        classify_file(files, &entry, path, options, ignored_extensions, timeout)
-            .await
-            .map_err(|error| directory_error(result, dir, error))
-            .ok()?;
+    } else if ft.is_symlink() {
+        let target_meta: std::fs::Metadata =
+            match traversal_io(timeout, tokio::fs::metadata(&path)).await {
+                Ok(meta) => meta,
+                Err(error) if error.kind() == std::io::ErrorKind::TimedOut => {
+                    directory_error(result, dir, error);
+                    return None;
+                }
+                // Broken/dangling symlinks or symlink loops on an individual entry
+                // must not abort sibling files in the containing directory.
+                Err(error) => {
+                    debug!(
+                        "Skipping broken or inaccessible symlink {}: {error}",
+                        path.display()
+                    );
+                    return Some(());
+                }
+            };
+        if target_meta.is_dir() {
+            files.subdirs.push(path);
+        } else if target_meta.is_file()
+            && let Err(error) =
+                classify_file(files, path, options, ignored_extensions, timeout).await
+        {
+            if error.kind() == std::io::ErrorKind::NotFound {
+                return Some(());
+            }
+            directory_error(result, dir, error);
+            return None;
+        }
+    } else if ft.is_file()
+        && let Err(error) = classify_file(files, path, options, ignored_extensions, timeout).await
+    {
+        if error.kind() == std::io::ErrorKind::NotFound {
+            return Some(());
+        }
+        directory_error(result, dir, error);
+        return None;
     }
     Some(())
 }
@@ -241,18 +289,27 @@ async fn read_directory_files(
     options: &ScanOptions,
     ignored_extensions: &HashSet<String>,
 ) -> Option<DirectoryFiles> {
-    let mut entries = traversal_io(TRAVERSAL_TIMEOUT, tokio::fs::read_dir(dir))
-        .await
-        .map_err(|error| directory_error(result, dir, error))
-        .ok()?;
+    let mut entries = match traversal_io(TRAVERSAL_TIMEOUT, tokio::fs::read_dir(dir)).await {
+        Ok(entries) => entries,
+        Err(error) => {
+            directory_error(result, dir, error);
+            return None;
+        }
+    };
     // Only EOF confirms a complete companion set. A partial listing could
-    // otherwise make existing external subtitles look deleted.
+    // otherwise make existing external subtitles look deleted, while transient
+    // NotFound on a single deleted temp file is safely skipped.
     let mut files = DirectoryFiles::default();
-    while let Some(entry) = traversal_io(TRAVERSAL_TIMEOUT, entries.next_entry())
-        .await
-        .map_err(|error| directory_error(result, dir, error))
-        .ok()?
-    {
+    loop {
+        let entry = match traversal_io(TRAVERSAL_TIMEOUT, entries.next_entry()).await {
+            Ok(Some(entry)) => entry,
+            Ok(None) => break,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => {
+                directory_error(result, dir, error);
+                return None;
+            }
+        };
         process_directory_entry(
             dir,
             entry,
@@ -277,11 +334,16 @@ async fn read_directory_files_with(
     mut next_entry: impl AsyncFnMut() -> std::io::Result<Option<tokio::fs::DirEntry>>,
 ) -> Option<DirectoryFiles> {
     let mut files = DirectoryFiles::default();
-    while let Some(entry) = traversal_io(timeout, next_entry())
-        .await
-        .map_err(|error| directory_error(result, dir, error))
-        .ok()?
-    {
+    loop {
+        let entry = match traversal_io(timeout, next_entry()).await {
+            Ok(Some(entry)) => entry,
+            Ok(None) => break,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => {
+                directory_error(result, dir, error);
+                return None;
+            }
+        };
         process_directory_entry(
             dir,
             entry,
@@ -294,6 +356,45 @@ async fn read_directory_files_with(
         .await?;
     }
     Some(files)
+}
+
+#[cfg(unix)]
+type VisitedDirKey = (u64, u64);
+#[cfg(not(unix))]
+type VisitedDirKey = PathBuf;
+
+async fn resolve_visited_dir_key(
+    dir: &Path,
+    is_root: bool,
+    result: &mut ScanResult,
+) -> Result<Option<VisitedDirKey>, bool> {
+    match traversal_io(TRAVERSAL_TIMEOUT, tokio::fs::metadata(dir)).await {
+        #[cfg(unix)]
+        Ok(meta) => Ok(Some((meta.dev(), meta.ino()))),
+        #[cfg(not(unix))]
+        Ok(_) => Ok(
+            traversal_io(TRAVERSAL_TIMEOUT, tokio::fs::canonicalize(dir))
+                .await
+                .ok(),
+        ),
+        Err(error) if !is_root && error.kind() == std::io::ErrorKind::NotFound => {
+            debug!("Skipping vanished subdirectory {}: {error}", dir.display());
+            Err(false)
+        }
+        Err(error) if !is_root && error.kind() != std::io::ErrorKind::TimedOut => {
+            debug!(
+                "Skipping inaccessible symlinked/nested directory {}: {error}",
+                dir.display()
+            );
+            Err(false)
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::TimedOut => {
+            directory_error(result, dir, error);
+            Err(true)
+        }
+        // Let `read_directory_files` report root enumeration errors consistently.
+        Err(_) => Ok(None),
+    }
 }
 
 /// Iterative depth-first directory traversal (preserves deterministic sorted
@@ -310,6 +411,7 @@ async fn scan_tree(
     cancel_rx: Option<&watch::Receiver<bool>>,
 ) -> bool {
     let mut stack = vec![root.to_path_buf()];
+    let mut visited_dirs = HashSet::<VisitedDirKey>::new();
 
     while let Some(dir) = stack.pop() {
         if cancel_rx.is_some_and(|rx| *rx.borrow()) {
@@ -331,6 +433,24 @@ async fn scan_tree(
                 return false;
             }
         };
+
+        let is_root = dir == root;
+        match resolve_visited_dir_key(&dir, is_root, result).await {
+            Ok(Some(key)) if !visited_dirs.insert(key) => {
+                debug!(
+                    "Skipping already-visited directory (symlink cycle or duplicate target): {}",
+                    dir.display()
+                );
+                continue;
+            }
+            Ok(_) => {}
+            Err(timed_out) => {
+                if timed_out {
+                    break;
+                }
+                continue;
+            }
+        }
 
         let timeouts_before = result.timed_out_directories.len();
         let Some(DirectoryFiles {
@@ -364,96 +484,13 @@ async fn scan_tree(
         let directory_movie_nfo_is_shared = directory_contains_one_movie(&media_files);
         let companion_index = CompanionIndex::new(companion_files);
         for media_path in media_files {
-            let stem = media_path
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .unwrap_or("");
-
-            let normalized_stem = stem.to_ascii_lowercase();
-            let nfo_path = companion_index
-                .nfo_by_stem
-                .get(&normalized_stem)
-                .or_else(|| {
-                    // A movie.nfo describes the movie directory, not an individual
-                    // release file. Keep it attached when the directory contains
-                    // multiple versions of the same movie. Never attach tvshow.nfo
-                    // or season.nfo to an episode file; those belong strictly to
-                    // synthetic Series/Season folders.
-                    directory_movie_nfo_is_shared
-                        .then(|| companion_index.nfo_by_stem.get("movie"))
-                        .flatten()
-                })
-                .cloned();
-
-            let mut subtitle_paths = companion_index
-                .subtitles_by_stem
-                .get(&normalized_stem)
-                .cloned()
-                .unwrap_or_default();
-            subtitle_paths.extend(companions_with_prefix(
-                &companion_index.subtitles_by_stem,
-                &normalized_stem,
-                '.',
-                |_| true,
-            ));
-            subtitle_paths.sort_unstable();
-            subtitle_paths.dedup();
-
-            let mut image_paths = companion_index
-                .images_by_stem
-                .get(&normalized_stem)
-                .cloned()
-                .unwrap_or_default();
-            for separator in ['-', '.'] {
-                image_paths.extend(companions_with_prefix(
-                    &companion_index.images_by_stem,
-                    &normalized_stem,
-                    separator,
-                    is_image_sidecar_suffix,
-                ));
-            }
-            if single_media_in_dir || directory_movie_nfo_is_shared {
-                for stem in DIRECTORY_IMAGE_STEMS {
-                    if let Some(paths) = companion_index.images_by_stem.get(stem) {
-                        image_paths.extend(paths.iter().cloned());
-                    }
-                }
-            }
-            image_paths.sort_unstable();
-            image_paths.dedup();
-
-            let file_name_lower = media_path
-                .file_name()
-                .and_then(|s| s.to_str())
-                .map(str::to_ascii_lowercase)
-                .unwrap_or_default();
-            let mediainfo_sidecar_path = companion_index
-                .mediainfo_by_file_name
-                .get(&format!("{normalized_stem}-mediainfo.json"))
-                .or_else(|| {
-                    companion_index
-                        .mediainfo_by_file_name
-                        .get(&format!("{normalized_stem}.mediainfo.json"))
-                })
-                .or_else(|| {
-                    (!file_name_lower.is_empty())
-                        .then(|| {
-                            companion_index
-                                .mediainfo_by_file_name
-                                .get(&format!("{file_name_lower}-mediainfo.json"))
-                        })
-                        .flatten()
-                })
-                .cloned();
-
-            debug!("Discovered: {}", media_path.display());
-            let item = DiscoveredItem {
+            let item = build_discovered_item(
+                &dir,
                 media_path,
-                nfo_path,
-                subtitle_paths,
-                image_paths,
-                mediainfo_sidecar_path,
-            };
+                &companion_index,
+                single_media_in_dir,
+                directory_movie_nfo_is_shared,
+            );
             if sender.send(item).await.is_err() {
                 return false;
             }
@@ -469,6 +506,106 @@ async fn scan_tree(
     }
 
     true
+}
+
+fn build_discovered_item(
+    dir: &Path,
+    media_path: PathBuf,
+    companion_index: &CompanionIndex,
+    single_media_in_dir: bool,
+    directory_movie_nfo_is_shared: bool,
+) -> DiscoveredItem {
+    let stem = media_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("");
+
+    let normalized_stem = stem.to_ascii_lowercase();
+    let nfo_path = companion_index
+        .nfo_by_stem
+        .get(&normalized_stem)
+        .or_else(|| {
+            // A movie.nfo describes the movie directory, not an individual
+            // release file. Keep it attached when the directory contains
+            // multiple versions of the same movie. Never attach tvshow.nfo
+            // or season.nfo to an episode file; those belong strictly to
+            // synthetic Series/Season folders.
+            directory_movie_nfo_is_shared
+                .then(|| companion_index.nfo_by_stem.get("movie"))
+                .flatten()
+        })
+        .cloned();
+
+    let mut subtitle_paths = companion_index
+        .subtitles_by_stem
+        .get(&normalized_stem)
+        .cloned()
+        .unwrap_or_default();
+    subtitle_paths.extend(companions_with_prefix(
+        &companion_index.subtitles_by_stem,
+        &normalized_stem,
+        '.',
+        |_| true,
+    ));
+    subtitle_paths.sort_unstable();
+    subtitle_paths.dedup();
+
+    let mut image_paths = companion_index
+        .images_by_stem
+        .get(&normalized_stem)
+        .cloned()
+        .unwrap_or_default();
+    for separator in ['-', '.'] {
+        image_paths.extend(companions_with_prefix(
+            &companion_index.images_by_stem,
+            &normalized_stem,
+            separator,
+            is_image_sidecar_suffix,
+        ));
+    }
+    let is_tv_episode_context = is_tv_episode_in_directory(dir, stem, companion_index);
+    if (single_media_in_dir || directory_movie_nfo_is_shared) && !is_tv_episode_context {
+        for stem in DIRECTORY_IMAGE_STEMS {
+            if let Some(paths) = companion_index.images_by_stem.get(stem) {
+                image_paths.extend(paths.iter().cloned());
+            }
+        }
+    }
+    image_paths.sort_unstable();
+    image_paths.dedup();
+
+    let file_name_lower = media_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default();
+    let mediainfo_sidecar_path = companion_index
+        .mediainfo_by_file_name
+        .get(&format!("{normalized_stem}-mediainfo.json"))
+        .or_else(|| {
+            companion_index
+                .mediainfo_by_file_name
+                .get(&format!("{normalized_stem}.mediainfo.json"))
+        })
+        .or_else(|| {
+            (!file_name_lower.is_empty())
+                .then(|| {
+                    companion_index
+                        .mediainfo_by_file_name
+                        .get(&format!("{file_name_lower}-mediainfo.json"))
+                })
+                .flatten()
+        })
+        .cloned();
+
+    debug!("Discovered: {}", media_path.display());
+    DiscoveredItem {
+        media_path,
+        nfo_path,
+        subtitle_paths,
+        image_paths,
+        mediainfo_sidecar_path,
+    }
 }
 
 const DIRECTORY_IMAGE_STEMS: [&str; 14] = [
@@ -487,6 +624,45 @@ const DIRECTORY_IMAGE_STEMS: [&str; 14] = [
     "art",
     "clearart",
 ];
+
+fn is_tv_episode_in_directory(dir: &Path, media_stem: &str, companions: &CompanionIndex) -> bool {
+    companions.nfo_by_stem.contains_key("tvshow")
+        || companions.nfo_by_stem.contains_key("season")
+        || is_season_directory_path(dir)
+        || looks_like_episode_stem(media_stem)
+}
+
+fn is_season_directory_path(dir: &Path) -> bool {
+    static SEASON_DIR_RE: LazyLock<Option<regex::Regex>> = LazyLock::new(|| {
+        regex::Regex::new(
+            r"(?ix)^(?:
+                (?:season|s)[\s._-]*[0-9]{1,4}
+                |第[\s._-]*[0-9一二三四五六七八九十百零〇两兩]+[\s._-]*季
+            )(?:[\s._-]+.*|[(（][0-9]+[)）])?$",
+        )
+        .ok()
+    });
+    let Some(name) = dir.file_name().and_then(|n| n.to_str()).map(str::trim) else {
+        return false;
+    };
+    name.eq_ignore_ascii_case("special")
+        || name.eq_ignore_ascii_case("specials")
+        || SEASON_DIR_RE.as_ref().is_some_and(|re| re.is_match(name))
+}
+
+fn looks_like_episode_stem(stem: &str) -> bool {
+    static EPISODE_STEM_RE: LazyLock<Option<regex::Regex>> = LazyLock::new(|| {
+        regex::Regex::new(
+            r"(?ix)
+                (?:^|[\s._(\[{-])s[0-9]{1,4}[\s._-]*e(?:p)?[0-9]{1,4}(?:$|[^a-z0-9])
+                |第[\s._-]*[0-9一二三四五六七八九十百零〇两兩]+[\s._-]*[集话話回期]
+            ",
+        )
+        .ok()
+    });
+    crate::provider_ids::x_episode_marker(stem).is_some()
+        || EPISODE_STEM_RE.as_ref().is_some_and(|re| re.is_match(stem))
+}
 
 fn is_sample_media_path(path: &Path) -> bool {
     let dir_is_sample = path
@@ -1088,5 +1264,136 @@ mod tests {
             discovered.push(item.media_path);
         }
         assert_eq!(discovered, vec![root.join("RootMovie.mkv")]);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn follows_symlinked_subdirectories_and_breaks_symlink_cycles() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let library_root = temp_dir.path().join("library");
+        let external_nas = temp_dir.path().join("nas_volume").join("SciFi");
+        std::fs::create_dir_all(&library_root).unwrap();
+        std::fs::create_dir_all(&external_nas).unwrap();
+        let nas_movie = external_nas.join("Interstellar (2014).mkv");
+        std::fs::write(&nas_movie, b"video").unwrap();
+
+        // Symlinked subdirectory into external volume + cycle back to library root + dangling symlink
+        let linked_subdir = library_root.join("MountedSciFi");
+        std::os::unix::fs::symlink(&external_nas, &linked_subdir).unwrap();
+        std::os::unix::fs::symlink(&library_root, external_nas.join("cycle_back_to_root")).unwrap();
+        std::os::unix::fs::symlink(
+            temp_dir.path().join("nonexistent_target"),
+            library_root.join("dangling_link"),
+        )
+        .unwrap();
+
+        let result = scan_directory(
+            &library_root,
+            Arc::new(Semaphore::new(4)),
+            &ScanOptions::default(),
+        )
+        .await
+        .unwrap();
+
+        assert!(result.errors.is_empty(), "errors: {:?}", result.errors);
+        assert_eq!(result.items.len(), 1);
+        assert_eq!(
+            result.items[0].media_path,
+            linked_subdir.join("Interstellar (2014).mkv")
+        );
+    }
+
+    #[tokio::test]
+    async fn transient_not_found_entry_does_not_abort_directory_scan() -> std::io::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        let keep_movie = root.join("KeepMovie.mkv");
+        let keep_sub = root.join("KeepMovie.zh.srt");
+        let temp_part = root.join("Transient.mkv");
+        tokio::fs::write(&keep_movie, b"video").await?;
+        tokio::fs::write(&keep_sub, b"1\n00:00:01,000 --> 00:00:02,000\nHi\n").await?;
+        tokio::fs::write(&temp_part, b"part").await?;
+
+        let mut entries = tokio::fs::read_dir(root).await?;
+        let mut collected = Vec::new();
+        while let Some(entry) = entries.next_entry().await? {
+            collected.push(entry);
+        }
+        // Unlink the transient file after readdir snapshot and also inject a NotFound from next_entry.
+        tokio::fs::remove_file(&temp_part).await?;
+
+        let mut iter = collected.into_iter();
+        let mut injected_not_found = false;
+        let mut result = ScanResult::default();
+        let batch = read_directory_files_with(
+            root,
+            &mut result,
+            &ScanOptions {
+                sample_ignore_size: 1024,
+                ..Default::default()
+            },
+            &HashSet::new(),
+            Duration::from_secs(1),
+            async || {
+                if !injected_not_found {
+                    injected_not_found = true;
+                    return Err(std::io::Error::from(std::io::ErrorKind::NotFound));
+                }
+                Ok(iter.next())
+            },
+        )
+        .await
+        .expect("transient NotFound must not abort directory listing");
+
+        assert!(result.errors.is_empty(), "{:?}", result.errors);
+        assert!(batch.media.contains(&keep_movie));
+        assert!(batch.companions.contains(&keep_sub));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn single_episode_in_season_folder_never_inherits_directory_poster_as_primary() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let root = temp_dir.path();
+        let season_dir = root.join("Severance (2022)").join("Season 01");
+        std::fs::create_dir_all(&season_dir).unwrap();
+        std::fs::write(season_dir.join("Severance.S01E01.mkv"), b"video").unwrap();
+        std::fs::write(season_dir.join("poster.jpg"), b"season-2x3-poster").unwrap();
+        std::fs::write(season_dir.join("fanart.jpg"), b"season-backdrop").unwrap();
+        let ep_thumb = season_dir.join("Severance.S01E01-thumb.jpg");
+        std::fs::write(&ep_thumb, b"episode-16x9-still").unwrap();
+
+        // Also check flat single-episode folder without "Season 01" name
+        let flat_show_dir = root.join("MiniSeries");
+        std::fs::create_dir_all(&flat_show_dir).unwrap();
+        std::fs::write(flat_show_dir.join("MiniSeries.S01E01.mkv"), b"video").unwrap();
+        std::fs::write(flat_show_dir.join("poster.jpg"), b"show-2x3-poster").unwrap();
+
+        let result = scan_directory(root, Arc::new(Semaphore::new(4)), &ScanOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(result.items.len(), 2);
+
+        let s01e01 = result
+            .items
+            .iter()
+            .find(|item| item.media_path.ends_with("Severance.S01E01.mkv"))
+            .unwrap();
+        assert_eq!(
+            s01e01.image_paths,
+            vec![ep_thumb],
+            "Episode must keep its own -thumb sidecar but never inherit Season poster.jpg/fanart.jpg"
+        );
+
+        let flat_ep = result
+            .items
+            .iter()
+            .find(|item| item.media_path.ends_with("MiniSeries.S01E01.mkv"))
+            .unwrap();
+        assert!(
+            flat_ep.image_paths.is_empty(),
+            "Single S01E01 episode in show folder must not inherit show poster.jpg, got {:?}",
+            flat_ep.image_paths
+        );
     }
 }

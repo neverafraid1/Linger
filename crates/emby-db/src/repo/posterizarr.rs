@@ -13,6 +13,115 @@ pub struct AssetLookup<'a> {
     pub episode: Option<i32>,
 }
 
+async fn find_indexed_assets(
+    pool: &PgPool,
+    key: &AssetLookup<'_>,
+    root_type: &str,
+) -> AppResult<Option<Vec<(i64, i64)>>> {
+    let tmdb = key
+        .tmdb
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .map(str::to_ascii_lowercase);
+    let tvdb = key
+        .tvdb
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .map(str::to_ascii_lowercase);
+    if !key.tagged || (tmdb.is_none() && tvdb.is_none()) {
+        return Ok(None);
+    }
+
+    let (roots_sql, param3, param4) = match (tmdb.as_deref(), tvdb.as_deref()) {
+        (Some(tmdb_id), Some(tvdb_id)) => (
+            r#"SELECT DISTINCT e.id, e.library_id
+               FROM media_entities e
+               WHERE e.library_id = $1 AND e.type = $2
+                 AND EXISTS (
+                     SELECT 1 FROM media_entity_provider_ids p
+                     WHERE p.entity_id = e.id
+                       AND lower(p.provider) = 'tmdb'
+                       AND lower(p.external_id) = $3
+                 )
+                 AND EXISTS (
+                     SELECT 1 FROM media_entity_provider_ids p
+                     WHERE p.entity_id = e.id
+                       AND lower(p.provider) = 'tvdb'
+                       AND lower(p.external_id) = $4
+                 )"#,
+            tmdb_id,
+            tvdb_id,
+        ),
+        (Some(tmdb_id), None) => (
+            r#"SELECT DISTINCT e.id, e.library_id
+               FROM media_entities e
+               WHERE e.library_id = $1 AND e.type = $2
+                 AND EXISTS (
+                     SELECT 1 FROM media_entity_provider_ids p
+                     WHERE p.entity_id = e.id
+                       AND lower(p.provider) = $3
+                       AND lower(p.external_id) = $4
+                 )"#,
+            "tmdb",
+            tmdb_id,
+        ),
+        (None, Some(tvdb_id)) => (
+            r#"SELECT DISTINCT e.id, e.library_id
+               FROM media_entities e
+               WHERE e.library_id = $1 AND e.type = $2
+                 AND EXISTS (
+                     SELECT 1 FROM media_entity_provider_ids p
+                     WHERE p.entity_id = e.id
+                       AND lower(p.provider) = $3
+                       AND lower(p.external_id) = $4
+                 )"#,
+            "tvdb",
+            tvdb_id,
+        ),
+        (None, None) => return Ok(None),
+    };
+
+    let sql = trusted_sql!(
+        r#"WITH roots AS ({roots_sql}),
+        targets AS (
+            SELECT id FROM roots WHERE $5::text = $2
+            UNION
+            SELECT child.id FROM roots r
+            JOIN media_versions sv ON sv.entity_id = r.id
+            JOIN media_entities child ON child.series_id = sv.id AND child.library_id = r.library_id
+            WHERE child.type = $5 AND (
+                ($5 = 'Season' AND child.index_number = $6)
+                OR ($5 = 'Episode' AND child.parent_index_number = $6 AND child.index_number = $7)
+            )
+        )
+        SELECT e.primary_version_id, e.id, e.is_locked
+        FROM targets t
+        JOIN media_entities e ON e.id = t.id
+        LIMIT 3"#
+    );
+    let rows = sqlx::query_as::<_, (Option<i64>, i64, bool)>(sql)
+        .bind(key.library_id)
+        .bind(root_type)
+        .bind(param3)
+        .bind(param4)
+        .bind(key.item_type)
+        .bind(key.season)
+        .bind(key.episode)
+        .fetch_all(pool)
+        .await?;
+    if rows.is_empty() {
+        return Ok(None);
+    }
+    let unlocked = rows
+        .into_iter()
+        .filter_map(|(primary_version_id, entity_id, is_locked)| {
+            (!is_locked).then_some((primary_version_id?, entity_id))
+        })
+        .take(2)
+        .collect();
+    Ok(Some(unlocked))
+}
+
 // Return at most two best candidates. The caller rejects ambiguous matches.
 pub async fn find_assets(pool: &PgPool, key: &AssetLookup<'_>) -> AppResult<Vec<(i64, i64)>> {
     let root_type = if key.item_type == "Movie" {
@@ -20,6 +129,9 @@ pub async fn find_assets(pool: &PgPool, key: &AssetLookup<'_>) -> AppResult<Vec<
     } else {
         "Series"
     };
+    if let Some(indexed) = find_indexed_assets(pool, key, root_type).await? {
+        return Ok(indexed);
+    }
     let rows = sqlx::query_as::<_, (i64, i64)>(
         r#"WITH roots AS (
             SELECT DISTINCT e.id, e.library_id

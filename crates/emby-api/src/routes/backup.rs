@@ -193,12 +193,22 @@ async fn download_backup(
     Ok(response)
 }
 
+fn ensure_restore_control_available(state: &ApiState) -> AppResult<()> {
+    if !state.can_control_server() {
+        return Err(AppError::ServiceUnavailable(
+            "Server restart control is unavailable in this environment; online restore requires process supervision".into(),
+        ));
+    }
+    Ok(())
+}
+
 async fn start_restore(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
     AxumPath(name): AxumPath<String>,
 ) -> AppResult<(StatusCode, Json<BackupStatus>)> {
     require_admin(&auth)?;
+    ensure_restore_control_available(&state)?;
     let status = backup::spawn_restore_job(restore_context(state), name).await?;
     Ok((StatusCode::ACCEPTED, Json(status)))
 }
@@ -229,5 +239,49 @@ mod tests {
             assert_eq!(size, 7);
             assert_eq!(bytes, b"archive");
         }
+    }
+
+    #[tokio::test]
+    async fn start_restore_requires_server_restart_control_before_spawning() {
+        use axum::response::IntoResponse;
+        use emby_core::{config::AppConfig, state::AppState};
+        use emby_media::transcode::TranscodeManager;
+        use std::sync::Arc;
+
+        let config = AppConfig {
+            database_url: "postgres://localhost/unused".into(),
+            database_max_connections: 1,
+            redis_url: None,
+            redis_key_prefix: "test".into(),
+            server_host: "127.0.0.1".into(),
+            server_port: 0,
+            ffmpeg_path: "ffmpeg".into(),
+            ffprobe_path: "ffprobe".into(),
+            transcode_dir: std::env::temp_dir(),
+            cache_dir: std::env::temp_dir(),
+            config_dir: std::env::temp_dir(),
+            data_dir: std::env::temp_dir(),
+            server_id: "backup-restore-control-test".into(),
+            web_dir: None,
+        };
+        let pool = emby_db::PgPool::connect_lazy(&config.database_url).unwrap();
+        let transcode =
+            TranscodeManager::new(config.ffmpeg_path.clone(), config.transcode_dir.clone());
+        let (tx, _rx) = tokio::sync::mpsc::channel(1);
+        let (app, _, _) = AppState::new(pool.clone(), config, tx, None);
+        let unsupervised_state = ApiState::new(app, Arc::new(transcode));
+
+        let err = ensure_restore_control_available(&unsupervised_state).unwrap_err();
+        let response = err.into_response();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(
+            !pool.is_closed(),
+            "Database pool must not close when supervision is absent"
+        );
+
+        let (ctrl_tx, _ctrl_rx) = watch::channel(ServerControl::None);
+        let supervised_state = unsupervised_state.with_server_control(ctrl_tx);
+        assert!(ensure_restore_control_available(&supervised_state).is_ok());
+        pool.close().await;
     }
 }

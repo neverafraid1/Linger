@@ -1035,11 +1035,35 @@ async fn update_metadata_with_status(
             replace_provider_ids && !canonical.redirected_to_existing_entity;
         let preserved_locked_target =
             canonical.redirected_to_existing_entity && canonical.target_is_locked;
-        let updated_fields: Option<(String, Option<String>, Option<String>, JsonValue)> =
-            if preserved_locked_target {
-                None
-            } else {
+        if !preserved_locked_target {
+            let current: Option<(String, Option<String>, Option<String>, JsonValue)> =
                 sqlx::query_as(
+                    "SELECT name, original_title, sort_name, extra_data FROM media_entities WHERE id = $1",
+                )
+                .bind(entity_id)
+                .fetch_optional(&mut *transaction)
+                .await?;
+            if let Some((cur_name, cur_original_title, cur_sort_name, cur_extra_data)) = current {
+                let next_name = row.name.as_deref().unwrap_or(&cur_name);
+                let next_original_title = row
+                    .original_title
+                    .as_deref()
+                    .or(cur_original_title.as_deref());
+                let next_sort_name = row.sort_name.as_deref().or(cur_sort_name.as_deref());
+                let next_extra_data = if cleaned_extra_data.is_some() || !cur_extra_data.is_object()
+                {
+                    merge_entity_extra_data(&cur_extra_data, cleaned_extra_data.as_ref(), &[])
+                } else {
+                    cur_extra_data
+                };
+                let (search_text, pinyin_sort_name) =
+                    crate::repo::search_index::entity_search_and_sort_keys(
+                        next_name,
+                        next_original_title,
+                        next_sort_name,
+                        &next_extra_data,
+                    );
+                sqlx::query(
                     r#"UPDATE media_entities SET
                name = COALESCE($2, name),
                original_title = COALESCE($3, original_title),
@@ -1067,15 +1091,7 @@ async fn update_metadata_with_status(
                studios = COALESCE($16, studios),
                tags = COALESCE($17, tags),
                end_date = COALESCE($18, end_date),
-               extra_data = CASE
-                   WHEN $19::jsonb IS NULL THEN extra_data
-                   ELSE (
-                       CASE WHEN jsonb_typeof(COALESCE(extra_data, '{}'::jsonb)) = 'object'
-                            THEN COALESCE(extra_data, '{}'::jsonb)
-                            ELSE '{}'::jsonb
-                       END
-                   ) || $19::jsonb
-               END,
+               extra_data = $19,
                index_number = COALESCE($20, index_number),
                parent_index_number = COALESCE($21, parent_index_number),
                external_urls = COALESCE($22, external_urls),
@@ -1084,9 +1100,10 @@ async fn update_metadata_with_status(
                is_locked = COALESCE($25, is_locked),
                tmdb_collection_id = COALESCE($26, tmdb_collection_id),
                tmdb_collection_name = COALESCE($27, tmdb_collection_name),
+               search_text = $31,
+               pinyin_sort_name = $32,
                date_modified = NOW()
-           WHERE id = $1
-           RETURNING name, original_title, sort_name, extra_data"#,
+           WHERE id = $1"#,
                 )
                 .bind(entity_id)
                 .bind(&row.name)
@@ -1106,7 +1123,7 @@ async fn update_metadata_with_status(
                 .bind(studios_arr)
                 .bind(tags_arr)
                 .bind(row.end_date)
-                .bind(&cleaned_extra_data)
+                .bind(&next_extra_data)
                 .bind(row.index_number)
                 .bind(row.parent_index_number)
                 .bind(external_urls_arr)
@@ -1118,16 +1135,11 @@ async fn update_metadata_with_status(
                 .bind(row.clear_production_year)
                 .bind(row.clear_community_rating)
                 .bind(effective_replace_provider_ids)
-                .fetch_optional(&mut *transaction)
-                .await?
-            };
-
-        if let Some((name, original_title, sort_name, extra_data)) = updated_fields {
-            update_entity_search_if_changed_tx(
-                &mut transaction,
-                (entity_id, name, original_title, sort_name, extra_data),
-            )
-            .await?;
+                .bind(&search_text)
+                .bind(&pinyin_sort_name)
+                .execute(&mut *transaction)
+                .await?;
+            }
         }
 
         if will_sync_key || canonical.key_sync_extra.has_pending_work() {
@@ -1941,8 +1953,9 @@ pub async fn update_strm_target(
         "SELECT media_sources FROM media_versions WHERE id = $1 FOR UPDATE",
     )
     .bind(id)
-    .fetch_one(&mut *tx)
-    .await?;
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or_else(|| AppError::NotFound(format!("Item {id} not found")))?;
     sqlx::query(
         "UPDATE media_versions SET strm_target = $2, media_sources = $3, date_modified = NOW()
          WHERE id = $1",
@@ -2219,30 +2232,21 @@ pub async fn update_version_path(pool: &PgPool, id: i64, path: &str) -> AppResul
     Ok(())
 }
 
-type EntitySearchRow = (i64, String, Option<String>, Option<String>, JsonValue);
-
-async fn update_entity_search_if_changed_tx(
-    tx: &mut Transaction<'_, Postgres>,
-    (entity_id, name, original_title, sort_name, extra_data): EntitySearchRow,
-) -> AppResult<()> {
-    let (search_text, pinyin_sort_name) = crate::repo::search_index::entity_search_and_sort_keys(
-        &name,
-        original_title.as_deref(),
-        sort_name.as_deref(),
-        &extra_data,
-    );
-    sqlx::query(
-        r#"UPDATE media_entities
-           SET search_text = $2, pinyin_sort_name = $3
-           WHERE id = $1
-             AND (search_text IS DISTINCT FROM $2 OR pinyin_sort_name IS DISTINCT FROM $3)"#,
-    )
-    .bind(entity_id)
-    .bind(&search_text)
-    .bind(&pinyin_sort_name)
-    .execute(&mut **tx)
-    .await?;
-    Ok(())
+fn merge_entity_extra_data(
+    existing: &JsonValue,
+    patch: Option<&JsonValue>,
+    strip_keys: &[&str],
+) -> JsonValue {
+    let mut obj = existing.as_object().cloned().unwrap_or_default();
+    for key in strip_keys {
+        obj.remove(*key);
+    }
+    if let Some(patch_obj) = patch.and_then(JsonValue::as_object) {
+        for (key, value) in patch_obj {
+            obj.insert(key.clone(), value.clone());
+        }
+    }
+    JsonValue::Object(obj)
 }
 
 /// Update the scanner-derived display name without touching scraped metadata.
@@ -2251,32 +2255,37 @@ async fn update_entity_search_if_changed_tx(
 /// Linlang learned to decode it during library discovery.
 pub async fn update_scanned_display_name(pool: &PgPool, id: i64, name: &str) -> AppResult<()> {
     let mut tx = pool.begin().await?;
-    let updated: Option<EntitySearchRow> =
-        sqlx::query_as(
-            r#"UPDATE media_entities entity SET
-                   name = $2,
-                   sort_name = $3,
-                   date_modified = NOW()
-               WHERE entity.id = (SELECT entity_id FROM media_versions WHERE id = $1)
-               RETURNING entity.id, entity.name, entity.original_title, entity.sort_name, entity.extra_data"#,
-        )
-        .bind(id)
-        .bind(name)
-        .bind(name.to_lowercase())
-        .fetch_optional(&mut *tx)
-        .await?;
-    if let Some((entity_id, name, original_title, sort_name, extra_data)) = updated {
+    let current: Option<(i64, Option<String>, JsonValue)> = sqlx::query_as(
+        r#"SELECT entity.id, entity.original_title, entity.extra_data
+           FROM media_versions version
+           JOIN media_entities entity ON entity.id = version.entity_id
+           WHERE version.id = $1
+           FOR NO KEY UPDATE OF entity"#,
+    )
+    .bind(id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    if let Some((entity_id, original_title, extra_data)) = current {
+        let sort_name = name.to_lowercase();
         let (search_text, pinyin_sort_name) =
             crate::repo::search_index::entity_search_and_sort_keys(
-                &name,
+                name,
                 original_title.as_deref(),
-                sort_name.as_deref(),
+                Some(&sort_name),
                 &extra_data,
             );
         sqlx::query(
-            "UPDATE media_entities SET search_text = $2, pinyin_sort_name = $3 WHERE id = $1",
+            r#"UPDATE media_entities SET
+                   name = $2,
+                   sort_name = $3,
+                   search_text = $4,
+                   pinyin_sort_name = $5,
+                   date_modified = NOW()
+               WHERE id = $1"#,
         )
         .bind(entity_id)
+        .bind(name)
+        .bind(&sort_name)
         .bind(&search_text)
         .bind(&pinyin_sort_name)
         .execute(&mut *tx)
@@ -2317,7 +2326,6 @@ pub async fn update_tv_episode_structure(
     managed_extra_patch: &JsonValue,
 ) -> AppResult<EpisodeStructureUpdate> {
     const MANAGED_HIERARCHY_KEYS: [&str; 2] = ["SeriesName", "SeasonName"];
-    let managed_keys: Vec<&str> = MANAGED_HIERARCHY_KEYS.to_vec();
     let patch_obj = if let Some(obj) = managed_extra_patch.as_object() {
         let mut filtered = serde_json::Map::new();
         for key in MANAGED_HIERARCHY_KEYS {
@@ -2395,16 +2403,22 @@ pub async fn update_tv_episode_structure(
             continue;
         }
 
-        type EpisodeCoordsRow = (
+        type EpisodeCoordsAndSearchRow = (
             String,
             Option<i64>,
             Option<i64>,
             Option<i64>,
             Option<i32>,
             Option<i32>,
+            String,
+            Option<String>,
+            Option<String>,
+            JsonValue,
         );
-        let current_coords: EpisodeCoordsRow = sqlx::query_as(
-            "SELECT type, parent_id, series_id, season_id, index_number, parent_index_number FROM media_entities WHERE id = $1",
+        let current_coords: EpisodeCoordsAndSearchRow = sqlx::query_as(
+            r#"SELECT type, parent_id, series_id, season_id, index_number, parent_index_number,
+                      name, original_title, sort_name, extra_data
+               FROM media_entities WHERE id = $1"#,
         )
         .bind(entity_id)
         .fetch_one(&mut *tx)
@@ -2415,6 +2429,7 @@ pub async fn update_tv_episode_structure(
             || current_coords.3 != Some(season_id)
             || current_coords.4 != index_number
             || current_coords.5 != parent_index_number;
+        let detached_provisional = coords_changed && sibling_versions.len() > 1;
 
         // When this physical file's Episode coordinates or parent Series changed:
         // - If shared with other versions, detach ONLY this version into a fresh
@@ -2452,40 +2467,41 @@ pub async fn update_tv_episode_structure(
             }
         }
 
-        let updated: Option<EntitySearchRow> =
-            sqlx::query_as(
-                r#"UPDATE media_entities entity SET
-               type='Episode',
-               parent_id=$2,
-               series_id=$3,
-               season_id=$4,
-               index_number=$5,
-               parent_index_number=$6,
-               extra_data=(
-                   CASE
-                       WHEN jsonb_typeof(COALESCE(entity.extra_data, '{}'::jsonb)) = 'object'
-                       THEN COALESCE(entity.extra_data, '{}'::jsonb)
-                       ELSE '{}'::jsonb
-                   END - $8::text[]
-               ) || $7::jsonb,
-               date_modified=NOW()
-           WHERE entity.id = $1
-             AND (
-                 entity.type IS DISTINCT FROM 'Episode'
-                 OR entity.parent_id IS DISTINCT FROM $2
-                 OR entity.series_id IS DISTINCT FROM $3
-                 OR entity.season_id IS DISTINCT FROM $4
-                 OR entity.index_number IS DISTINCT FROM $5
-                 OR entity.parent_index_number IS DISTINCT FROM $6
-                 OR entity.extra_data IS DISTINCT FROM ((
-                     CASE
-                         WHEN jsonb_typeof(COALESCE(entity.extra_data, '{}'::jsonb)) = 'object'
-                         THEN COALESCE(entity.extra_data, '{}'::jsonb)
-                         ELSE '{}'::jsonb
-                     END - $8::text[]
-                 ) || $7::jsonb)
-             )
-           RETURNING entity.id, entity.name, entity.original_title, entity.sort_name, entity.extra_data"#,
+        let base_extra = if detached_provisional {
+            &JsonValue::Null
+        } else {
+            &current_coords.9
+        };
+        let effective_original_title = if detached_provisional {
+            None
+        } else {
+            current_coords.7.as_deref()
+        };
+        let next_extra_data =
+            merge_entity_extra_data(base_extra, Some(&patch_obj), &MANAGED_HIERARCHY_KEYS);
+        let labels_or_row_updated = coords_changed || current_coords.9 != next_extra_data;
+
+        if labels_or_row_updated {
+            let (search_text, pinyin_sort_name) =
+                crate::repo::search_index::entity_search_and_sort_keys(
+                    &current_coords.6,
+                    effective_original_title,
+                    current_coords.8.as_deref(),
+                    &next_extra_data,
+                );
+            sqlx::query(
+                r#"UPDATE media_entities SET
+                       type = 'Episode',
+                       parent_id = $2,
+                       series_id = $3,
+                       season_id = $4,
+                       index_number = $5,
+                       parent_index_number = $6,
+                       extra_data = $7,
+                       search_text = $8,
+                       pinyin_sort_name = $9,
+                       date_modified = NOW()
+                   WHERE id = $1"#,
             )
             .bind(entity_id)
             .bind(parent_id)
@@ -2493,15 +2509,12 @@ pub async fn update_tv_episode_structure(
             .bind(season_id)
             .bind(index_number)
             .bind(parent_index_number)
-            .bind(&patch_obj)
-            .bind(&managed_keys)
-            .fetch_optional(&mut *tx)
+            .bind(&next_extra_data)
+            .bind(&search_text)
+            .bind(&pinyin_sort_name)
+            .execute(&mut *tx)
             .await?;
-        let labels_or_row_updated = updated.is_some();
-        if let Some(row) = updated {
-            update_entity_search_if_changed_tx(&mut tx, row).await?;
-        }
-        if coords_changed || labels_or_row_updated {
+
             let sync_mode = if coords_changed {
                 KeySyncMode::Reidentify
             } else {
@@ -3017,25 +3030,44 @@ pub async fn add_entity_tags_for_version(
     version_id: i64,
     new_tags: &[String],
 ) -> AppResult<()> {
-    if new_tags.is_empty() {
+    let trimmed: Vec<String> = new_tags
+        .iter()
+        .map(|tag| tag.trim().to_string())
+        .filter(|tag| !tag.is_empty())
+        .collect();
+    if trimmed.is_empty() {
         return Ok(());
     }
     sqlx::query(
         r#"UPDATE media_entities entity SET
                tags = (
-                   SELECT COALESCE(jsonb_agg(DISTINCT t), '[]'::jsonb) FROM (
-                       SELECT jsonb_array_elements_text(
-                           CASE WHEN jsonb_typeof(tags) = 'array' THEN tags ELSE '[]'::jsonb END
-                       ) AS t
-                       UNION
-                       SELECT unnest($2::text[]) AS t
-                   ) sub
+                   SELECT COALESCE(
+                       jsonb_agg(deduped.display_tag ORDER BY deduped.source_priority, deduped.ord),
+                       '[]'::jsonb
+                   )
+                   FROM (
+                       SELECT DISTINCT ON (LOWER(BTRIM(raw.t)))
+                              BTRIM(raw.t) AS display_tag,
+                              raw.source_priority,
+                              raw.ord
+                         FROM (
+                             SELECT existing.t, 0 AS source_priority, existing.ord
+                               FROM jsonb_array_elements_text(
+                                   CASE WHEN jsonb_typeof(entity.tags) = 'array' THEN entity.tags ELSE '[]'::jsonb END
+                               ) WITH ORDINALITY AS existing(t, ord)
+                             UNION ALL
+                             SELECT incoming.t, 1 AS source_priority, incoming.ord
+                               FROM UNNEST($2::text[]) WITH ORDINALITY AS incoming(t, ord)
+                         ) raw
+                        WHERE BTRIM(raw.t) <> ''
+                        ORDER BY LOWER(BTRIM(raw.t)), raw.source_priority ASC, raw.ord ASC
+                   ) deduped
                ),
                date_modified = NOW()
            WHERE entity.id = (SELECT entity_id FROM media_versions WHERE id = $1)"#,
     )
     .bind(version_id)
-    .bind(new_tags)
+    .bind(&trimmed)
     .execute(pool)
     .await?;
     Ok(())
@@ -3046,23 +3078,29 @@ pub async fn remove_entity_tags_for_version(
     version_id: i64,
     del_tags: &[String],
 ) -> AppResult<()> {
-    if del_tags.is_empty() {
+    let normalized: Vec<String> = del_tags
+        .iter()
+        .map(|tag| tag.trim().to_lowercase())
+        .filter(|tag| !tag.is_empty())
+        .collect();
+    if normalized.is_empty() {
         return Ok(());
     }
     sqlx::query(
         r#"UPDATE media_entities entity SET
                tags = (
-                   SELECT COALESCE(jsonb_agg(t), '[]'::jsonb)
+                   SELECT COALESCE(jsonb_agg(existing.t ORDER BY existing.ord), '[]'::jsonb)
                    FROM jsonb_array_elements_text(
-                       CASE WHEN jsonb_typeof(tags) = 'array' THEN tags ELSE '[]'::jsonb END
-                   ) t
-                   WHERE t != ALL($2::text[])
+                       CASE WHEN jsonb_typeof(entity.tags) = 'array' THEN entity.tags ELSE '[]'::jsonb END
+                   ) WITH ORDINALITY AS existing(t, ord)
+                   WHERE BTRIM(existing.t) <> ''
+                     AND NOT (LOWER(BTRIM(existing.t)) = ANY($2::text[]))
                ),
                date_modified = NOW()
            WHERE entity.id = (SELECT entity_id FROM media_versions WHERE id = $1)"#,
     )
     .bind(version_id)
-    .bind(del_tags)
+    .bind(&normalized)
     .execute(pool)
     .await?;
     Ok(())
@@ -3280,5 +3318,23 @@ mod rename_and_subtitle_tests {
         assert_eq!(reconciled[2]["Index"], 2);
         assert_eq!(reconciled[3]["Path"], "/m/a.en.ass");
         assert_eq!(reconciled[3]["Index"], 3);
+    }
+
+    #[test]
+    fn merge_entity_extra_data_strips_managed_keys_and_handles_non_objects() {
+        use super::merge_entity_extra_data;
+
+        assert_eq!(
+            merge_entity_extra_data(
+                &json!({"ParsedName": "Show", "SeriesName": "Old", "SeasonName": "S1"}),
+                Some(&json!({"SeriesName": "New"})),
+                &["SeriesName", "SeasonName"],
+            ),
+            json!({"ParsedName": "Show", "SeriesName": "New"})
+        );
+        assert_eq!(
+            merge_entity_extra_data(&json!(null), Some(&json!({"IsPublic": true})), &[]),
+            json!({"IsPublic": true})
+        );
     }
 }

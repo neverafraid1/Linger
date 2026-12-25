@@ -1625,16 +1625,11 @@ async fn scrape_version(
         && !options.fill_missing_only;
 
     // Level-1 single-flight guard on the initial entity prevents concurrent
-    // same-folder / same-episode versions from racing remote scrapes.
-    let _entity_single_flight_guard = if allow_dedup_reuse {
-        Some(
-            GLOBAL_SCRAPE_SINGLE_FLIGHT
-                .lock(&format!("entity:{}", initial_row.entity_id))
-                .await,
-        )
-    } else {
-        None
-    };
+    // scrapes (including manual / forced refreshes and local sidecar imports)
+    // on the same entity from racing remote requests, DB updates, or NFO writes.
+    let _entity_single_flight_guard = GLOBAL_SCRAPE_SINGLE_FLIGHT
+        .lock(&format!("entity:{}", initial_row.entity_id))
+        .await;
 
     // ── Step 1: 读取 NFO（priority=0，最高优先级）与路径 Provider ID 标记 ──
     let local_nfo = LocalNfo::prepare(media_path, nfo_path, item_type, options).await;
@@ -3714,13 +3709,35 @@ async fn write_artwork_copy(dest: &Path, bytes: &[u8], overwrite: bool) {
         .await
     {
         Ok(mut file) => {
-            if let Err(error) = file.write_all(bytes).await {
-                warn!(
-                    dest = %dest.display(),
-                    %error,
-                    "Cannot write local artwork copy alongside media file"
-                );
-                let _ = tokio::fs::remove_file(dest).await;
+            emby_scanner::record_recent_linlang_write(dest, bytes);
+            let write_result = async {
+                file.write_all(bytes).await?;
+                file.flush().await
+            }
+            .await;
+            drop(file);
+            match write_result {
+                Ok(()) => {
+                    emby_scanner::record_recent_linlang_write(dest, bytes);
+                    if let Ok(Ok(canonical)) = tokio::time::timeout(
+                        std::time::Duration::from_millis(100),
+                        tokio::fs::canonicalize(dest),
+                    )
+                    .await
+                        && canonical != dest
+                    {
+                        emby_scanner::record_recent_linlang_write(&canonical, bytes);
+                    }
+                }
+                Err(error) => {
+                    emby_scanner::remove_recent_linlang_write(dest);
+                    warn!(
+                        dest = %dest.display(),
+                        %error,
+                        "Cannot write local artwork copy alongside media file"
+                    );
+                    let _ = tokio::fs::remove_file(dest).await;
+                }
             }
         }
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}

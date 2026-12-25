@@ -18,10 +18,13 @@ async fn user_policy(state: &AppState, user_id: Uuid) -> AppResult<Value> {
     if let Some(policy) = state.cached_user_policy(user_id).await {
         return Ok(policy);
     }
+    let epoch = state.auth_cache_epoch();
     let user = emby_db::repo::users::get_by_id(&state.db, user_id)
         .await?
         .ok_or_else(|| AppError::NotFound(format!("User {user_id} not found")))?;
-    state.cache_user_policy(user_id, user.policy.clone()).await;
+    state
+        .cache_user_policy_if_current(user_id, user.policy.clone(), epoch)
+        .await;
     Ok(user.policy)
 }
 
@@ -43,6 +46,10 @@ pub struct UserAccessContext {
 }
 
 impl UserAccessContext {
+    pub async fn for_user(state: &AppState, user_id: Uuid) -> AppResult<Self> {
+        Self::load(state, user_id).await
+    }
+
     pub async fn load(state: &AppState, user_id: Uuid) -> AppResult<Self> {
         Self::load_for_app_state(state, user_id).await
     }
@@ -103,6 +110,69 @@ impl UserAccessContext {
             tag_blocking_mode_inclusive: self.policy_inclusive(),
         }
     }
+
+    /// Evaluates library visibility, `MaxParentalRating`, and `BlockedTags`
+    /// (both exclusive and `IsTagBlockingModeInclusive` modes) in memory using
+    /// the exact same rating table and trimmed case-insensitive tag semantics
+    /// as PostgreSQL `apply_to_item_query` / `policy_filter_sql`.
+    pub fn can_view_item_fields(
+        &self,
+        library_id: i64,
+        official_rating: Option<&str>,
+        tags: &Value,
+    ) -> bool {
+        self.visible_library_ids.contains(&library_id)
+            && matches_sql_parental_rating_limit(official_rating, self.parental_rating_limit)
+            && self.matches_tag_visibility_policy(tags)
+    }
+
+    fn matches_tag_visibility_policy(&self, tags: &Value) -> bool {
+        let Some(policy) = self.tag_visibility_policy.as_ref() else {
+            return true;
+        };
+        let normalized_policy_tags: Vec<String> = policy
+            .tags
+            .iter()
+            .map(|tag| tag.trim().to_lowercase())
+            .filter(|tag| !tag.is_empty())
+            .collect();
+        if normalized_policy_tags.is_empty() {
+            return true;
+        }
+        let has_match = tags.as_array().is_some_and(|entries| {
+            entries.iter().filter_map(Value::as_str).any(|entry| {
+                let normalized = entry.trim().to_lowercase();
+                !normalized.is_empty()
+                    && normalized_policy_tags
+                        .iter()
+                        .any(|policy_tag| policy_tag == &normalized)
+            })
+        });
+        if policy.inclusive {
+            has_match
+        } else {
+            !has_match
+        }
+    }
+}
+
+fn matches_sql_parental_rating_limit(official_rating: Option<&str>, limit: Option<i32>) -> bool {
+    let Some(limit) = limit else {
+        return true;
+    };
+    if limit < 0 {
+        return false;
+    }
+    let trimmed = official_rating.map(str::trim).unwrap_or("");
+    // Match `BTRIM(official_rating) ~ '^[0-9]+$'` in `PARENTAL_RATING_VALUE_SQL`:
+    // signed strings like `"-5"` are not pure ASCII digits and map to 1000 in SQL.
+    if !trimmed.is_empty()
+        && (trimmed.starts_with('-') || trimmed.starts_with('+'))
+        && trimmed[1..].bytes().all(|b| b.is_ascii_digit())
+    {
+        return 1000 <= limit;
+    }
+    emby_db::repo::items::matches_parental_rating_limit(official_rating, Some(limit))
 }
 
 fn extract_tag_visibility_policy(policy: &Value) -> Option<TagVisibilityPolicy> {
@@ -119,6 +189,7 @@ fn extract_tag_visibility_policy(policy: &Value) -> Option<TagVisibilityPolicy> 
         .map(|tags| {
             tags.iter()
                 .filter_map(Value::as_str)
+                .map(str::trim)
                 .filter(|tag| !tag.is_empty())
                 .map(str::to_string)
                 .collect::<Vec<_>>()
@@ -257,12 +328,32 @@ fn policy_flag_enabled(policy: &Value, flag: &str) -> bool {
         .unwrap_or(false)
 }
 
+async fn inherited_series_official_rating(
+    state: &AppState,
+    item: &emby_db::models::MediaItemRow,
+    ctx: &UserAccessContext,
+) -> AppResult<Option<String>> {
+    if ctx.parental_rating_limit.is_none() || item.official_rating.is_some() {
+        return Ok(None);
+    }
+    let Some(series_id) = item.series_id else {
+        return Ok(None);
+    };
+    let series = emby_db::repo::items::get_by_id(&state.db, series_id).await?;
+    Ok(series
+        .filter(|row| row.r#type == "Series")
+        .and_then(|row| row.official_rating))
+}
+
 pub async fn require_item_row_access(
     state: &AppState,
     user_id: Uuid,
     item: &emby_db::models::MediaItemRow,
 ) -> AppResult<()> {
-    if !can_access_library(state, user_id, item.library_id).await? {
+    let ctx = UserAccessContext::for_user(state, user_id).await?;
+    let inherited = inherited_series_official_rating(state, item, &ctx).await?;
+    let effective_rating = item.official_rating.as_deref().or(inherited.as_deref());
+    if !ctx.can_view_item_fields(item.library_id, effective_rating, &item.tags) {
         return Err(AppError::NotFound(format!("Item {} not found", item.id)));
     }
     Ok(())
@@ -278,10 +369,10 @@ pub async fn require_item_access(
         .ok_or_else(|| AppError::NotFound(format!("Item {item_id} not found")))
 }
 
-/// Fetch a media item after applying library visibility. `None` means that no
-/// media version owns this ID; callers which also support virtual resources
-/// can then try their own namespace without adding that lookup for every
-/// ordinary media request.
+/// Fetch a media item after applying library, parental-rating, and tag
+/// visibility. `None` means that no media version owns this ID; callers which
+/// also support virtual resources can then try their own namespace without
+/// adding that lookup for every ordinary media request.
 pub async fn item_if_accessible(
     state: &AppState,
     user_id: Uuid,
@@ -290,9 +381,12 @@ pub async fn item_if_accessible(
     let Some(item) = emby_db::repo::items::get_by_id(&state.db, item_id).await? else {
         return Ok(None);
     };
-    if !can_access_library(state, user_id, item.library_id).await? {
+    let ctx = UserAccessContext::for_user(state, user_id).await?;
+    let inherited = inherited_series_official_rating(state, &item, &ctx).await?;
+    let effective_rating = item.official_rating.as_deref().or(inherited.as_deref());
+    if !ctx.can_view_item_fields(item.library_id, effective_rating, &item.tags) {
         // Return not found rather than disclosing the existence of a blocked
-        // library item to a client that guessed its id.
+        // item to a client that guessed its id.
         return Err(AppError::NotFound(format!("Item {item_id} not found")));
     }
     Ok(Some(item))
@@ -311,16 +405,40 @@ pub async fn require_items_access(
     }
     let items = emby_db::repo::items::get_by_ids(&state.db, item_ids).await?;
     let items_by_id: HashMap<i64, _> = items.into_iter().map(|item| (item.id, item)).collect();
-    let visible_libraries: HashSet<i64> = visible_library_ids(state, user_id)
-        .await?
-        .into_iter()
-        .collect();
+    let ctx = UserAccessContext::for_user(state, user_id).await?;
+    let inherited_series_ratings: HashMap<i64, Option<String>> =
+        if ctx.parental_rating_limit.is_some() {
+            let mut series_ids: Vec<i64> = items_by_id
+                .values()
+                .filter(|item| item.official_rating.is_none())
+                .filter_map(|item| item.series_id)
+                .collect();
+            series_ids.sort_unstable();
+            series_ids.dedup();
+            if series_ids.is_empty() {
+                HashMap::new()
+            } else {
+                emby_db::repo::items::get_by_ids(&state.db, &series_ids)
+                    .await?
+                    .into_iter()
+                    .filter(|row| row.r#type == "Series")
+                    .map(|row| (row.id, row.official_rating))
+                    .collect()
+            }
+        } else {
+            HashMap::new()
+        };
 
     for item_id in item_ids {
         let Some(item) = items_by_id.get(item_id) else {
             return Err(AppError::NotFound(format!("Item {item_id} not found")));
         };
-        if !visible_libraries.contains(&item.library_id) {
+        let effective_rating = item.official_rating.as_deref().or_else(|| {
+            item.series_id
+                .and_then(|sid| inherited_series_ratings.get(&sid))
+                .and_then(Option::as_deref)
+        });
+        if !ctx.can_view_item_fields(item.library_id, effective_rating, &item.tags) {
             return Err(AppError::NotFound(format!("Item {item_id} not found")));
         }
     }
@@ -431,6 +549,71 @@ mod tests {
                 "MaxParentalRating": 0
             })),
             None
+        );
+    }
+
+    #[test]
+    fn can_view_item_fields_matches_sql_library_rating_and_tag_semantics() {
+        let base = UserAccessContext {
+            is_admin: false,
+            can_download: true,
+            visible_library_ids: vec![10, 20],
+            parental_rating_limit: Some(7), // PG-13
+            tag_visibility_policy: Some(TagVisibilityPolicy {
+                tags: vec![" NSFW ".into(), "儿童不宜".into()],
+                inclusive: false,
+            }),
+        };
+
+        // Library check comes first.
+        assert!(!base.can_view_item_fields(99, Some("G"), &json!([])));
+        assert!(base.can_view_item_fields(10, None, &json!([])));
+        assert!(base.can_view_item_fields(10, Some("  "), &json!([])));
+        assert!(base.can_view_item_fields(10, Some("pg-13"), &json!(["Family"])));
+        assert!(!base.can_view_item_fields(10, Some("R"), &json!([])));
+        assert!(!base.can_view_item_fields(10, Some("TV-MA"), &json!([])));
+        // Unrecognized non-numeric ratings map to 1000 in SQL and must be blocked.
+        assert!(!base.can_view_item_fields(10, Some("UNRECOGNIZED"), &json!([])));
+        assert!(!base.can_view_item_fields(10, Some("-5"), &json!([])));
+        assert!(base.can_view_item_fields(10, Some("7"), &json!([])));
+        assert!(!base.can_view_item_fields(10, Some("8"), &json!([])));
+
+        // Exclusive BlockedTags: trimmed & case-insensitive matching.
+        assert!(!base.can_view_item_fields(10, Some("G"), &json!(["  nsfw  "])));
+        assert!(!base.can_view_item_fields(10, Some("G"), &json!(["儿童不宜"])));
+        assert!(base.can_view_item_fields(10, Some("G"), &json!(["Sci-Fi"])));
+
+        // Negative MaxParentalRating blocks even unrated items (matching SQL `$limit >= 0`).
+        let negative_rating = UserAccessContext {
+            parental_rating_limit: Some(-1),
+            tag_visibility_policy: None,
+            ..base.clone()
+        };
+        assert!(!negative_rating.can_view_item_fields(10, None, &json!([])));
+        assert!(!negative_rating.can_view_item_fields(10, Some(""), &json!([])));
+
+        // Inclusive tag mode (`IsTagBlockingModeInclusive: true`) requires at least one match.
+        let inclusive = UserAccessContext {
+            parental_rating_limit: None,
+            tag_visibility_policy: Some(TagVisibilityPolicy {
+                tags: vec!["Kids".into(), "动画".into()],
+                inclusive: true,
+            }),
+            ..base
+        };
+        assert!(!inclusive.can_view_item_fields(10, Some("R"), &json!([])));
+        assert!(!inclusive.can_view_item_fields(10, Some("R"), &json!(null)));
+        assert!(!inclusive.can_view_item_fields(10, Some("R"), &json!(["Drama"])));
+        assert!(inclusive.can_view_item_fields(10, Some("R"), &json!(["  kIdS "])));
+        assert!(inclusive.can_view_item_fields(10, Some("R"), &json!(["动画"])));
+
+        // Whitespace-only BlockedTags in UserPolicy must be ignored rather than blocking everything.
+        assert!(
+            extract_tag_visibility_policy(&json!({
+                "BlockedTags": ["   ", ""],
+                "IsTagBlockingModeInclusive": true
+            }))
+            .is_none()
         );
     }
 }

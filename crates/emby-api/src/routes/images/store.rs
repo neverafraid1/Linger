@@ -70,15 +70,17 @@ pub(super) fn parse_image_owner_id(id: &str) -> AppResult<i64> {
 pub(super) async fn require_image_owner_access(
     state: &ApiState,
     user_id: Uuid,
+    is_admin: bool,
     id: i64,
 ) -> AppResult<ImageOwner> {
     let kind = resolve_media_resource_kind_cached(&state.inner, id).await?;
-    require_image_owner_access_for_kind(state, user_id, id, kind).await
+    require_image_owner_access_for_kind(state, user_id, is_admin, id, kind).await
 }
 
 pub(super) async fn require_image_owner_access_for_kind(
     state: &ApiState,
     user_id: Uuid,
+    is_admin: bool,
     id: i64,
     kind: Option<emby_core::state::MediaResourceKind>,
 ) -> AppResult<ImageOwner> {
@@ -88,7 +90,18 @@ pub(super) async fn require_image_owner_access_for_kind(
             let item = emby_db::repo::items::get_by_id(&state.db, id)
                 .await?
                 .ok_or_else(not_found)?;
-            if can_access_library(state, user_id, item.library_id).await? {
+            let allowed = if user_id.is_nil() {
+                can_access_library(state, user_id, item.library_id).await?
+            } else {
+                match crate::routes::access::require_item_row_access(&state.inner, user_id, &item)
+                    .await
+                {
+                    Ok(()) => true,
+                    Err(AppError::NotFound(_)) => false,
+                    Err(error) => return Err(error),
+                }
+            };
+            if allowed {
                 Ok(ImageOwner {
                     storage_type: "Entity",
                     storage_id: item.entity_id,
@@ -111,17 +124,62 @@ pub(super) async fn require_image_owner_access_for_kind(
             let collection = emby_db::repo::collections::get_by_id(&state.db, id)
                 .await?
                 .ok_or_else(not_found)?;
-            if user_id.is_nil()
-                || collection.user_id.is_none()
-                || collection.user_id == Some(user_id)
-            {
-                Ok(ImageOwner {
+            if is_admin || user_id.is_nil() || collection.user_id == Some(user_id) {
+                return Ok(ImageOwner {
                     storage_type: "Collection",
                     storage_id: id,
-                })
-            } else {
-                Err(not_found())
+                });
             }
+            if collection.user_id.is_none() {
+                let access =
+                    crate::routes::access::UserAccessContext::for_user(&state.inner, user_id)
+                        .await?;
+                if access.is_admin {
+                    return Ok(ImageOwner {
+                        storage_type: "Collection",
+                        storage_id: id,
+                    });
+                }
+                if access.visible_library_ids.is_empty() {
+                    return Err(not_found());
+                }
+                let browse = emby_db::repo::collections::browse_page(
+                    &state.db,
+                    &emby_db::repo::collections::CollectionBrowseQuery {
+                        viewer_user_id: user_id,
+                        is_admin: false,
+                        visible_library_ids: &access.visible_library_ids,
+                        policy: access.visibility_policy(),
+                        collection_ids: &[id],
+                        requested_item_ids: &[],
+                        exclude_tokens: &[],
+                        include_user_data: false,
+                        is_favorite: None,
+                        search_term: None,
+                        enable_chinese_search: false,
+                        enable_pinyin_sort: false,
+                        name_starts_with: None,
+                        name_starts_with_or_greater: None,
+                        name_less_than: None,
+                        sort_by: None,
+                        sort_order: None,
+                        start_index: 0,
+                        limit: Some(0),
+                    },
+                )
+                .await?;
+                if browse.total_count > 0
+                    || emby_db::repo::collections::get_item_ids(&state.db, id)
+                        .await?
+                        .is_empty()
+                {
+                    return Ok(ImageOwner {
+                        storage_type: "Collection",
+                        storage_id: id,
+                    });
+                }
+            }
+            Err(not_found())
         }
         Some(emby_core::state::MediaResourceKind::Genre) => Ok(ImageOwner {
             storage_type: "Genre",

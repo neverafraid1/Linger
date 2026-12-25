@@ -18,6 +18,12 @@ RUN npm ci
 COPY admin-ui ./
 RUN npm run build
 
+# The release workflow overrides this named context with a small, versioned
+# FFmpeg payload. Local builds reuse the FFmpeg bundled in the latest image.
+# FFmpeg compilation lives exclusively in docker/Dockerfile.ffmpeg, so an
+# ordinary Linlang image build can never compile codec/filter/scale sources.
+FROM ${FFMPEG_RUNTIME_IMAGE} AS ffmpeg-runtime
+
 # ============================================================
 # Stage 2: Build the server
 # ============================================================
@@ -25,8 +31,10 @@ FROM rust:1.100.1-slim-trixie AS builder
 
 ARG BUILD_MODE
 
-# Install build dependencies
+# Install build dependencies (links directly against /opt/ffmpeg rather than Debian libav*-dev)
 RUN apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates \
+    curl \
     pkg-config \
     libclang-dev \
     clang \
@@ -34,15 +42,64 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     nasm \
     cmake \
     make \
-    libavcodec-dev \
-    libavformat-dev \
-    libavutil-dev \
     && rm -rf /var/lib/apt/lists/*
 
-ENV CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=clang \
-    CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS="-C link-arg=-fuse-ld=mold" \
+COPY --from=ffmpeg-runtime /opt/ffmpeg /opt/ffmpeg
+
+# Prepare the FFmpeg 9+ CUDA bindgen shim and, when building locally from a
+# headerless runtime image (e.g. `linlang:latest`), fetch only the matching
+# upstream public headers + generate `.pc` files for `/opt/ffmpeg/lib`.
+RUN printf '%s\n' \
+    'typedef struct CUarray_st *CUarray;' \
+    'typedef struct CUDA_ARRAY3D_DESCRIPTOR_st {' \
+    '    unsigned long Width;' \
+    '    unsigned long Height;' \
+    '    unsigned long Depth;' \
+    '    int Format;' \
+    '    unsigned int NumChannels;' \
+    '    unsigned int Flags;' \
+    '} CUDA_ARRAY3D_DESCRIPTOR;' \
+    > /tmp/ff9_cuda_shim.h \
+    && if [ ! -d /opt/ffmpeg/include ]; then \
+         ff_ver="$(LD_LIBRARY_PATH=/opt/ffmpeg/lib /opt/ffmpeg/bin/ffmpeg -version | sed -n '1s/^ffmpeg version \([^ ]*\).*/\1/p')" && \
+         test -n "$ff_ver" && \
+         mkdir -p /tmp/ff-hdrs /opt/ffmpeg/include /opt/ffmpeg/lib/pkgconfig && \
+         curl -fsSL --retry 4 --retry-delay 2 --retry-all-errors \
+           "https://codeload.github.com/FFmpeg/FFmpeg/tar.gz/refs/tags/n${ff_ver}" \
+           | tar -xz -C /tmp/ff-hdrs --strip-components=1 \
+               "FFmpeg-n${ff_ver}/libavutil" \
+               "FFmpeg-n${ff_ver}/libavcodec" \
+               "FFmpeg-n${ff_ver}/libavformat" && \
+         for dir in libavutil libavcodec libavformat; do \
+           mkdir -p "/opt/ffmpeg/include/${dir}" && \
+           find "/tmp/ff-hdrs/${dir}" -maxdepth 1 -name '*.h' -exec cp {} "/opt/ffmpeg/include/${dir}/" \; ; \
+         done && \
+         rm -rf /tmp/ff-hdrs && \
+         printf '%s\n' \
+           '#ifndef AVUTIL_AVCONFIG_H' \
+           '#define AVUTIL_AVCONFIG_H' \
+           '#define AV_HAVE_BIGENDIAN 0' \
+           '#define AV_HAVE_FAST_UNALIGNED 1' \
+           '#endif' \
+           > /opt/ffmpeg/include/libavutil/avconfig.h && \
+         printf '#ifndef AVUTIL_FFVERSION_H\n#define AVUTIL_FFVERSION_H\n#define FFMPEG_VERSION "%s"\n#endif\n' "$ff_ver" \
+           > /opt/ffmpeg/include/libavutil/ffversion.h && \
+         for lib in avutil avcodec avformat; do \
+           if [ ! -e "/opt/ffmpeg/lib/lib${lib}.so" ]; then \
+             so_target="$(find /opt/ffmpeg/lib -maxdepth 1 -name "lib${lib}.so.*" | sort | head -n 1)" && \
+             test -n "$so_target" && ln -s "$(basename "$so_target")" "/opt/ffmpeg/lib/lib${lib}.so"; \
+           fi && \
+           printf 'prefix=/opt/ffmpeg\nlibdir=${prefix}/lib\nincludedir=${prefix}/include\n\nName: lib%s\nDescription: FFmpeg %s\nVersion: %s\nLibs: -L${libdir} -l%s\nCflags: -I${includedir}\n' \
+             "$lib" "$lib" "$ff_ver" "$lib" > "/opt/ffmpeg/lib/pkgconfig/lib${lib}.pc"; \
+         done; \
+       fi
+
+ENV BINDGEN_EXTRA_CLANG_ARGS="-include /tmp/ff9_cuda_shim.h" \
+    PKG_CONFIG_LIBDIR="/opt/ffmpeg/lib/pkgconfig" \
+    CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=clang \
+    CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS="-C link-arg=-fuse-ld=mold -C link-arg=-Wl,-rpath,/opt/ffmpeg/lib -C link-arg=-Wl,--disable-new-dtags -C link-arg=-Wl,--allow-shlib-undefined" \
     CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=clang \
-    CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS="-C link-arg=-fuse-ld=mold"
+    CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS="-C link-arg=-fuse-ld=mold -C link-arg=-Wl,-rpath,/opt/ffmpeg/lib -C link-arg=-Wl,--disable-new-dtags -C link-arg=-Wl,--allow-shlib-undefined"
 
 WORKDIR /app
 
@@ -123,12 +180,6 @@ COPY --from=builder /out/linlang-server /linlang-server
 FROM scratch AS web-assets
 COPY --from=web-builder /app/web /web
 
-# The release workflow overrides this named context with a small, versioned
-# FFmpeg payload. Local builds reuse the FFmpeg bundled in the latest image.
-# FFmpeg compilation lives exclusively in docker/Dockerfile.ffmpeg, so an
-# ordinary Linlang image build can never compile codec/filter/scale sources.
-FROM ${FFMPEG_RUNTIME_IMAGE} AS ffmpeg-runtime
-
 FROM pgvector/pgvector:pg18-trixie AS postgres-tools
 
 # ============================================================
@@ -191,16 +242,12 @@ LABEL org.opencontainers.image.title="Linlang" \
       org.opencontainers.image.licenses="SSPL-1.0" \
       org.opencontainers.image.source="https://github.com/neverafraid1/Linlang"
 
-# Keep only the Debian libav ABI required by in-process format/codec probing and
-# the shared codec libraries used by the independently built current FFmpeg.
-# Installing Debian's `ffmpeg` meta-package would add a second CLI plus GUI,
-# capture-device and other unused runtime packages. Hardware transcoding
-# dependencies are deliberately retained: they are activated only after the
-# startup self-test confirms a mounted, working device.
+# Single FFmpeg runtime stack: both `linlang-server` (`ffmpeg-sys-next`) and
+# `/usr/local/bin/ffmpeg` share `/opt/ffmpeg/lib` without duplicating Debian's
+# `libavcodec61`/`libavformat61`/`libavutil59`. Non-hardware software Vulkan
+# drivers (`lvp`, `gfxstream`) are removed in the same layer while retaining
+# 100% of Intel/AMD/Mesa/VAAPI/QSV/Vulkan hardware drivers.
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    libavcodec61 \
-    libavformat61 \
-    libavutil59 \
     libaom3 \
     libass9 \
     libdav1d7 \
@@ -219,6 +266,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     libvorbisenc2 \
     libvpx9 \
     libwebp7 \
+    libwebpmux3 \
     libx264-164 \
     libx265-215 \
     libzimg2 \
@@ -239,6 +287,11 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
            libvpl2 \
            intel-media-va-driver; \
        fi \
+    && rm -f \
+         /usr/lib/*/libvulkan_lvp.so \
+         /usr/lib/*/libvulkan_gfxstream.so \
+         /usr/share/vulkan/icd.d/lvp_icd*.json \
+         /usr/share/vulkan/icd.d/gfxstream_vk_icd*.json \
     && rm -rf /var/lib/apt/lists/*
 
 # Create non-root user
@@ -258,7 +311,9 @@ COPY --from=ffmpeg-runtime /opt/ffmpeg/bin /opt/ffmpeg/bin
 COPY --from=ffmpeg-runtime /opt/ffmpeg/lib /opt/ffmpeg/lib
 COPY --from=postgres-tools /usr/lib/postgresql/18/bin/pg_dump /usr/local/bin/pg_dump
 COPY --from=postgres-tools /usr/lib/postgresql/18/bin/pg_restore /usr/local/bin/pg_restore
-RUN printf '%s\n' \
+RUN printf '%s\n' '/opt/ffmpeg/lib' > /etc/ld.so.conf.d/linlang-ffmpeg.conf \
+    && ldconfig \
+    && printf '%s\n' \
     '#!/bin/sh' \
     'exec env LD_LIBRARY_PATH=/opt/ffmpeg/lib${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}} /opt/ffmpeg/bin/ffmpeg "$@"' \
     > /usr/local/bin/ffmpeg \

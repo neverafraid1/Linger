@@ -255,19 +255,16 @@ jobs:
           image="${REGISTRY}/${IMAGE_NAME}"
           cache_image="${image}:ffmpeg-${FFMPEG_VERSION}-${RECIPE}-${ARCH}"
           echo "cache_image=$cache_image" >> "$GITHUB_OUTPUT"
-          for candidate in "$cache_image" "${image}:latest"; do
-            if ! docker pull --platform "$PLATFORM" "$candidate" >/dev/null 2>&1; then
-              continue
-            fi
-            source="$(docker image inspect --format '{{index .RepoDigests 0}}' "$candidate")"
+          if docker pull --platform "$PLATFORM" "$cache_image" >/dev/null 2>&1; then
+            source="$(docker image inspect --format '{{index .RepoDigests 0}}' "$cache_image")"
             labels="$(docker image inspect --format '{{index .Config.Labels "io.linlang.ffmpeg.version"}}:{{index .Config.Labels "org.linlang.ffmpeg.recipe"}}' "$source")"
             if [[ "$labels" == "$FFMPEG_VERSION:$RECIPE" ]]; then
-              echo "Reusing FFmpeg payload from $candidate ($source)"
+              echo "Reusing FFmpeg payload from $cache_image ($source)"
               echo "source=$source" >> "$GITHUB_OUTPUT"
               echo "needs_build=false" >> "$GITHUB_OUTPUT"
               exit 0
             fi
-          done
+          fi
           echo "needs_build=true" >> "$GITHUB_OUTPUT"
 
       - name: Free disk space before FFmpeg source build
@@ -341,9 +338,24 @@ jobs:
             target/release/deps
             target/release/build
             target/release/.fingerprint
-          key: release-rust-1.100.1-trixie-${{ matrix.arch }}-${{ hashFiles('Cargo.lock') }}
+          key: release-rust-1.100.1-trixie-ff${{ needs.resolve_ffmpeg.outputs.version }}-${{ needs.resolve_ffmpeg.outputs.recipe }}-${{ matrix.arch }}-${{ hashFiles('Cargo.lock') }}
           restore-keys: |
-            release-rust-1.100.1-trixie-${{ matrix.arch }}-
+            release-rust-1.100.1-trixie-ff${{ needs.resolve_ffmpeg.outputs.version }}-${{ needs.resolve_ffmpeg.outputs.recipe }}-${{ matrix.arch }}-
+
+      - name: Extract FFmpeg SDK payload for Rust FFI build
+        env:
+          FFMPEG_PAYLOAD_IMAGE: ${{ steps.ffmpeg.outputs.source || format('{0}/{1}@{2}', env.REGISTRY, env.IMAGE_NAME, steps.payload.outputs.digest) }}
+          PLATFORM: ${{ matrix.platform }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          rm -rf "${RUNNER_TEMP}/ffmpeg-sdk"
+          docker pull --platform "$PLATFORM" "$FFMPEG_PAYLOAD_IMAGE" >/dev/null
+          cid="$(docker create --platform "$PLATFORM" "$FFMPEG_PAYLOAD_IMAGE" /opt/ffmpeg/bin/ffmpeg)"
+          trap 'docker rm -f "$cid" >/dev/null 2>&1 || true' EXIT
+          docker cp "${cid}:/opt/ffmpeg" "${RUNNER_TEMP}/ffmpeg-sdk"
+          test -d "${RUNNER_TEMP}/ffmpeg-sdk/include"
+          test -d "${RUNNER_TEMP}/ffmpeg-sdk/lib/pkgconfig"
 
       - name: Build linlang-server in Debian Trixie toolchain
         env:
@@ -359,13 +371,16 @@ jobs:
             -v "${GITHUB_WORKSPACE}:/app" \
             -v "${HOME}/.cargo:/cargo" \
             -v "${RUNNER_TEMP}/linlang-ctx/bin:/out" \
+            -v "${RUNNER_TEMP}/ffmpeg-sdk:/opt/ffmpeg:ro" \
             -w /app \
             -e CARGO_HOME=/cargo \
             -e RUSTUP_TOOLCHAIN=1.100.1 \
+            -e PKG_CONFIG_LIBDIR=/opt/ffmpeg/lib/pkgconfig \
+            -e BINDGEN_EXTRA_CLANG_ARGS="-include /tmp/ff9_cuda_shim.h" \
             -e CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=clang \
-            -e CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS="-C link-arg=-fuse-ld=mold" \
+            -e CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS="-C link-arg=-fuse-ld=mold -C link-arg=-Wl,-rpath,/opt/ffmpeg/lib -C link-arg=-Wl,--disable-new-dtags -C link-arg=-Wl,--allow-shlib-undefined" \
             -e CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=clang \
-            -e CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS="-C link-arg=-fuse-ld=mold" \
+            -e CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS="-C link-arg=-fuse-ld=mold -C link-arg=-Wl,-rpath,/opt/ffmpeg/lib -C link-arg=-Wl,--disable-new-dtags -C link-arg=-Wl,--allow-shlib-undefined" \
             -e LINLANG_VERSION \
             -e LINLANG_GIT_REVISION \
             -e LINLANG_TRAKT_CLIENT_ID \
@@ -377,8 +392,18 @@ jobs:
               set -euo pipefail
               trap '\''chown -R "${HOST_UID}:${HOST_GID}" /app/target /cargo /out >/dev/null 2>&1 || true'\'' EXIT
               apt-get update && apt-get install -y --no-install-recommends \
-                pkg-config libclang-dev clang mold nasm cmake make \
-                libavcodec-dev libavformat-dev libavutil-dev
+                pkg-config libclang-dev clang mold nasm cmake make
+              cat <<'\''EOF'\'' > /tmp/ff9_cuda_shim.h
+              typedef struct CUarray_st *CUarray;
+              typedef struct CUDA_ARRAY3D_DESCRIPTOR_st {
+                  unsigned long Width;
+                  unsigned long Height;
+                  unsigned long Depth;
+                  int Format;
+                  unsigned int NumChannels;
+                  unsigned int Flags;
+              } CUDA_ARRAY3D_DESCRIPTOR;
+              EOF
               cargo build --release --locked --bin linlang-server
               install -m 755 target/release/linlang-server /out/linlang-server
             '
@@ -441,6 +466,8 @@ jobs:
 
           docker run --rm --entrypoint /bin/sh "$PUBLISHED_IMAGE" -ec '
             test ! -e /usr/bin/ffmpeg
+            ! ldd /app/linlang-server | grep -q "not found"
+            ! ldd /opt/ffmpeg/bin/ffmpeg | grep -q "not found"
             filters="$(/usr/local/bin/ffmpeg -hide_banner -filters 2>/dev/null)"
             encoders="$(/usr/local/bin/ffmpeg -hide_banner -encoders 2>/dev/null)"
             for filter in scale subtitles tonemap zscale; do

@@ -139,6 +139,7 @@ pub(crate) async fn read_xml(path: &Path) -> AppResult<String> {
 
 /// Parse NFO XML content from a string.
 pub fn parse_str(content: &str) -> AppResult<NfoMetadata> {
+    let content = content.strip_prefix('\u{FEFF}').unwrap_or(content);
     let mut meta = NfoMetadata::default();
     let mut reader = Reader::from_str(content);
 
@@ -583,6 +584,18 @@ mod tests {
         );
 
         assert!(field_locked(&["ProviderIds".into()], "bangumiid"));
+        Ok(())
+    }
+
+    #[test]
+    fn parses_utf8_bom_prefixed_nfo() -> AppResult<()> {
+        let with_bom = format!("\u{FEFF}{MOVIE_NFO}");
+        let meta = parse_str(&with_bom)?;
+        assert_eq!(meta.title.as_deref(), Some("The Dark Knight"));
+        assert_eq!(
+            meta.provider_ids.get("Tmdb").map(String::as_str),
+            Some("155")
+        );
         Ok(())
     }
 }

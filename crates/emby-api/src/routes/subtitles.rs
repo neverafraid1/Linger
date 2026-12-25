@@ -9,19 +9,27 @@ use axum::{
     routing::{delete, get, post},
 };
 use emby_core::{
+    concurrency::lock_unpoisoned,
     error::{AppError, AppResult},
     state::non_empty_config_value,
 };
 use emby_media::{
-    command::{REMOTE_IO_TIMEOUT_MICROS, supports_rw_timeout},
+    command::{HlsClock, REMOTE_IO_TIMEOUT_MICROS, supports_rw_timeout},
     process::force_direct_media_network,
+    strm::redact_media_urls_in_text,
     subtitle::{
-        HlsSubtitleSegment, SubtitleFormat, convert_file, embedded_delivery_extension,
+        HlsSubtitleSegment, SubtitleCue, SubtitleFormat, convert_file, embedded_delivery_extension,
         subtitle_mime,
     },
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
+use std::{
+    collections::HashMap,
+    path::PathBuf,
+    sync::{Arc, LazyLock, Mutex as StdMutex},
+    time::SystemTime,
+};
 use tokio::io::AsyncWriteExt;
 use uuid::Uuid;
 
@@ -89,8 +97,17 @@ struct SubtitleStreamQuery {
     #[serde(deserialize_with = "crate::query::empty_i64_as_none")]
     start_position_ticks: Option<i64>,
     #[serde(deserialize_with = "crate::query::empty_i64_as_none")]
+    start_time_ticks: Option<i64>,
+    #[serde(deserialize_with = "crate::query::empty_i64_as_none")]
     end_position_ticks: Option<i64>,
     copy_timestamps: Option<bool>,
+    add_vtt_time_map: Option<bool>,
+    #[serde(
+        alias = "vttTimestampMap",
+        alias = "vtttimestampmap",
+        deserialize_with = "crate::query::empty_i64_as_none"
+    )]
+    vtt_timestamp_map: Option<i64>,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -98,6 +115,38 @@ pub(super) struct SubtitleWindow {
     start_ticks: Option<i64>,
     end_ticks: Option<i64>,
     copy_timestamps: bool,
+    vtt_time_map_mpegts: Option<u64>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(super) struct HlsSubtitleWindow {
+    start_ms: u64,
+    end_ms: u64,
+    clock: HlsClock,
+}
+
+impl HlsSubtitleWindow {
+    pub(super) fn at_clock(
+        index: u64,
+        length_seconds: i32,
+        runtime_ticks: i64,
+        clock: HlsClock,
+    ) -> Option<Self> {
+        let _validated = HlsSubtitleSegment::at_clock(index, length_seconds, runtime_ticks, clock)?;
+        let duration_ms = u64::try_from(length_seconds).ok()? * 1_000;
+        let start_ms = clock
+            .local_ms
+            .checked_add(index.checked_mul(duration_ms)?)?;
+        let runtime_ms = u64::try_from(runtime_ticks).ok()?.div_ceil(10_000);
+        if duration_ms == 0 || start_ms >= runtime_ms {
+            return None;
+        }
+        Some(Self {
+            start_ms,
+            end_ms: (start_ms + duration_ms).min(runtime_ms),
+            clock,
+        })
+    }
 }
 
 pub(super) enum SubtitleRequest {
@@ -105,7 +154,7 @@ pub(super) enum SubtitleRequest {
         format: String,
         window: SubtitleWindow,
     },
-    Hls(HlsSubtitleSegment),
+    Hls(HlsSubtitleWindow),
 }
 
 impl SubtitleRequest {
@@ -116,28 +165,38 @@ impl SubtitleRequest {
         }
     }
 
-    fn render(self, path: &str, data: Vec<u8>) -> AppResult<(Vec<u8>, &'static str)> {
-        match self {
-            Self::Direct { format, window } => {
-                let data = convert_file(data, path, &format)?;
-                Ok((
-                    apply_subtitle_window(data, &format, window),
-                    subtitle_mime(&format),
-                ))
-            }
-            Self::Hls(segment) => {
-                Ok((segment.render_file(path, &data)?, "text/vtt; charset=utf-8"))
-            }
-        }
+    fn render_direct(
+        format: String,
+        window: SubtitleWindow,
+        path: &str,
+        data: Vec<u8>,
+    ) -> AppResult<(Vec<u8>, &'static str)> {
+        let data = convert_file(data, path, &format)?;
+        let data = apply_subtitle_window(data, &format, window);
+        let data = apply_vtt_timestamp_map(data, &format, window.vtt_time_map_mpegts);
+        Ok((data, subtitle_mime(&format)))
     }
 }
 
 impl SubtitleStreamQuery {
     fn window(&self, path_start_ticks: Option<i64>) -> SubtitleWindow {
+        let start_ticks = self
+            .start_position_ticks
+            .or(self.start_time_ticks)
+            .or(path_start_ticks);
+        let vtt_time_map_mpegts = self.add_vtt_time_map.unwrap_or(false).then(|| {
+            let start_secs = start_ticks
+                .filter(|&ticks| ticks > 0)
+                .map(|ticks| ticks as f64 / 10_000_000.0);
+            HlsClock::new(start_secs, self.vtt_timestamp_map)
+                .mpegts
+                .max(0) as u64
+        });
         SubtitleWindow {
-            start_ticks: self.start_position_ticks.or(path_start_ticks),
+            start_ticks,
             end_ticks: self.end_position_ticks,
             copy_timestamps: self.copy_timestamps.unwrap_or(false),
+            vtt_time_map_mpegts,
         }
     }
 }
@@ -474,10 +533,10 @@ async fn extract_embedded_subtitle_to_cache(
         })?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
+        let redacted = redact_media_urls_in_text(stderr.trim());
         return Err(AppError::InternalError(format!(
             "ffmpeg subtitle extraction exited with {}: {}",
-            output.status,
-            stderr.trim()
+            output.status, redacted
         )));
     }
     // A successful extraction of a track with no cues is still a valid
@@ -714,13 +773,91 @@ fn attachment_mime(path: &str) -> &'static str {
     }
 }
 
-async fn read_subtitle_payload(
-    path: &str,
-    request: SubtitleRequest,
-) -> AppResult<(Vec<u8>, &'static str)> {
+const MAX_SUBTITLE_BYTES: u64 = 32 * 1024 * 1024;
+const MAX_PARSED_SUBTITLE_CACHE_ENTRIES: usize = 32;
+const MAX_PARSED_SUBTITLE_CACHE_BYTES: usize = 32 * 1024 * 1024;
+
+type ParsedSubtitleKey = (PathBuf, Option<SystemTime>, u64);
+
+#[derive(Clone)]
+struct CachedParsedSubtitle {
+    cues: Arc<Vec<SubtitleCue>>,
+    prefix_max_end: Arc<Vec<u64>>,
+    approx_bytes: usize,
+    last_used: u64,
+}
+
+#[derive(Default)]
+struct ParsedSubtitleLru {
+    entries: HashMap<ParsedSubtitleKey, CachedParsedSubtitle>,
+    total_bytes: usize,
+    sequence: u64,
+}
+
+type IndexedSubtitleCues = (Arc<Vec<SubtitleCue>>, Arc<Vec<u64>>);
+
+impl ParsedSubtitleLru {
+    fn get(&mut self, key: &ParsedSubtitleKey) -> Option<IndexedSubtitleCues> {
+        let entry = self.entries.get_mut(key)?;
+        self.sequence += 1;
+        entry.last_used = self.sequence;
+        Some((Arc::clone(&entry.cues), Arc::clone(&entry.prefix_max_end)))
+    }
+
+    fn insert(
+        &mut self,
+        key: ParsedSubtitleKey,
+        cues: Arc<Vec<SubtitleCue>>,
+        prefix_max_end: Arc<Vec<u64>>,
+    ) {
+        let approx_bytes = cues
+            .iter()
+            .map(|c| std::mem::size_of::<SubtitleCue>() + c.text.len())
+            .sum::<usize>()
+            .saturating_add(prefix_max_end.len() * std::mem::size_of::<u64>())
+            .max(64);
+        if approx_bytes > MAX_PARSED_SUBTITLE_CACHE_BYTES {
+            return;
+        }
+        if let Some(prev) = self.entries.remove(&key) {
+            self.total_bytes = self.total_bytes.saturating_sub(prev.approx_bytes);
+        }
+        while !self.entries.is_empty()
+            && (self.entries.len() >= MAX_PARSED_SUBTITLE_CACHE_ENTRIES
+                || self.total_bytes.saturating_add(approx_bytes) > MAX_PARSED_SUBTITLE_CACHE_BYTES)
+        {
+            let Some(oldest_key) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, entry)| entry.last_used)
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            if let Some(removed) = self.entries.remove(&oldest_key) {
+                self.total_bytes = self.total_bytes.saturating_sub(removed.approx_bytes);
+            }
+        }
+        self.sequence += 1;
+        self.total_bytes = self.total_bytes.saturating_add(approx_bytes);
+        self.entries.insert(
+            key,
+            CachedParsedSubtitle {
+                cues,
+                prefix_max_end,
+                approx_bytes,
+                last_used: self.sequence,
+            },
+        );
+    }
+}
+
+static PARSED_SUBTITLE_CACHE: LazyLock<StdMutex<ParsedSubtitleLru>> =
+    LazyLock::new(StdMutex::default);
+
+async fn read_bounded_subtitle_bytes(path: &str) -> AppResult<Vec<u8>> {
     use tokio::io::AsyncReadExt;
 
-    const MAX_SUBTITLE_BYTES: u64 = 32 * 1024 * 1024;
     let file = tokio::fs::File::open(path).await?;
     let mut data = Vec::new();
     file.take(MAX_SUBTITLE_BYTES + 1)
@@ -733,10 +870,289 @@ async fn read_subtitle_payload(
         )
         .into());
     }
-    let path = path.to_owned();
-    tokio::task::spawn_blocking(move || request.render(&path, data))
-        .await
-        .map_err(|error| AppError::InternalError(format!("Subtitle task failed: {error}")))?
+    Ok(data)
+}
+
+fn parse_and_index_cues_for_hls(path: &str, data: &[u8]) -> AppResult<IndexedSubtitleCues> {
+    let ext = std::path::Path::new(path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .ok_or_else(|| AppError::ValidationError("Unsupported WebVTT conversion".into()))?;
+    let from = SubtitleFormat::from_extension(ext)
+        .ok_or_else(|| AppError::ValidationError("Unsupported WebVTT conversion".into()))?;
+    let text = std::str::from_utf8(data)
+        .map_err(|_| AppError::ValidationError("Subtitle conversion requires UTF-8".into()))?;
+    let vtt = if from == SubtitleFormat::Vtt {
+        std::borrow::Cow::Borrowed(text)
+    } else {
+        std::borrow::Cow::Owned(emby_media::subtitle::convert(
+            text,
+            from,
+            SubtitleFormat::Vtt,
+        )?)
+    };
+    let mut cues = parse_webvtt_cues(&vtt)?;
+    cues.retain(|cue| cue.start_ms < cue.end_ms);
+    cues.sort_by(|a, b| {
+        a.start_ms
+            .cmp(&b.start_ms)
+            .then_with(|| a.index.cmp(&b.index))
+    });
+    let mut prefix_max_end = Vec::with_capacity(cues.len());
+    let mut running_max = 0_u64;
+    for cue in &cues {
+        running_max = running_max.max(cue.end_ms);
+        prefix_max_end.push(running_max);
+    }
+    Ok((Arc::new(cues), Arc::new(prefix_max_end)))
+}
+
+fn parse_webvtt_cues(content: &str) -> AppResult<Vec<SubtitleCue>> {
+    let normalized = content
+        .strip_prefix('\u{feff}')
+        .unwrap_or(content)
+        .replace("\r\n", "\n")
+        .replace('\r', "\n");
+    let mut lines = normalized.lines().peekable();
+    if lines
+        .peek()
+        .is_some_and(|line| line.trim_start().starts_with("WEBVTT"))
+    {
+        lines.next();
+        while lines.peek().is_some_and(|line| !line.trim().is_empty()) {
+            lines.next();
+        }
+    }
+    let mut cues = Vec::new();
+    while let Some(line) = lines.next() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if ["NOTE", "STYLE", "REGION"].iter().any(|prefix| {
+            trimmed == *prefix
+                || trimmed
+                    .strip_prefix(prefix)
+                    .is_some_and(|rest| rest.starts_with([' ', '\t']))
+        }) {
+            while lines.peek().is_some_and(|l| !l.trim().is_empty()) {
+                lines.next();
+            }
+            continue;
+        }
+        let timing_line = if trimmed.contains("-->") {
+            trimmed
+        } else {
+            match lines.next() {
+                Some(candidate) if candidate.contains("-->") => candidate.trim(),
+                _ => continue,
+            }
+        };
+        let (start_ms, end_ms) = parse_webvtt_cue_timing_ms(timing_line)?;
+        let text = lines
+            .by_ref()
+            .take_while(|l| !l.trim().is_empty())
+            .collect::<Vec<_>>()
+            .join("\n");
+        cues.push(SubtitleCue {
+            index: cues.len() + 1,
+            start_ms,
+            end_ms,
+            text,
+        });
+    }
+    Ok(cues)
+}
+
+fn parse_webvtt_cue_timing_ms(line: &str) -> AppResult<(u64, u64)> {
+    let invalid = || AppError::ValidationError(format!("Invalid WebVTT timestamp '{line}'"));
+    let (start_raw, end_and_settings) = line.split_once("-->").ok_or_else(invalid)?;
+    let end_raw = end_and_settings
+        .split_ascii_whitespace()
+        .next()
+        .ok_or_else(invalid)?;
+    Ok((
+        parse_strict_vtt_ts_ms(start_raw.trim()).ok_or_else(invalid)?,
+        parse_strict_vtt_ts_ms(end_raw).ok_or_else(invalid)?,
+    ))
+}
+
+fn parse_strict_vtt_ts_ms(ts: &str) -> Option<u64> {
+    let parts: Vec<&str> = ts.split(':').collect();
+    let (hours, minutes, sec_and_frac) = match parts.as_slice() {
+        [m, s] => (0_u64, m.parse::<u64>().ok()?, *s),
+        [h, m, s] => (h.parse::<u64>().ok()?, m.parse::<u64>().ok()?, *s),
+        _ => return None,
+    };
+    let (sec_str, frac_str) = sec_and_frac.split_once('.')?;
+    let seconds = sec_str.parse::<u64>().ok()?;
+    if minutes > 59
+        || seconds > 59
+        || frac_str.is_empty()
+        || !frac_str.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    let digits = &frac_str[..frac_str.len().min(3)];
+    let raw_ms = digits.parse::<u64>().ok()?;
+    let millis = match digits.len() {
+        1 => raw_ms * 100,
+        2 => raw_ms * 10,
+        _ => raw_ms,
+    };
+    hours
+        .checked_mul(3_600_000)?
+        .checked_add(minutes * 60_000)?
+        .checked_add(seconds * 1_000)?
+        .checked_add(millis)
+}
+
+fn format_vtt_ms(ms: u64) -> String {
+    let h = ms / 3_600_000;
+    let m = (ms % 3_600_000) / 60_000;
+    let s = (ms % 60_000) / 1_000;
+    let millis = ms % 1_000;
+    format!("{h:02}:{m:02}:{s:02}.{millis:03}")
+}
+
+fn render_hls_window_from_cached_cues(
+    cues: &[SubtitleCue],
+    prefix_max_end: &[u64],
+    window: HlsSubtitleWindow,
+) -> Vec<u8> {
+    let upper = cues.partition_point(|cue| cue.start_ms < window.end_ms);
+    let lower = prefix_max_end[..upper].partition_point(|&max_end| max_end <= window.start_ms);
+    let mut matched: Vec<&SubtitleCue> = cues[lower..upper]
+        .iter()
+        .filter(|cue| cue.end_ms > window.start_ms)
+        .collect();
+    if matched.len() > 1
+        && !matched
+            .windows(2)
+            .all(|pair| pair[0].index <= pair[1].index)
+    {
+        matched.sort_by_key(|cue| cue.index);
+    }
+
+    let mut out = format!(
+        "WEBVTT\nX-TIMESTAMP-MAP=MPEGTS:{},LOCAL:{}\n\n",
+        window.clock.mpegts,
+        format_vtt_ms(window.clock.local_ms)
+    );
+    for (idx, cue) in matched.into_iter().enumerate() {
+        out.push_str(&format!(
+            "{}\n{} --> {}\n{}\n\n",
+            idx + 1,
+            format_vtt_ms(cue.start_ms),
+            format_vtt_ms(cue.end_ms),
+            cue.text
+        ));
+    }
+    out.into_bytes()
+}
+
+async fn read_subtitle_payload(
+    path: &str,
+    request: SubtitleRequest,
+) -> AppResult<(Vec<u8>, &'static str)> {
+    match request {
+        SubtitleRequest::Direct { format, window } => {
+            let data = read_bounded_subtitle_bytes(path).await?;
+            let path = path.to_owned();
+            tokio::task::spawn_blocking(move || {
+                SubtitleRequest::render_direct(format, window, &path, data)
+            })
+            .await
+            .map_err(|error| AppError::InternalError(format!("Subtitle task failed: {error}")))?
+        }
+        SubtitleRequest::Hls(window) => {
+            let meta = tokio::fs::metadata(path).await?;
+            if meta.len() > MAX_SUBTITLE_BYTES {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "subtitle file exceeds the 32 MiB response limit",
+                )
+                .into());
+            }
+            let cache_key: ParsedSubtitleKey =
+                (PathBuf::from(path), meta.modified().ok(), meta.len());
+            let cached = lock_unpoisoned(&PARSED_SUBTITLE_CACHE).get(&cache_key);
+            let (cues, prefix_max_end) = match cached {
+                Some(hit) => hit,
+                None => {
+                    let data = read_bounded_subtitle_bytes(path).await?;
+                    let path_owned = path.to_owned();
+                    let parsed = tokio::task::spawn_blocking(move || {
+                        parse_and_index_cues_for_hls(&path_owned, &data)
+                    })
+                    .await
+                    .map_err(|error| {
+                        AppError::InternalError(format!("Subtitle task failed: {error}"))
+                    })??;
+                    lock_unpoisoned(&PARSED_SUBTITLE_CACHE).insert(
+                        cache_key,
+                        Arc::clone(&parsed.0),
+                        Arc::clone(&parsed.1),
+                    );
+                    parsed
+                }
+            };
+            Ok((
+                render_hls_window_from_cached_cues(&cues, &prefix_max_end, window),
+                "text/vtt; charset=utf-8",
+            ))
+        }
+    }
+}
+
+fn apply_vtt_timestamp_map(
+    data: Vec<u8>,
+    requested_format: &str,
+    vtt_time_map_mpegts: Option<u64>,
+) -> Vec<u8> {
+    let Some(mpegts) = vtt_time_map_mpegts else {
+        return data;
+    };
+    if !matches!(
+        requested_format.to_ascii_lowercase().as_str(),
+        "vtt" | "webvtt"
+    ) {
+        return data;
+    }
+    let text = match String::from_utf8(data) {
+        Ok(text) => text,
+        Err(error) => return error.into_bytes(),
+    };
+    let normalized = text
+        .strip_prefix('\u{feff}')
+        .unwrap_or(&text)
+        .replace("\r\n", "\n")
+        .replace('\r', "\n");
+    let map_line = format!("X-TIMESTAMP-MAP=MPEGTS:{mpegts},LOCAL:00:00:00.000");
+    let (header_block, body_opt) = match normalized.split_once("\n\n") {
+        Some((header, body)) => (header, Some(body)),
+        None => (normalized.trim_end_matches('\n'), None),
+    };
+    let mut header_lines = header_block.lines();
+    let first_line = header_lines
+        .next()
+        .filter(|line| line.trim_start().starts_with("WEBVTT"))
+        .unwrap_or("WEBVTT");
+    let mut out = String::with_capacity(normalized.len() + map_line.len() + 4);
+    out.push_str(first_line);
+    out.push('\n');
+    out.push_str(&map_line);
+    for extra in header_lines {
+        if !extra.trim_start().starts_with("X-TIMESTAMP-MAP=") {
+            out.push('\n');
+            out.push_str(extra);
+        }
+    }
+    out.push_str("\n\n");
+    if let Some(body) = body_opt {
+        out.push_str(body);
+    }
+    out.into_bytes()
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1582,6 +1998,7 @@ mod tests {
                 start_ticks: Some(800_000_000),
                 end_ticks: Some(100_000_000),
                 copy_timestamps: false,
+                ..Default::default()
             },
         );
         let output = String::from_utf8(output).unwrap();
@@ -1591,6 +2008,66 @@ mod tests {
         // Emby retains a cue that starts inside the end window, even if it
         // finishes after the window boundary.
         assert!(output.contains("00:09.630 --> 00:13.140"));
+    }
+
+    #[tokio::test]
+    async fn subtitle_query_emits_vtt_time_map_and_parsed_cue_lru_cache_slices_in_memory() {
+        let q: SubtitleStreamQuery = serde_urlencoded::from_str(
+            "AddVttTimeMap=true&VttTimestampMap=2700000&StartTimeTicks=300000000",
+        )
+        .unwrap();
+        let win = q.window(None);
+        assert_eq!(win.start_ticks, Some(300_000_000));
+        assert_eq!(win.vtt_time_map_mpegts, Some(2_700_000));
+
+        let dir = tempfile::tempdir().unwrap();
+        let srt_path = dir.path().join("episode.srt");
+        tokio::fs::write(
+            &srt_path,
+            "1\n00:00:05,000 --> 00:00:08,000\nEarly\n\n\
+             2\n00:00:29,500 --> 00:00:32,000\nSpanning\n\n\
+             3\n00:00:31,000 --> 00:00:34,000\nSeeked\n",
+        )
+        .await
+        .unwrap();
+
+        // 1. Direct stream with AddVttTimeMap=true emits X-TIMESTAMP-MAP header and rebases to StartTimeTicks.
+        let (direct_bytes, direct_mime) = read_subtitle_payload(
+            srt_path.to_str().unwrap(),
+            SubtitleRequest::Direct {
+                format: "vtt".into(),
+                window: win,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(direct_mime, "text/vtt");
+        let direct_vtt = String::from_utf8(direct_bytes).unwrap();
+        assert!(
+            direct_vtt.starts_with("WEBVTT\nX-TIMESTAMP-MAP=MPEGTS:2700000,LOCAL:00:00:00.000\n\n")
+        );
+        assert!(!direct_vtt.contains("Early"));
+        assert!(direct_vtt.contains("00:00:01.000 --> 00:00:04.000\nSeeked"));
+
+        // 2. HLS segment request populates PARSED_SUBTITLE_CACHE and slices cues via binary search.
+        let clock = HlsClock::new(Some(30.0), Some(2_700_000));
+        let hls_win = HlsSubtitleWindow::at_clock(0, 3, 600_000_000, clock).unwrap();
+        let (hls_bytes_1, _) =
+            read_subtitle_payload(srt_path.to_str().unwrap(), SubtitleRequest::Hls(hls_win))
+                .await
+                .unwrap();
+        let (hls_bytes_2, _) =
+            read_subtitle_payload(srt_path.to_str().unwrap(), SubtitleRequest::Hls(hls_win))
+                .await
+                .unwrap();
+        assert_eq!(hls_bytes_1, hls_bytes_2);
+        let hls_vtt = String::from_utf8(hls_bytes_1).unwrap();
+        assert!(
+            hls_vtt.starts_with("WEBVTT\nX-TIMESTAMP-MAP=MPEGTS:2700000,LOCAL:00:00:30.000\n\n")
+        );
+        assert!(!hls_vtt.contains("Early"));
+        assert!(hls_vtt.contains("Spanning"));
+        assert!(hls_vtt.contains("Seeked"));
     }
 
     #[test]
@@ -1603,6 +2080,7 @@ mod tests {
                 start_ticks: Some(800_000_000),
                 end_ticks: None,
                 copy_timestamps: true,
+                ..Default::default()
             },
         );
         let output = String::from_utf8(output).unwrap();
@@ -1697,6 +2175,7 @@ mod tests {
                 start_ticks: Some(800_000_000),
                 end_ticks: None,
                 copy_timestamps: false,
+                ..Default::default()
             },
         );
         let text = String::from_utf8(output).unwrap();

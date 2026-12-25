@@ -552,7 +552,11 @@ async fn build_playback_info_inner(
             None,
             None,
         );
-        let selected = configure_media_source_for_playback(source, &source_ctx);
+        let allow_embedded_extraction =
+            source_allows_embedded_subtitle_extraction(state, row.library_id, source, &source_ctx)
+                .await;
+        let selected =
+            configure_media_source_for_playback(source, &source_ctx, allow_embedded_extraction);
         track_selections.push((default_selected, selected));
     }
     persist_playback_info_track_selections(
@@ -637,9 +641,137 @@ async fn load_track_selection_context(
     Ok((effective_prefs, remembered))
 }
 
+struct CachedCloudDriveMounts {
+    owner: std::sync::Weak<emby_clouddrive::CloudDriveService>,
+    identity: emby_clouddrive::config::ConnectionIdentity,
+    prefixes: Vec<String>,
+    expires_at: std::time::Instant,
+}
+
+static CLOUDDRIVE_MOUNT_PREFIX_CACHE: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<usize, CachedCloudDriveMounts>>,
+> = std::sync::LazyLock::new(std::sync::Mutex::default);
+
+fn path_matches_clouddrive_prefixes(
+    path: &str,
+    overrides_raw: &str,
+    mounted_server_prefixes: &[String],
+) -> bool {
+    use emby_clouddrive::path::{PathFormat, parse_prefix_overrides};
+
+    for rule in parse_prefix_overrides(overrides_raw) {
+        if PathFormat::is_under(path, &rule.to).is_some()
+            || PathFormat::is_under(path, &rule.from).is_some()
+        {
+            return true;
+        }
+    }
+    mounted_server_prefixes
+        .iter()
+        .any(|prefix| PathFormat::is_under(path, prefix).is_some())
+}
+
+fn path_matches_enabled_direct_link(
+    config: &emby_app::direct_link::DirectLinkConfig,
+    library_id: Option<i64>,
+    path: &str,
+) -> bool {
+    config.matches_scope(library_id, path, false, false)
+}
+
+async fn is_path_managed_by_clouddrive(state: &ApiState, path: &str) -> bool {
+    use emby_core::concurrency::lock_unpoisoned;
+    use std::time::{Duration, Instant};
+
+    let cd_cfg = state.clouddrive.config();
+    if !cd_cfg.is_configured() {
+        return false;
+    }
+    if path_matches_clouddrive_prefixes(path, &cd_cfg.path_prefix_overrides, &[]) {
+        return true;
+    }
+
+    let key = std::sync::Arc::as_ptr(&state.clouddrive) as usize;
+    let identity = cd_cfg.connection_identity();
+    let now = Instant::now();
+    if let Some(cached) = lock_unpoisoned(&CLOUDDRIVE_MOUNT_PREFIX_CACHE)
+        .get(&key)
+        .filter(|entry| entry.identity == identity && entry.expires_at > now)
+        .map(|entry| entry.prefixes.clone())
+    {
+        return path_matches_clouddrive_prefixes(path, &cd_cfg.path_prefix_overrides, &cached);
+    }
+
+    let fetched = tokio::time::timeout(
+        Duration::from_millis(500),
+        state.clouddrive.get_path_mappings(),
+    )
+    .await;
+    let (prefixes, ttl) = match fetched {
+        Ok(dto) if dto.error.is_none() => {
+            let mounted: Vec<String> = dto
+                .mappings
+                .into_iter()
+                .filter(|m| m.is_mounted && !m.server_prefix.is_empty())
+                .map(|m| m.server_prefix)
+                .collect();
+            (mounted, Duration::from_secs(60))
+        }
+        _ => (Vec::new(), Duration::from_secs(10)),
+    };
+
+    {
+        let mut cache = lock_unpoisoned(&CLOUDDRIVE_MOUNT_PREFIX_CACHE);
+        if cache.len() >= 64 {
+            cache.retain(|_, v| v.owner.strong_count() > 0 && v.expires_at > now);
+        }
+        cache.insert(
+            key,
+            CachedCloudDriveMounts {
+                owner: std::sync::Arc::downgrade(&state.clouddrive),
+                identity,
+                prefixes: prefixes.clone(),
+                expires_at: Instant::now() + ttl,
+            },
+        );
+    }
+
+    path_matches_clouddrive_prefixes(path, &cd_cfg.path_prefix_overrides, &prefixes)
+}
+
+async fn source_allows_embedded_subtitle_extraction(
+    state: &ApiState,
+    library_id: i64,
+    source: &MediaSourceInfo,
+    ctx: &PlaybackSourceConfigContext<'_>,
+) -> bool {
+    if !ctx.enable_subtitle_extraction || source.is_remote {
+        return false;
+    }
+    let Some(path) = source
+        .path
+        .as_deref()
+        .map(str::trim)
+        .filter(|path| !path.is_empty())
+    else {
+        return true;
+    };
+    if emby_media::strm::MediaSource::from_resolved_strm_target(path).is_remote() {
+        return false;
+    }
+    if path_matches_enabled_direct_link(&state.direct_link.config(), Some(library_id), path) {
+        return false;
+    }
+    if is_path_managed_by_clouddrive(state, path).await {
+        return false;
+    }
+    true
+}
+
 fn configure_media_source_for_playback(
     source: &mut MediaSourceInfo,
     ctx: &PlaybackSourceConfigContext<'_>,
+    allow_embedded_extraction: bool,
 ) -> emby_app::track_selection::SelectedTracks {
     let source_item_id = source
         .item_id
@@ -654,7 +786,7 @@ fn configure_media_source_for_playback(
         || source.path.as_deref().is_some_and(|path| {
             emby_media::strm::MediaSource::from_resolved_strm_target(path).is_remote()
         });
-    let allow_embedded_extraction = ctx.enable_subtitle_extraction && !is_remote_source;
+    let allow_embedded_extraction = allow_embedded_extraction && !is_remote_source;
     let selected = emby_app::track_selection::select_default_tracks(
         &source.media_streams,
         source.path.as_deref(),
@@ -1531,6 +1663,49 @@ mod tests {
             external.delivery_method,
             Some(emby_dto::enums::SubtitleDeliveryMethod::External)
         );
+    }
+
+    #[test]
+    fn embedded_extraction_guard_rejects_clouddrive_mounts_and_302_direct_link_rules() {
+        let dl_cfg = emby_app::direct_link::DirectLinkConfig {
+            enabled: true,
+            resolver_url: "http://127.0.0.1:8097/resolve".into(),
+            library_ids: vec![7],
+            path_prefixes: vec!["/CloudNAS".into()],
+            ..Default::default()
+        }
+        .sanitized();
+        assert!(path_matches_enabled_direct_link(
+            &dl_cfg,
+            Some(7),
+            "/CloudNAS/115/Movie.mkv"
+        ));
+        assert!(!path_matches_enabled_direct_link(
+            &dl_cfg,
+            Some(8),
+            "/CloudNAS/115/Movie.mkv"
+        ));
+        assert!(!path_matches_enabled_direct_link(
+            &dl_cfg,
+            Some(7),
+            "/local/Movie.mkv"
+        ));
+
+        assert!(path_matches_clouddrive_prefixes(
+            "/media/115/Movie.mkv",
+            "/CloudNAS=>/media",
+            &[]
+        ));
+        assert!(path_matches_clouddrive_prefixes(
+            "/mnt/cd2/Movie.mkv",
+            "",
+            &["/mnt/cd2".into()]
+        ));
+        assert!(!path_matches_clouddrive_prefixes(
+            "/srv/local/Movie.mkv",
+            "/CloudNAS=>/media",
+            &["/mnt/cd2".into()]
+        ));
     }
 
     #[test]

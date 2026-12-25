@@ -410,6 +410,7 @@ async fn update_external_list(
 ) -> AppResult<Json<ExternalListDto>> {
     require_admin(&auth)?;
     let list_id = parse_external_list_id(&id_str)?;
+    let sync_guard = emby_app::external_lists::lock_external_list_sync(list_id).await;
     let existing = emby_db::repo::external_lists::get_by_id(&state.db, list_id)
         .await?
         .ok_or_else(|| AppError::NotFound(format!("External list {id_str} not found")))?;
@@ -494,8 +495,12 @@ async fn update_external_list(
         || existing.max_items != input.max_items
         || existing.collection_type != input.collection_type;
     if needs_local_resync {
-        emby_app::external_lists::refresh_local_matches_and_collection(&state.inner, list_id)
-            .await?;
+        emby_app::external_lists::refresh_local_matches_and_collection_locked(
+            &state.inner,
+            list_id,
+            &sync_guard,
+        )
+        .await?;
     }
 
     state.invalidate_all_visible_library_ids().await;
@@ -515,6 +520,7 @@ async fn delete_external_list(
 ) -> AppResult<impl IntoResponse> {
     require_admin(&auth)?;
     let list_id = parse_external_list_id(&id_str)?;
+    let _sync_guard = emby_app::external_lists::lock_external_list_sync(list_id).await;
     let existing = emby_db::repo::external_lists::get_by_id(&state.db, list_id)
         .await?
         .ok_or_else(|| AppError::NotFound(format!("External list {id_str} not found")))?;
@@ -1986,7 +1992,7 @@ fn attach_virtual_detail_fields(
         .map(|name| {
             json!({
                 "Name": name,
-                "Id": stable_tag(&format!("genre:{name}")),
+                "Id": emby_app::item_dto::stable_numeric_id(&format!("genre:{name}")),
             })
         })
         .collect();
@@ -2041,4 +2047,46 @@ pub(crate) async fn virtual_item_detail_json(
         true,
         true,
     )))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn virtual_detail_genre_items_emit_numeric_i64_ids_matching_name_long_id_pair() {
+        let item = ExternalListItemRow {
+            id: 900_001,
+            list_id: 7,
+            position: 1,
+            media_type: "Movie".into(),
+            title: "Inception".into(),
+            original_title: None,
+            production_year: Some(2010),
+            overview: Some("Dream heist".into()),
+            community_rating: Some(8.8),
+            tmdb_id: Some("27205".into()),
+            imdb_id: Some("tt1375666".into()),
+            poster_url: None,
+            backdrop_url: None,
+            genres: json!(["Sci-Fi", "Action"]),
+            updated_at: chrono::Utc::now(),
+        };
+
+        let detail = build_virtual_external_item_json("srv-1", &item, true, true);
+        let genre_items = detail["GenreItems"]
+            .as_array()
+            .expect("GenreItems must be an array");
+        assert_eq!(genre_items.len(), 2);
+        assert_eq!(genre_items[0]["Name"], json!("Sci-Fi"));
+        assert_eq!(
+            genre_items[0]["Id"].as_i64(),
+            Some(emby_app::item_dto::stable_numeric_id("genre:Sci-Fi"))
+        );
+        assert_eq!(genre_items[1]["Name"], json!("Action"));
+        assert_eq!(
+            genre_items[1]["Id"].as_i64(),
+            Some(emby_app::item_dto::stable_numeric_id("genre:Action"))
+        );
+    }
 }

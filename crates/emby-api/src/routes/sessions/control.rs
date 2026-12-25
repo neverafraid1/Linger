@@ -493,12 +493,14 @@ pub(super) async fn get_play_queue(
     // not materialize every active playback session before applying an exact
     // filter; retain the second in-memory check below for requests containing
     // both filters, whose semantics are their intersection.
-    let mut rows = if q.id.is_none() && q.device_id.is_none() {
-        match emby_db::repo::sessions::get_by_id(&state.db, &auth.session_id).await? {
+    let requested_session_id = q.id.as_deref().map(canonical_session_id);
+    let mut rows = if requested_session_id.is_none() && q.device_id.is_none() {
+        let own_session_id = canonical_session_id(&auth.session_id);
+        match emby_db::repo::sessions::get_by_id(&state.db, &own_session_id).await? {
             Some(row) => vec![row],
             None => emby_db::repo::sessions::get_active(&state.db).await?,
         }
-    } else if let Some(session_id) = q.id.as_deref() {
+    } else if let Some(session_id) = requested_session_id.as_deref() {
         emby_db::repo::sessions::get_active_by_id(&state.db, session_id)
             .await?
             .into_iter()
@@ -509,8 +511,8 @@ pub(super) async fn get_play_queue(
         unreachable!("the branches above cover every filter combination")
     };
 
-    if let Some(session_id) = q.id.as_deref() {
-        rows.retain(|row| row.id == session_id);
+    if let Some(session_id) = requested_session_id.as_deref() {
+        rows.retain(|row| canonical_session_id(&row.id) == session_id);
     }
     if let Some(device_id) = q.device_id.as_deref() {
         rows.retain(|row| row.device_id == device_id);
@@ -568,6 +570,7 @@ pub(super) async fn send_command(
     Path(id): Path<String>,
     body: Option<Json<Value>>,
 ) -> AppResult<impl IntoResponse> {
+    let id = canonical_session_id(&id);
     require_session_control(&state, &auth, &id).await?;
     let command = body.map(|Json(value)| value).unwrap_or_else(|| json!({}));
     let name = command
@@ -588,6 +591,7 @@ pub(super) async fn send_named_command(
     Extension(auth): Extension<AuthenticatedUser>,
     Path((id, command)): Path<(String, String)>,
 ) -> AppResult<impl IntoResponse> {
+    let id = canonical_session_id(&id);
     require_session_control(&state, &auth, &id).await?;
     send_control_general_command(&state, &id, auth.user_id, &command);
     Ok(StatusCode::NO_CONTENT)
@@ -600,6 +604,7 @@ pub(super) async fn instruct_play(
     Query(q): Query<PlayInstructionQuery>,
     body: Option<Json<Value>>,
 ) -> AppResult<impl IntoResponse> {
+    let id = canonical_session_id(&id);
     require_session_control(&state, &auth, &id).await?;
     let mut command = body.map(|Json(value)| value).unwrap_or_else(|| json!({}));
     let root = ensure_json_object(&mut command);
@@ -631,6 +636,7 @@ pub(super) async fn playstate_command(
     Path((id, command)): Path<(String, String)>,
     body: Bytes,
 ) -> AppResult<impl IntoResponse> {
+    let id = canonical_session_id(&id);
     require_session_control(&state, &auth, &id).await?;
     let body = parse_optional_json_object(body)?;
     send_playstate_command(&state, &id, auth.user_id, &command, body);
@@ -644,6 +650,7 @@ pub(super) async fn send_message(
     Query(query): Query<MessageQuery>,
     body: Bytes,
 ) -> AppResult<impl IntoResponse> {
+    let id = canonical_session_id(&id);
     require_session_control(&state, &auth, &id).await?;
     let body = parse_optional_json_object(body)?;
     let header = query
@@ -684,6 +691,7 @@ pub(super) async fn instruct_viewing(
     Query(q): Query<ViewingQuery>,
     body: Option<Json<Value>>,
 ) -> AppResult<impl IntoResponse> {
+    let id = canonical_session_id(&id);
     require_session_control(&state, &auth, &id).await?;
     let mut command = body.map(|Json(value)| value).unwrap_or_else(|| json!({}));
     let root = ensure_json_object(&mut command);
@@ -706,6 +714,7 @@ pub(super) async fn add_session_user(
     Extension(auth): Extension<AuthenticatedUser>,
     Path((id, user_id)): Path<(String, String)>,
 ) -> AppResult<impl IntoResponse> {
+    let id = canonical_session_id(&id);
     let row = require_session_control(&state, &auth, &id).await?;
     let user_id =
         Uuid::parse_str(&user_id).map_err(|_| AppError::NotFound("User not found".into()))?;
@@ -744,6 +753,7 @@ pub(super) async fn remove_session_user(
     Extension(auth): Extension<AuthenticatedUser>,
     Path((id, user_id)): Path<(String, String)>,
 ) -> AppResult<impl IntoResponse> {
+    let id = canonical_session_id(&id);
     require_session_control(&state, &auth, &id).await?;
     let user_id =
         Uuid::parse_str(&user_id).map_err(|_| AppError::NotFound("User not found".into()))?;
@@ -765,4 +775,25 @@ pub(super) async fn remove_session_user(
     .await?;
     state.invalidate_active_sessions_snapshot();
     Ok(StatusCode::NO_CONTENT)
+}
+
+#[cfg(test)]
+mod session_id_canonicalization_tests {
+    use super::canonical_session_id;
+
+    #[test]
+    fn canonical_session_id_normalizes_hyphenated_uuids_and_preserves_custom_ids() {
+        assert_eq!(
+            canonical_session_id("550e8400-e29b-41d4-a716-446655440000"),
+            "550e8400e29b41d4a716446655440000"
+        );
+        assert_eq!(
+            canonical_session_id("550E8400-E29B-41D4-A716-446655440000"),
+            "550e8400e29b41d4a716446655440000"
+        );
+        assert_eq!(
+            canonical_session_id("0123456789abcdef0123456789abcdef:apple-tv"),
+            "0123456789abcdef0123456789abcdef:apple-tv"
+        );
+    }
 }

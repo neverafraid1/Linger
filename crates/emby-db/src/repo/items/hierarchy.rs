@@ -75,7 +75,7 @@ pub async fn get_series_backdrop_tags(
            JOIN images image
              ON image.owner_type = 'Entity'
             AND image.owner_id = version.entity_id
-            AND lower(image.image_type) = 'backdrop'
+            AND image.image_type IN ('Backdrop', 'backdrop')
            WHERE version.id = ANY($1)
            GROUP BY version.id"#,
     )
@@ -285,6 +285,13 @@ pub async fn get_library_root_entity_counts(
         .collect())
 }
 
+#[derive(sqlx::FromRow)]
+struct CountedMediaItemRow {
+    __total_count: i64,
+    #[sqlx(flatten)]
+    item: MediaItemRow,
+}
+
 /// Emby's Next Up feed for a single explicitly selected series: returns every
 /// regular episode after the most recently played regular episode.
 #[allow(clippy::too_many_arguments)]
@@ -312,8 +319,8 @@ pub async fn get_next_up_for_series(
         r#"
         WITH latest_watched AS (
             SELECT
-                COALESCE(media_items.parent_index_number, 0) * 100000
-                + COALESCE(media_items.index_number, 0) AS watched_order
+                COALESCE(media_items.parent_index_number, 0) AS watched_season,
+                COALESCE(media_items.index_number, 0) AS watched_episode
             FROM media_entities media_items
             JOIN user_item_data uid
               ON uid.data_key = media_items.user_data_key
@@ -325,10 +332,10 @@ pub async fn get_next_up_for_series(
               AND {watched_tag_filter}
               AND uid.played = TRUE
               AND uid.last_played_date IS NOT NULL
-              AND COALESCE(media_items.parent_index_number, 0) > 0
+              AND media_items.parent_index_number > 0
             ORDER BY uid.last_played_date DESC,
-                     COALESCE(media_items.parent_index_number, 0) * 100000
-                         + COALESCE(media_items.index_number, 0) ASC,
+                     COALESCE(media_items.parent_index_number, 0) ASC,
+                     COALESCE(media_items.index_number, 0) ASC,
                      media_items.primary_version_id ASC
             LIMIT 1
         )
@@ -343,18 +350,19 @@ pub async fn get_next_up_for_series(
           AND media_items.series_id = $2
           AND media_items.primary_version_id IS NOT NULL
           AND version.library_id = ANY($3)
-          AND COALESCE(media_items.parent_index_number, 0) > 0
+          AND media_items.parent_index_number > 0
+          AND media_items.parent_index_number >= watched.watched_season
           AND (
-              COALESCE(media_items.parent_index_number, 0) * 100000
-              + COALESCE(media_items.index_number, 0)
-          ) > watched.watched_order
+              COALESCE(media_items.parent_index_number, 0),
+              COALESCE(media_items.index_number, 0)
+          ) > (watched.watched_season, watched.watched_episode)
           AND {candidate_policy_filter}
         "#
     );
     let rows_sql = format!(
         r#"
         {series_cte}
-        SELECT {SELECT_COLS}
+        SELECT COUNT(*) OVER () AS __total_count, {SELECT_COLS}
         {series_from_where}
         ORDER BY COALESCE(media_items.parent_index_number, 0) ASC,
                  COALESCE(media_items.index_number, 0) ASC,
@@ -365,7 +373,7 @@ pub async fn get_next_up_for_series(
     );
     let safe_limit = limit.max(0);
     let safe_start = start_index.max(0);
-    let rows = sqlx::query_as::<_, MediaItemRow>(sqlx::AssertSqlSafe(rows_sql))
+    let counted_rows = sqlx::query_as::<_, CountedMediaItemRow>(sqlx::AssertSqlSafe(rows_sql))
         .bind(user_id)
         .bind(series_id)
         .bind(visible_library_ids)
@@ -376,8 +384,10 @@ pub async fn get_next_up_for_series(
         .bind(safe_start)
         .fetch_all(pool)
         .await?;
-    let total = if safe_start == 0 && (rows.len() as i64) < safe_limit {
-        rows.len() as i64
+    let total = if let Some(first) = counted_rows.first() {
+        first.__total_count
+    } else if safe_start == 0 && safe_limit > 0 {
+        0
     } else {
         let total_sql = format!("{series_cte} SELECT COUNT(*) {series_from_where}");
         sqlx::query_scalar::<_, i64>(sqlx::AssertSqlSafe(total_sql))
@@ -390,6 +400,7 @@ pub async fn get_next_up_for_series(
             .fetch_one(pool)
             .await?
     };
+    let rows = counted_rows.into_iter().map(|row| row.item).collect();
     Ok((rows, total.min(i64::from(i32::MAX)) as i32))
 }
 
@@ -451,56 +462,79 @@ pub async fn get_next_up_global_scoped(
         WITH latest_watched AS (
             SELECT DISTINCT ON (COALESCE(series_entity.user_data_key, 'series:' || m.series_id::text))
                 COALESCE(series_entity.user_data_key, 'series:' || m.series_id::text) AS series_key,
-                COALESCE(m.parent_index_number, 0) * 100000
-                    + COALESCE(m.index_number, 0) AS watched_order,
+                series_entity.user_data_key AS series_udk,
+                m.series_id AS watched_series_id,
+                COALESCE(m.parent_index_number, 0) AS watched_season,
+                COALESCE(m.index_number, 0) AS watched_episode,
                 uid.last_played_date
-            FROM media_entities m
+            FROM user_item_data uid
+            JOIN media_entities m ON m.user_data_key = uid.data_key
             LEFT JOIN media_versions series_version ON series_version.id = m.series_id
             LEFT JOIN media_entities series_entity ON series_entity.id = series_version.entity_id
-            JOIN user_item_data uid
-              ON uid.data_key = m.user_data_key
-             AND uid.user_id = $1
-            WHERE m.type = 'Episode'
+            WHERE uid.user_id = $1
+              AND uid.played = TRUE
+              AND uid.last_played_date IS NOT NULL
+              AND m.type = 'Episode'
               AND m.series_id IS NOT NULL
               AND ($3::bigint[] IS NULL OR m.series_id = ANY($3))
               AND m.primary_version_id IS NOT NULL
               AND m.library_id = ANY($2)
               AND {watched_tag_filter}
-              AND uid.played = TRUE
-              AND uid.last_played_date IS NOT NULL
-              AND COALESCE(m.parent_index_number, 0) > 0
+              AND m.parent_index_number > 0
             ORDER BY COALESCE(series_entity.user_data_key, 'series:' || m.series_id::text),
                      uid.last_played_date DESC,
-                     COALESCE(m.parent_index_number, 0) * 100000
-                         + COALESCE(m.index_number, 0) ASC,
+                     COALESCE(m.parent_index_number, 0) ASC,
+                     COALESCE(m.index_number, 0) ASC,
                      m.primary_version_id ASC
         ),
-        candidates AS (
-            SELECT DISTINCT ON (latest_watched.series_key)
-                version.id AS item_id,
+        matched_series AS (
+            SELECT
+                latest_watched.series_key,
+                sv.id AS series_id,
+                latest_watched.watched_season,
+                latest_watched.watched_episode,
                 latest_watched.last_played_date
-            FROM media_entities m
-            LEFT JOIN media_versions series_version ON series_version.id = m.series_id
-            LEFT JOIN media_entities series_entity ON series_entity.id = series_version.entity_id
-            JOIN media_versions version ON version.id = m.primary_version_id
-            JOIN latest_watched
-              ON latest_watched.series_key = COALESCE(series_entity.user_data_key, 'series:' || m.series_id::text)
-            WHERE m.type = 'Episode'
-              AND ($3::bigint[] IS NULL OR m.series_id = ANY($3))
-              AND m.primary_version_id IS NOT NULL
-              AND version.library_id = ANY($2)
-              AND COALESCE(m.parent_index_number, 0) > 0
+            FROM latest_watched
+            JOIN media_entities se
+              ON se.user_data_key = latest_watched.series_udk
+             AND se.type = 'Series'
+            JOIN media_versions sv ON sv.entity_id = se.id
+            WHERE latest_watched.series_udk IS NOT NULL
+              AND ($3::bigint[] IS NULL OR sv.id = ANY($3))
+            UNION
+            SELECT
+                latest_watched.series_key,
+                latest_watched.watched_series_id AS series_id,
+                latest_watched.watched_season,
+                latest_watched.watched_episode,
+                latest_watched.last_played_date
+            FROM latest_watched
+            WHERE ($3::bigint[] IS NULL OR latest_watched.watched_series_id = ANY($3))
+        ),
+        candidates AS (
+            SELECT DISTINCT ON (matched_series.series_key)
+                m.primary_version_id AS item_id,
+                m.sort_name,
+                matched_series.last_played_date
+            FROM matched_series
+            JOIN media_entities m
+              ON m.series_id = matched_series.series_id
+             AND m.type = 'Episode'
+            WHERE m.primary_version_id IS NOT NULL
+              AND m.library_id = ANY($2)
+              AND m.parent_index_number > 0
+              AND m.parent_index_number >= matched_series.watched_season
               AND (
-                  COALESCE(m.parent_index_number, 0) * 100000
-                  + COALESCE(m.index_number, 0)
-              ) > latest_watched.watched_order
+                  COALESCE(m.parent_index_number, 0),
+                  COALESCE(m.index_number, 0)
+              ) > (matched_series.watched_season, matched_series.watched_episode)
               AND {candidate_policy_filter}
-            ORDER BY latest_watched.series_key,
-                     COALESCE(m.parent_index_number, 0) * 100000
-                         + COALESCE(m.index_number, 0) ASC,
+            ORDER BY matched_series.series_key,
+                     COALESCE(m.parent_index_number, 0) ASC,
+                     COALESCE(m.index_number, 0) ASC,
                      m.date_created ASC,
                      m.sort_name ASC,
-                     version.id ASC
+                     m.primary_version_id ASC
         )
         "#,
     );
@@ -508,18 +542,28 @@ pub async fn get_next_up_global_scoped(
     let safe_start = start_index.max(0);
     let rows_sql = format!(
         r#"
-        {candidates_cte}
-        SELECT {SELECT_COLS}
-        FROM media_versions version
+        {candidates_cte},
+        paged_candidates AS (
+            SELECT
+                candidates.item_id,
+                candidates.last_played_date,
+                COUNT(*) OVER () AS __total_count
+            FROM candidates
+            ORDER BY candidates.last_played_date DESC,
+                     candidates.sort_name ASC,
+                     candidates.item_id ASC
+            LIMIT $7 OFFSET $8
+        )
+        SELECT paged_candidates.__total_count, {SELECT_COLS}
+        FROM paged_candidates
+        JOIN media_versions version ON version.id = paged_candidates.item_id
         JOIN media_entities media_items ON media_items.id = version.entity_id
-        JOIN candidates ON candidates.item_id = version.id
-        ORDER BY candidates.last_played_date DESC,
+        ORDER BY paged_candidates.last_played_date DESC,
                  media_items.sort_name ASC,
                  version.id ASC
-        LIMIT $7 OFFSET $8
         "#,
     );
-    let rows = sqlx::query_as::<_, MediaItemRow>(sqlx::AssertSqlSafe(rows_sql))
+    let counted_rows = sqlx::query_as::<_, CountedMediaItemRow>(sqlx::AssertSqlSafe(rows_sql))
         .bind(user_id)
         .bind(visible_library_ids)
         .bind(allowed_series_ids)
@@ -530,8 +574,10 @@ pub async fn get_next_up_global_scoped(
         .bind(safe_start)
         .fetch_all(pool)
         .await?;
-    let total = if safe_start == 0 && (rows.len() as i64) < safe_limit {
-        rows.len() as i64
+    let total = if let Some(first) = counted_rows.first() {
+        first.__total_count
+    } else if safe_start == 0 && safe_limit > 0 {
+        0
     } else {
         let total_sql = format!("{candidates_cte} SELECT COUNT(*) FROM candidates");
         sqlx::query_scalar::<_, i64>(sqlx::AssertSqlSafe(total_sql))
@@ -544,5 +590,6 @@ pub async fn get_next_up_global_scoped(
             .fetch_one(pool)
             .await?
     };
+    let rows = counted_rows.into_iter().map(|row| row.item).collect();
     Ok((rows, total.min(i64::from(i32::MAX)) as i32))
 }

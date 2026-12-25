@@ -14,12 +14,13 @@ use axum::{
 use emby_core::{
     error::{AppError, AppResult},
     library_options::effective_library_options,
-    state::ENHANCEMENTS_SETTING_KEY,
+    state::{ENHANCEMENTS_SETTING_KEY, EnhancementConfig},
 };
 use emby_dto::admin::{
     BackgroundTriggerResponse, EnhancementsPayload, LibraryEnhancementEntry,
-    LibraryEnhancementPatch, UpdateEnhancementsRequest,
+    LibraryEnhancementPatch,
 };
+use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::middleware::auth::AuthenticatedUser;
@@ -84,12 +85,54 @@ async fn get_enhancements(
     Ok(Json(load_enhancements_payload(&state).await?))
 }
 
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "PascalCase", default)]
+struct IncomingEnhancementsPatch {
+    global: Option<Value>,
+    libraries: Option<Vec<LibraryEnhancementPatch>>,
+}
+
+fn merge_enhancement_global_patch(
+    current: &EnhancementConfig,
+    patch: Value,
+) -> AppResult<EnhancementConfig> {
+    let patch_obj = patch.as_object().ok_or_else(|| {
+        AppError::ValidationError("Global enhancements configuration must be a JSON object".into())
+    })?;
+    let mut merged = serde_json::to_value(current).map_err(|error| {
+        AppError::InternalError(format!("Failed to serialize current enhancements: {error}"))
+    })?;
+    if let Some(base_obj) = merged.as_object_mut() {
+        for (patch_key, patch_val) in patch_obj {
+            if patch_val.is_null() {
+                continue;
+            }
+            if let Some(existing_key) = base_obj
+                .keys()
+                .find(|key| key.eq_ignore_ascii_case(patch_key))
+                .cloned()
+            {
+                base_obj.insert(existing_key, patch_val.clone());
+            } else {
+                base_obj.insert(patch_key.clone(), patch_val.clone());
+            }
+        }
+    }
+    let parsed: EnhancementConfig = serde_json::from_value(merged).map_err(|error| {
+        AppError::ValidationError(format!(
+            "Invalid Global enhancements configuration: {error}"
+        ))
+    })?;
+    Ok(parsed.sanitized())
+}
+
 async fn update_enhancements(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
-    Json(body): Json<UpdateEnhancementsRequest>,
+    Json(body): Json<IncomingEnhancementsPatch>,
 ) -> AppResult<Json<EnhancementsPayload>> {
     require_admin(&auth)?;
+    let _config_guard = state.system_config_update_lock.lock().await;
 
     // Resolve library IDs up front before opening the transaction so missing
     // target libraries fail cleanly and no cache lookup sits inside a DB tx.
@@ -107,8 +150,13 @@ async fn update_enhancements(
     }
 
     let global_update = match body.global {
-        Some(global) => {
-            let sanitized = global.sanitized();
+        Some(global_patch) => {
+            let current_global =
+                match emby_db::repo::settings::get(&state.db, ENHANCEMENTS_SETTING_KEY).await? {
+                    Some(raw) => EnhancementConfig::from_json_str(&raw),
+                    None => state.runtime_config.read().await.enhancements.clone(),
+                };
+            let sanitized = merge_enhancement_global_patch(&current_global, global_patch)?;
             let serialized = serde_json::to_string(&sanitized).map_err(|e| {
                 AppError::InternalError(format!("Failed to serialize enhancements: {e}"))
             })?;
@@ -317,23 +365,59 @@ async fn trigger_catch_up_refresh(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use emby_core::state::EnhancementConfig;
 
     #[test]
-    fn partial_global_updates_keep_defaults_and_sanitize_on_save() -> serde_json::Result<()> {
+    fn partial_global_updates_preserve_existing_custom_flags_and_sanitize_on_save()
+    -> serde_json::Result<()> {
+        let current = EnhancementConfig {
+            media_info_concurrency: 2,
+            metadata_scrape_concurrency: 9,
+            marker_detection_concurrency: 3,
+            extract_remote_strm_media_info: true,
+            remote_strm_probe_interval_ms: 2500,
+            prefer_strm_mediainfo_sidecar: false,
+            persist_media_info_mode: emby_core::state::MediaInfoPersistMode::Central,
+            enable_chinese_search: false,
+            enable_pinyin_sort: false,
+            enable_episode_catch_up: true,
+            episode_catch_up_lookback_days: 30,
+            episode_catch_up_refresh_non_chinese_titles: false,
+        };
+
+        // Partial update supplies ONLY MediaInfoConcurrency; omitted custom booleans
+        // and concurrencies must NOT be reset to EnhancementConfig::default()!
+        let incoming: IncomingEnhancementsPatch =
+            serde_json::from_value(json!({ "Global": { "MediaInfoConcurrency": 4 } }))?;
+        let merged = merge_enhancement_global_patch(&current, incoming.global.unwrap()).unwrap();
+        assert_eq!(merged.media_info_concurrency, 4);
+        assert_eq!(merged.metadata_scrape_concurrency, 9);
+        assert_eq!(merged.marker_detection_concurrency, 3);
+        assert!(merged.extract_remote_strm_media_info);
+        assert_eq!(merged.remote_strm_probe_interval_ms, 2500);
+        assert!(!merged.prefer_strm_mediainfo_sidecar);
+        assert_eq!(
+            merged.persist_media_info_mode,
+            emby_core::state::MediaInfoPersistMode::Central
+        );
+        assert!(!merged.enable_chinese_search);
+        assert!(!merged.enable_pinyin_sort);
+        assert!(merged.enable_episode_catch_up);
+        assert_eq!(merged.episode_catch_up_lookback_days, 30);
+        assert!(!merged.episode_catch_up_refresh_non_chinese_titles);
+
         for mode in ["off", "central", "alongside"] {
             let partial = json!({
                 "PersistMediaInfoMode": mode,
                 "MediaInfoConcurrency": 25,
                 "EnablePinyinSort": false,
             });
-            let update: UpdateEnhancementsRequest =
+            let update: IncomingEnhancementsPatch =
                 serde_json::from_value(json!({"Global": partial}))?;
-            let Some(config) = update.global else {
-                panic!("missing global update");
-            };
-            assert_eq!(config.media_info_concurrency, 25);
-            let saved = config.sanitized();
+            let saved = merge_enhancement_global_patch(
+                &EnhancementConfig::default(),
+                update.global.unwrap(),
+            )
+            .unwrap();
             assert_eq!(saved.media_info_concurrency, 16);
             assert_eq!(saved.metadata_scrape_concurrency, 3);
             assert!(!saved.enable_pinyin_sort);

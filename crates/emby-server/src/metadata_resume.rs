@@ -1,16 +1,16 @@
 //! Replay interrupted scans and deferred scrapes, one bounded page at a time.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use emby_app::metadata_scrape::{ScrapeMode, ScrapeRequest};
 use emby_core::concurrency::KeyedAsyncLocks;
 use emby_core::error::AppResult;
 use emby_core::library_options::effective_library_options;
 use emby_core::state::{AppState, RuntimeConfig};
-use emby_db::models::ScrapeQueueItem;
+use emby_db::models::{LibraryRow, ScrapeQueueItem};
 use emby_db::repo::{items, libraries, scrape_tracking};
 use emby_metadata::scraper::{ProviderBundle, ScrapeOutcome};
 use serde_json::Value;
@@ -180,40 +180,143 @@ pub(crate) async fn metadata_scrape_resume_worker(
     }
 }
 
+const RESUME_CACHE_FLUSH_INTERVAL: Duration = Duration::from_secs(15);
+
+struct LibraryResumeContext {
+    lib: LibraryRow,
+    options: Value,
+    language: String,
+    providers: ProviderBundle,
+}
+
+async fn flush_dirty_resume_libraries(
+    state: &AppState,
+    dirty_libraries: &mut HashSet<i64>,
+) -> AppResult<()> {
+    if dirty_libraries.is_empty() {
+        return Ok(());
+    }
+    let mut library_ids: Vec<i64> = dirty_libraries.drain().collect();
+    library_ids.sort_unstable();
+    state.invalidate_media_read_cache().await;
+    let mut first_error = None;
+    for library_id in library_ids {
+        if let Err(error) = items::refresh_library_item_counts(&state.db, library_id).await
+            && first_error.is_none()
+        {
+            first_error = Some(error);
+        }
+    }
+    if let Some(error) = first_error {
+        return Err(error);
+    }
+    Ok(())
+}
+
+async fn load_or_build_resume_context<'a>(
+    state: &AppState,
+    rt: &RuntimeConfig,
+    cancel: &watch::Receiver<bool>,
+    contexts: &'a mut HashMap<i64, Option<LibraryResumeContext>>,
+    library_id: i64,
+) -> AppResult<Option<&'a LibraryResumeContext>> {
+    match contexts.entry(library_id) {
+        std::collections::hash_map::Entry::Occupied(entry) => Ok(entry.into_mut().as_ref()),
+        std::collections::hash_map::Entry::Vacant(entry) => {
+            let built = match libraries::get_by_id(&state.db, library_id).await? {
+                Some(lib) => {
+                    let options = effective_library_options(&lib.options, &lib.r#type);
+                    let (language, providers) = scan_providers(state, rt, &options, cancel.clone());
+                    Some(LibraryResumeContext {
+                        lib,
+                        options,
+                        language,
+                        providers,
+                    })
+                }
+                None => None,
+            };
+            Ok(entry.insert(built).as_ref())
+        }
+    }
+}
+
 async fn drain_due(state: &AppState, cancel: &watch::Receiver<bool>) -> AppResult<()> {
+    let rt = state.runtime_config.read().await.clone();
+    let mut contexts = HashMap::<i64, Option<LibraryResumeContext>>::new();
+    let mut dirty_libraries = HashSet::<i64>::new();
+    let mut last_flush = Instant::now();
     let mut busy = Vec::new();
     loop {
-        let due =
-            scrape_tracking::list_due_scrapes_excluding_libraries(&state.db, 64, &busy).await?;
+        if *cancel.borrow() {
+            break;
+        }
+        let due = match scrape_tracking::list_due_scrapes_excluding_libraries(&state.db, 64, &busy)
+            .await
+        {
+            Ok(due) => due,
+            Err(error) => {
+                let _ = flush_dirty_resume_libraries(state, &mut dirty_libraries).await;
+                return Err(error);
+            }
+        };
         if due.is_empty() {
-            return Ok(());
+            break;
         }
         let mut batches = HashMap::<i64, Vec<ScrapeQueueItem>>::new();
         for item in due {
             batches.entry(item.library_id).or_default().push(item);
         }
         for (library_id, batch) in batches {
-            if !resume_library(state, library_id, batch, cancel).await? {
-                busy.push(library_id);
+            let ctx =
+                match load_or_build_resume_context(state, &rt, cancel, &mut contexts, library_id)
+                    .await
+                {
+                    Ok(Some(ctx)) => ctx,
+                    Ok(None) => {
+                        busy.push(library_id);
+                        continue;
+                    }
+                    Err(error) => {
+                        let _ = flush_dirty_resume_libraries(state, &mut dirty_libraries).await;
+                        return Err(error);
+                    }
+                };
+            match resume_library(state, ctx, &rt, batch, cancel).await {
+                Ok((finished, changed)) => {
+                    if changed {
+                        dirty_libraries.insert(library_id);
+                    }
+                    if !finished {
+                        busy.push(library_id);
+                    }
+                }
+                Err((changed_before_err, error)) => {
+                    if changed_before_err {
+                        dirty_libraries.insert(library_id);
+                    }
+                    let _ = flush_dirty_resume_libraries(state, &mut dirty_libraries).await;
+                    return Err(error);
+                }
             }
         }
+        if !dirty_libraries.is_empty() && last_flush.elapsed() >= RESUME_CACHE_FLUSH_INTERVAL {
+            flush_dirty_resume_libraries(state, &mut dirty_libraries).await?;
+            last_flush = Instant::now();
+        }
     }
+    flush_dirty_resume_libraries(state, &mut dirty_libraries).await
 }
 
 async fn resume_library(
     state: &AppState,
-    library_id: i64,
+    ctx: &LibraryResumeContext,
+    rt: &RuntimeConfig,
     mut batch: Vec<ScrapeQueueItem>,
     cancel: &watch::Receiver<bool>,
-) -> AppResult<bool> {
-    let Some(lib) = libraries::get_by_id(&state.db, library_id).await? else {
-        return Ok(false);
-    };
-    let options = effective_library_options(&lib.options, &lib.r#type);
-    let rt = state.runtime_config.read().await.clone();
-    let (language, providers) = scan_providers(state, &rt, &options, cancel.clone());
-    let sources = providers.scrape_sources();
-    let lock = LIBRARY_SCRAPES.lock_for(library_id);
+) -> Result<(bool, bool), (bool, emby_core::error::AppError)> {
+    let sources = ctx.providers.scrape_sources();
+    let lock = LIBRARY_SCRAPES.lock_for(ctx.lib.id);
     let mut changed = false;
     let mut finished = true;
     batch.sort_by_key(|item| match item.item_type.as_str() {
@@ -222,12 +325,15 @@ async fn resume_library(
         _ => 2,
     });
     for item in batch {
+        if *cancel.borrow() {
+            break;
+        }
         let Ok(_guard) = lock.try_lock() else {
             finished = false;
             break;
         };
-        let mut opts = scrape_options_for_item(&options, &item.item_type);
-        opts.library_name = Some(lib.name.clone());
+        let mut opts = scrape_options_for_item(&ctx.options, &item.item_type);
+        opts.library_name = Some(ctx.lib.name.clone());
         opts.force_title_search = item.force_title_search;
         opts.reuse_existing_canonical = true;
         let images: Vec<_> = item.image_paths.iter().map(PathBuf::from).collect();
@@ -240,7 +346,7 @@ async fn resume_library(
             media_path: item.media_path.as_deref().map(Path::new),
             nfo_path: item.nfo_path.as_deref().map(Path::new),
             image_paths: &images,
-            language: &language,
+            language: &ctx.language,
             proxy_url: rt.http_proxy.as_deref(),
             options: &opts,
         };
@@ -252,16 +358,13 @@ async fn resume_library(
             Err(error) => {
                 // A storage failure can leave the row due. Stop this cycle
                 // instead of picking it up again immediately.
-                if scrape_tracking::scrape_queue_item_due(&state.db, item.item_id).await? {
-                    return Err(error);
+                match scrape_tracking::scrape_queue_item_due(&state.db, item.item_id).await {
+                    Ok(true) => return Err((changed, error)),
+                    Ok(false) => warn!(item_id = item.item_id, %error, "Resumed scrape failed"),
+                    Err(db_err) => return Err((changed, db_err)),
                 }
-                warn!(item_id = item.item_id, %error, "Resumed scrape failed");
             }
         }
     }
-    if changed {
-        state.invalidate_media_read_cache().await;
-        items::refresh_library_item_counts(&state.db, library_id).await?;
-    }
-    Ok(finished)
+    Ok((finished, changed))
 }

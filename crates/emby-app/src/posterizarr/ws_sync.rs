@@ -3,7 +3,7 @@ use std::time::{Duration, Instant};
 
 use emby_core::{error::AppResult, state::AppState};
 use emby_db::{
-    models::LibraryRow,
+    models::{LibraryRow, MediaItemRow},
     repo::{
         items, libraries,
         posterizarr::{AssetLookup, find_assets},
@@ -347,6 +347,30 @@ async fn download_asset(
     read_asset(response).await
 }
 
+fn is_item_artwork_locked(row: &MediaItemRow) -> bool {
+    if row.is_locked()
+        || row
+            .extra_data
+            .get("LockData")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false)
+    {
+        return true;
+    }
+    row.locked_fields.as_array().is_some_and(|fields| {
+        fields.iter().any(|entry| {
+            entry.as_str().is_some_and(|field| {
+                let trimmed = field.trim();
+                trimmed.eq_ignore_ascii_case("Images")
+                    || emby_scanner::nfo::field_locked(
+                        std::slice::from_ref(&trimmed.to_owned()),
+                        "Images",
+                    )
+            })
+        })
+    })
+}
+
 async fn apply(
     state: &AppState,
     service: &PosterizarrService,
@@ -362,6 +386,20 @@ async fn apply(
     else {
         return Ok(None);
     };
+    let Some(initial_row) = items::get_by_id(&state.db, target.item_id)
+        .await
+        .map_err(|_| "Asset lookup failed")?
+    else {
+        return Ok(None);
+    };
+    if is_item_artwork_locked(&initial_row) {
+        tracing::debug!(
+            item_id = target.item_id,
+            entity_id = target.entity_id,
+            "Skipping Posterizarr WebSocket artwork sync for locked item"
+        );
+        return Ok(None);
+    }
     let ids = resolve_asset_ids(state, &event, &target).await;
     let request = AssetDownload {
         media: target.media_type,
@@ -380,6 +418,23 @@ async fn apply(
         != Some(target.clone())
         || !Arc::ptr_eq(cfg, &service.config())
     {
+        return Ok(None);
+    }
+    let Some(latest_row) = items::get_by_id(&state.db, target.item_id)
+        .await
+        .map_err(|_| "Asset recheck failed")?
+    else {
+        return Ok(None);
+    };
+    if latest_row.entity_id != target.entity_id {
+        return Ok(None);
+    }
+    if is_item_artwork_locked(&latest_row) {
+        tracing::debug!(
+            item_id = target.item_id,
+            entity_id = target.entity_id,
+            "Skipping Posterizarr WebSocket artwork sync because item became locked"
+        );
         return Ok(None);
     }
     crate::image_store::save_imported_image_bytes(
@@ -742,5 +797,100 @@ mod tests {
         .expect("test must not time out");
         served.expect("mock server succeeded");
         assert_eq!(result, Err("Asset response is not an image"));
+    }
+
+    fn sample_media_row(
+        is_locked: bool,
+        locked_fields: serde_json::Value,
+        extra_data: serde_json::Value,
+    ) -> MediaItemRow {
+        let now = chrono::Utc::now();
+        MediaItemRow {
+            id: 1,
+            entity_id: 1,
+            presentation_id: 1,
+            guid: None,
+            etag: None,
+            name: "Sample".into(),
+            original_title: None,
+            sort_name: None,
+            r#type: "Movie".into(),
+            parent_id: None,
+            library_id: 1,
+            path: None,
+            strm_target: None,
+            overview: None,
+            tagline: None,
+            production_year: Some(2024),
+            community_rating: None,
+            official_rating: None,
+            premiere_date: None,
+            end_date: None,
+            date_created: now,
+            date_modified: None,
+            run_time_ticks: None,
+            media_source_run_time_ticks: None,
+            container: None,
+            size: None,
+            width: None,
+            height: None,
+            video_codec: None,
+            audio_codec: None,
+            average_frame_rate: None,
+            is_folder: false,
+            is_locked,
+            locked_fields,
+            index_number: None,
+            parent_index_number: None,
+            series_id: None,
+            season_id: None,
+            provider_ids: serde_json::json!({}),
+            media_streams: serde_json::json!([]),
+            media_sources: serde_json::json!([]),
+            image_tags: serde_json::json!({}),
+            backdrop_image_tags: serde_json::json!([]),
+            people: serde_json::json!([]),
+            genres: serde_json::json!([]),
+            studios: serde_json::json!([]),
+            tags: serde_json::json!([]),
+            chapters: serde_json::json!([]),
+            external_urls: serde_json::json!([]),
+            remote_trailers: serde_json::json!([]),
+            extra_data,
+            tmdb_collection_id: None,
+            tmdb_collection_name: None,
+            intro_start_ticks: None,
+            intro_end_ticks: None,
+            credits_start_ticks: None,
+        }
+    }
+
+    #[test]
+    fn artwork_lock_detection_honors_lockdata_and_case_insensitive_images_field() {
+        assert!(!is_item_artwork_locked(&sample_media_row(
+            false,
+            serde_json::json!(["Name", "Overview"]),
+            serde_json::json!({}),
+        )));
+        assert!(is_item_artwork_locked(&sample_media_row(
+            true,
+            serde_json::json!([]),
+            serde_json::json!({}),
+        )));
+        assert!(is_item_artwork_locked(&sample_media_row(
+            false,
+            serde_json::json!([]),
+            serde_json::json!({"LockData": true}),
+        )));
+        assert!(is_item_artwork_locked(&sample_media_row(
+            false,
+            serde_json::json!(["Name", "images"]),
+            serde_json::json!({}),
+        )));
+        assert!(is_item_artwork_locked(&sample_media_row(
+            false,
+            serde_json::json!([" IMAGES "]),
+            serde_json::json!({}),
+        )));
     }
 }

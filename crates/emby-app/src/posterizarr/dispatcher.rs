@@ -19,7 +19,7 @@ use emby_metadata::scraper::{ScrapeOptions, ScrapeOutcome};
 use serde_json::{Value, json};
 use tokio::sync::{mpsc, watch};
 
-use super::{PosterizarrService, post_arr};
+use super::{PostArrError, PosterizarrService, post_arr};
 
 const WINDOW: Duration = Duration::from_secs(120);
 const MAX_EPISODE_BATCH: usize = 50;
@@ -99,6 +99,16 @@ fn admit(
         seen.insert(key, now);
     }
     true
+}
+
+fn rollback_admitted(
+    seen: &DashMap<DispatchKey, Instant>,
+    record_keys: &[DispatchKey],
+    admitted_at: Instant,
+) {
+    for &key in record_keys {
+        seen.remove_if(&key, |_, recorded| *recorded == admitted_at);
+    }
 }
 
 fn tv_check_key(
@@ -193,6 +203,11 @@ where
             start,
         ) {
             continue;
+        }
+        for key in candidate_plan.record_keys {
+            if !plan.record_keys.contains(&key) {
+                plan.record_keys.push(key);
+            }
         }
         included.insert(episode_number);
         append_episode_from_plan(&mut plan.body, candidate_plan.body);
@@ -302,14 +317,27 @@ impl DispatchLoop {
         }
         let dispatch = async {
             if !Arc::ptr_eq(&cfg, &service.config()) {
-                return Err("Configuration changed");
+                return Err(PostArrError {
+                    message: "Configuration changed",
+                    retryable: true,
+                });
             }
             post_arr(&cfg, &plan.body).await
         };
         tokio::select! {
             _ = stop.changed() => false,
             result = dispatch => {
-                service.record("dispatch", Some(event.item_id), start, result.err());
+                if let Err(err) = &result
+                    && err.retryable
+                {
+                    rollback_admitted(&self.seen, &plan.record_keys, start);
+                }
+                service.record(
+                    "dispatch",
+                    Some(event.item_id),
+                    start,
+                    result.err().map(|err| err.message),
+                );
                 true
             }
         }
@@ -776,5 +804,62 @@ mod tests {
         for value in [json!(""), json!(-2), json!(0), Value::Null] {
             assert_eq!(external(&json!({"Tvdb":value}), "Tvdb"), None);
         }
+    }
+
+    #[tokio::test]
+    async fn retryable_dispatch_failure_rolls_back_seen_entries_including_batched_episodes() {
+        let seen = DashMap::new();
+        let start = Instant::now();
+        let (tx, mut rx) = mpsc::channel(16);
+        let mut pending = VecDeque::new();
+
+        let mut plan = episode_plan(1, 1, 100, 1, 1);
+        assert!(admit(
+            &seen,
+            plan.check_key,
+            &plan.record_keys,
+            false,
+            start
+        ));
+        tx.send(episode_event(2, 1)).await.unwrap();
+
+        let _ = collect_episode_batch(
+            &mut plan,
+            &mut pending,
+            &mut rx,
+            &seen,
+            start,
+            |ev| async move { Ok(episode_plan(ev.item_id, 1, 100, 1, ev.item_id as i32)) },
+        )
+        .await;
+
+        let s1 = DispatchKey::Season {
+            series_entity_id: 100,
+            season: 1,
+        };
+        let e1 = DispatchKey::Episode {
+            series_entity_id: 100,
+            season: 1,
+            episode: 1,
+        };
+        let e2 = DispatchKey::Episode {
+            series_entity_id: 100,
+            season: 1,
+            episode: 2,
+        };
+        assert!(seen.contains_key(&s1));
+        assert!(seen.contains_key(&e1));
+        assert!(seen.contains_key(&e2));
+
+        // Simulate a transient 5xx / network error rolling back admitted keys.
+        rollback_admitted(&seen, &plan.record_keys, start);
+        assert!(
+            admit(&seen, e1, &[s1, e1], false, start + Duration::from_secs(5)),
+            "episode 1 retry within 120s must not be swallowed after 5xx/network failure"
+        );
+        assert!(
+            admit(&seen, e2, &[s1, e2], false, start + Duration::from_secs(5)),
+            "batched episode 2 retry within 120s must not be swallowed after 5xx/network failure"
+        );
     }
 }

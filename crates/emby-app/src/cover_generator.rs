@@ -7,9 +7,10 @@
 use std::collections::{HashMap, HashSet};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 use chrono::Utc;
+use emby_core::concurrency::KeyedAsyncLocks;
 use emby_core::cover_generator::{
     COVER_GENERATOR_SETTING_KEY, CUSTOM_FONT_PREFIX, CoverAspectRatio, CoverColorMode,
     CoverGeneratorConfig, CoverImageFormat, CoverSelectionMode, CoverTargetConfig, CoverTargetKind,
@@ -51,6 +52,7 @@ const MAX_CANDIDATE_POOL: usize = 128;
 
 static CONFIG_LOCK: OnceLock<AsyncMutex<()>> = OnceLock::new();
 static BATCH_LOCK: OnceLock<AsyncMutex<()>> = OnceLock::new();
+static TARGET_COVER_LOCKS: OnceLock<KeyedAsyncLocks<String>> = OnceLock::new();
 static COVER_RENDER_SEMAPHORE: OnceLock<Semaphore> = OnceLock::new();
 
 fn config_lock() -> &'static AsyncMutex<()> {
@@ -59,6 +61,12 @@ fn config_lock() -> &'static AsyncMutex<()> {
 
 fn batch_lock() -> &'static AsyncMutex<()> {
     BATCH_LOCK.get_or_init(|| AsyncMutex::new(()))
+}
+
+fn target_cover_lock(canonical_target_key: &str) -> Arc<AsyncMutex<()>> {
+    TARGET_COVER_LOCKS
+        .get_or_init(KeyedAsyncLocks::default)
+        .lock_for(canonical_target_key.to_owned())
 }
 
 fn cover_render_semaphore() -> &'static Semaphore {
@@ -1192,7 +1200,12 @@ pub async fn generate_and_apply_cover(
     state: &AppState,
     params: GenerateCoverParams,
 ) -> AppResult<GeneratedCoverOutcome> {
-    let descriptor = resolve_target_descriptor(state, &params.overrides.target_key).await?;
+    let (kind, id) = parse_target_key_checked(&params.overrides.target_key)?;
+    let canonical_key = format_cover_target_key(kind, id);
+    let target_lock = target_cover_lock(&canonical_key);
+    let _target_guard = target_lock.lock().await;
+
+    let descriptor = resolve_target_descriptor(state, &canonical_key).await?;
     let cfg = load_config(state).await?;
     let rendered = render_for_descriptor(state, &descriptor, &cfg, Some(&params.overrides)).await?;
 
@@ -1388,6 +1401,12 @@ async fn process_single_batch_target(
     cancel_rx: Option<&watch::Receiver<bool>>,
     outcome: &mut BatchGenerateOutcome,
 ) {
+    // Hold the per-target lock across live-state check, render, and atomic
+    // Primary image + `last_generated_tag` persistence so concurrent single-target
+    // generations cannot tear `(Primary tag, last_generated_tag)` or clobber manual covers.
+    let target_lock = target_cover_lock(&target.target_key);
+    let _target_guard = target_lock.lock().await;
+
     // Re-read fresh config and current Primary image tag right before rendering
     // so concurrent exclusions or manual cover uploads are never clobbered.
     let live_check = inspect_live_batch_guard(state, &target).await;
@@ -2076,5 +2095,29 @@ mod tests {
         assert!(delete_custom_font(dir.path(), "../evil.ttf").await.is_err());
         assert!(delete_custom_font(dir.path(), "smiley-sans").await.is_err());
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn per_target_cover_locks_share_canonical_key_and_isolate_distinct_targets() {
+        let (k1, id1) = parse_target_key_checked(" library:010 ").unwrap();
+        let (k2, id2) = parse_target_key_checked("library:10").unwrap();
+        let key_a = format_cover_target_key(k1, id1);
+        let key_b = format_cover_target_key(k2, id2);
+        assert_eq!(key_a, "library:10");
+        assert_eq!(key_a, key_b);
+
+        let lock_a = target_cover_lock(&key_a);
+        let lock_b = target_cover_lock(&key_b);
+        let lock_other = target_cover_lock("collection:10");
+
+        let _guard_a = lock_a.try_lock().expect("first acquire must succeed");
+        assert!(
+            lock_b.try_lock().is_err(),
+            "same canonical target key must share the per-target async mutex"
+        );
+        assert!(
+            lock_other.try_lock().is_ok(),
+            "distinct target keys must not block one another"
+        );
     }
 }

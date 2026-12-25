@@ -1,4 +1,4 @@
-//! Media probe engine — extracts technical metadata from media files using ffmpeg-next.
+//! Media probe engine — extracts technical metadata from media files using ffmpeg-sys-next.
 //!
 //! All FFI calls are wrapped in `tokio::task::spawn_blocking` to avoid blocking
 //! the async runtime. Concurrent probes are limited by a Semaphore.
@@ -324,54 +324,111 @@ fn channel_layout_label(channels: Option<i32>) -> Option<String> {
     }
 }
 
-fn audio_profile_name(profile: ffmpeg_next::codec::profile::Profile) -> Option<&'static str> {
-    use ffmpeg_next::codec::profile::{AAC, DTS, Profile};
+const AV_PROFILE_AAC_MAIN: std::ffi::c_int = 0;
+const AV_PROFILE_AAC_LOW: std::ffi::c_int = 1;
+const AV_PROFILE_AAC_SSR: std::ffi::c_int = 2;
+const AV_PROFILE_AAC_LTP: std::ffi::c_int = 3;
+const AV_PROFILE_AAC_HE: std::ffi::c_int = 4;
+const AV_PROFILE_AAC_LD: std::ffi::c_int = 22;
+const AV_PROFILE_AAC_HE_V2: std::ffi::c_int = 28;
+const AV_PROFILE_AAC_ELD: std::ffi::c_int = 38;
+const AV_PROFILE_MPEG2_AAC_LOW: std::ffi::c_int = 128;
+const AV_PROFILE_MPEG2_AAC_HE: std::ffi::c_int = 131;
 
-    match profile {
-        Profile::AAC(AAC::Main) => Some("Main"),
-        Profile::AAC(AAC::Low) => Some("LC"),
-        Profile::AAC(AAC::SSR) => Some("SSR"),
-        Profile::AAC(AAC::LTP) => Some("LTP"),
-        Profile::AAC(AAC::HE) => Some("HE-AAC"),
-        Profile::AAC(AAC::HEv2) => Some("HE-AACv2"),
-        Profile::AAC(AAC::LD) => Some("LD"),
-        Profile::AAC(AAC::ELD) => Some("ELD"),
-        Profile::AAC(AAC::MPEG2Low) => Some("MPEG-2 LC"),
-        Profile::AAC(AAC::MPEG2HE) => Some("MPEG-2 HE-AAC"),
-        Profile::DTS(DTS::HD_MA) => Some("DTS-HD MA"),
-        Profile::DTS(DTS::HD_HRA) => Some("DTS-HD HRA"),
-        Profile::DTS(DTS::ES) => Some("DTS-ES"),
-        Profile::DTS(DTS::_96_24) => Some("DTS 96/24"),
-        Profile::DTS(DTS::Express) => Some("DTS Express"),
-        Profile::DTS(DTS::Default) => Some("DTS"),
+const AV_PROFILE_DTS: std::ffi::c_int = 20;
+const AV_PROFILE_DTS_ES: std::ffi::c_int = 30;
+const AV_PROFILE_DTS_96_24: std::ffi::c_int = 40;
+const AV_PROFILE_DTS_HD_HRA: std::ffi::c_int = 50;
+const AV_PROFILE_DTS_HD_MA: std::ffi::c_int = 60;
+const AV_PROFILE_DTS_HD_MA_X: std::ffi::c_int = 61;
+const AV_PROFILE_DTS_HD_MA_IMAX: std::ffi::c_int = 62;
+const AV_PROFILE_DTS_EXPRESS: std::ffi::c_int = 70;
+
+const AV_PROFILE_H264_CONSTRAINED: std::ffi::c_int = 1 << 9;
+const AV_PROFILE_H264_BASELINE: std::ffi::c_int = 66;
+const AV_PROFILE_H264_CONSTRAINED_BASELINE: std::ffi::c_int =
+    AV_PROFILE_H264_BASELINE | AV_PROFILE_H264_CONSTRAINED;
+const AV_PROFILE_H264_MAIN: std::ffi::c_int = 77;
+const AV_PROFILE_H264_HIGH: std::ffi::c_int = 100;
+const AV_PROFILE_H264_HIGH_10: std::ffi::c_int = 110;
+const AV_PROFILE_H264_HIGH_422: std::ffi::c_int = 122;
+const AV_PROFILE_H264_HIGH_444: std::ffi::c_int = 144;
+const AV_PROFILE_H264_HIGH_444_PREDICTIVE: std::ffi::c_int = 244;
+
+const AV_PROFILE_HEVC_MAIN: std::ffi::c_int = 1;
+const AV_PROFILE_HEVC_MAIN_10: std::ffi::c_int = 2;
+
+fn audio_profile_name(
+    codec_id: ffmpeg_sys_next::AVCodecID,
+    profile: std::ffi::c_int,
+) -> Option<&'static str> {
+    use ffmpeg_sys_next::AVCodecID;
+
+    match codec_id {
+        AVCodecID::AV_CODEC_ID_AAC => match profile {
+            AV_PROFILE_AAC_MAIN => Some("Main"),
+            AV_PROFILE_AAC_LOW => Some("LC"),
+            AV_PROFILE_AAC_SSR => Some("SSR"),
+            AV_PROFILE_AAC_LTP => Some("LTP"),
+            AV_PROFILE_AAC_HE => Some("HE-AAC"),
+            AV_PROFILE_AAC_HE_V2 => Some("HE-AACv2"),
+            AV_PROFILE_AAC_LD => Some("LD"),
+            AV_PROFILE_AAC_ELD => Some("ELD"),
+            AV_PROFILE_MPEG2_AAC_LOW => Some("MPEG-2 LC"),
+            AV_PROFILE_MPEG2_AAC_HE => Some("MPEG-2 HE-AAC"),
+            _ => None,
+        },
+        AVCodecID::AV_CODEC_ID_DTS => match profile {
+            AV_PROFILE_DTS_HD_MA => Some("DTS-HD MA"),
+            AV_PROFILE_DTS_HD_MA_X | AV_PROFILE_DTS_HD_MA_IMAX => Some("DTS:X"),
+            AV_PROFILE_DTS_HD_HRA => Some("DTS-HD HRA"),
+            AV_PROFILE_DTS_ES => Some("DTS-ES"),
+            AV_PROFILE_DTS_96_24 => Some("DTS 96/24"),
+            AV_PROFILE_DTS_EXPRESS => Some("DTS Express"),
+            AV_PROFILE_DTS => Some("DTS"),
+            _ => None,
+        },
         _ => None,
     }
 }
 
-fn audio_bit_depth(profile: ffmpeg_next::codec::profile::Profile) -> Option<i32> {
-    use ffmpeg_next::codec::profile::{DTS, Profile};
-
-    match profile {
-        Profile::DTS(DTS::HD_MA) => Some(24),
-        _ => None,
+fn audio_bit_depth(codec_id: ffmpeg_sys_next::AVCodecID, profile: std::ffi::c_int) -> Option<i32> {
+    if codec_id == ffmpeg_sys_next::AVCodecID::AV_CODEC_ID_DTS
+        && matches!(
+            profile,
+            AV_PROFILE_DTS_HD_MA | AV_PROFILE_DTS_HD_MA_X | AV_PROFILE_DTS_HD_MA_IMAX
+        )
+    {
+        Some(24)
+    } else {
+        None
     }
 }
 
-fn video_profile_name(profile: ffmpeg_next::codec::profile::Profile) -> Option<&'static str> {
-    use ffmpeg_next::codec::profile::{H264, HEVC, Profile};
+fn video_profile_name(
+    codec_id: ffmpeg_sys_next::AVCodecID,
+    profile: std::ffi::c_int,
+) -> Option<&'static str> {
+    use ffmpeg_sys_next::AVCodecID;
 
-    match profile {
-        Profile::H264(H264::Baseline) => Some("Baseline"),
-        Profile::H264(H264::ConstrainedBaseline) => Some("Constrained Baseline"),
-        Profile::H264(H264::Main) => Some("Main"),
-        Profile::H264(H264::High) => Some("High"),
-        Profile::H264(H264::High10) => Some("High 10"),
-        Profile::H264(H264::High422) => Some("High 4:2:2"),
-        Profile::H264(H264::High444) | Profile::H264(H264::High444Predictive) => {
-            Some("High 4:4:4 Predictive")
-        }
-        Profile::HEVC(HEVC::Main) => Some("Main"),
-        Profile::HEVC(HEVC::Main10) => Some("Main 10"),
+    match codec_id {
+        AVCodecID::AV_CODEC_ID_H264 => match profile {
+            AV_PROFILE_H264_BASELINE => Some("Baseline"),
+            AV_PROFILE_H264_CONSTRAINED_BASELINE => Some("Constrained Baseline"),
+            AV_PROFILE_H264_MAIN => Some("Main"),
+            AV_PROFILE_H264_HIGH => Some("High"),
+            AV_PROFILE_H264_HIGH_10 => Some("High 10"),
+            AV_PROFILE_H264_HIGH_422 => Some("High 4:2:2"),
+            AV_PROFILE_H264_HIGH_444 | AV_PROFILE_H264_HIGH_444_PREDICTIVE => {
+                Some("High 4:4:4 Predictive")
+            }
+            _ => None,
+        },
+        AVCodecID::AV_CODEC_ID_HEVC => match profile {
+            AV_PROFILE_HEVC_MAIN => Some("Main"),
+            AV_PROFILE_HEVC_MAIN_10 => Some("Main 10"),
+            _ => None,
+        },
         _ => None,
     }
 }
@@ -409,7 +466,7 @@ fn pixel_format_bit_depth(pix_fmt: std::ffi::c_int) -> Option<i32> {
         #[link_name = "av_pix_fmt_desc_get"]
         fn av_pix_fmt_desc_get_raw(
             pix_fmt: std::ffi::c_int,
-        ) -> *const ffmpeg_next::ffi::AVPixFmtDescriptor;
+        ) -> *const ffmpeg_sys_next::AVPixFmtDescriptor;
     }
     // SAFETY: `av_pix_fmt_desc_get` returns either NULL or a pointer to a
     // static `AVPixFmtDescriptor` whose `name` is a static NUL-terminated string.
@@ -426,48 +483,48 @@ fn pixel_format_bit_depth(pix_fmt: std::ffi::c_int) -> Option<i32> {
     }
 }
 
-fn populate_video_stream_params(
-    ms: &mut MediaStream,
-    params: &ffmpeg_next::ffi::AVCodecParameters,
-) {
-    use ffmpeg_next as ffmpeg;
+unsafe fn known_color_label(ptr: *const std::ffi::c_char) -> Option<String> {
+    if ptr.is_null() {
+        return None;
+    }
+    // SAFETY: Caller passes the result of `av_color_*_name`, which is either NULL
+    // or a static NUL-terminated ASCII string.
+    let name = unsafe { std::ffi::CStr::from_ptr(ptr) }.to_str().ok()?;
+    (!name.is_empty()
+        && !name.eq_ignore_ascii_case("unknown")
+        && !name.eq_ignore_ascii_case("reserved"))
+    .then(|| name.to_string())
+}
 
+fn populate_video_stream_params(ms: &mut MediaStream, params: &ffmpeg_sys_next::AVCodecParameters) {
     ms.width = (params.width > 0).then_some(params.width);
     ms.height = (params.height > 0).then_some(params.height);
-    let codec_id = ffmpeg::codec::Id::from(params.codec_id);
-    let profile = ffmpeg::codec::Profile::from((codec_id, params.profile));
-    ms.profile = video_profile_name(profile).map(str::to_string);
+    ms.profile = video_profile_name(params.codec_id, params.profile).map(str::to_string);
     ms.level = codec_level(params.level);
     ms.bit_depth = pixel_format_bit_depth(params.format)
         .or_else(|| (params.bits_per_raw_sample > 0).then_some(params.bits_per_raw_sample));
-    ms.color_transfer = ffmpeg::color::TransferCharacteristic::from(params.color_trc)
-        .name()
-        .map(str::to_string);
-    ms.color_primaries = ffmpeg::color::Primaries::from(params.color_primaries)
-        .name()
-        .map(str::to_string);
-    ms.color_space = ffmpeg::color::Space::from(params.color_space)
-        .name()
-        .map(str::to_string);
-    ms.color_range = ffmpeg::color::Range::from(params.color_range)
-        .name()
-        .map(str::to_string);
+    // SAFETY: `av_color_*_name` functions read static lookup tables and return
+    // either NULL or static NUL-terminated strings for any enum integer value.
+    unsafe {
+        ms.color_transfer =
+            known_color_label(ffmpeg_sys_next::av_color_transfer_name(params.color_trc));
+        ms.color_primaries = known_color_label(ffmpeg_sys_next::av_color_primaries_name(
+            params.color_primaries,
+        ));
+        ms.color_space =
+            known_color_label(ffmpeg_sys_next::av_color_space_name(params.color_space));
+        ms.color_range =
+            known_color_label(ffmpeg_sys_next::av_color_range_name(params.color_range));
+    }
 }
 
-fn populate_audio_stream_params(
-    ms: &mut MediaStream,
-    params: &ffmpeg_next::ffi::AVCodecParameters,
-) {
-    use ffmpeg_next as ffmpeg;
-
+fn populate_audio_stream_params(ms: &mut MediaStream, params: &ffmpeg_sys_next::AVCodecParameters) {
     let nb_channels = params.ch_layout.nb_channels;
     ms.channels = (nb_channels > 0).then_some(nb_channels);
     ms.sample_rate = (params.sample_rate > 0).then_some(params.sample_rate);
     ms.channel_layout = channel_layout_label(ms.channels);
-    let codec_id = ffmpeg::codec::Id::from(params.codec_id);
-    let profile = ffmpeg::codec::Profile::from((codec_id, params.profile));
-    ms.profile = audio_profile_name(profile).map(str::to_string);
-    ms.bit_depth = audio_bit_depth(profile)
+    ms.profile = audio_profile_name(params.codec_id, params.profile).map(str::to_string);
+    ms.bit_depth = audio_bit_depth(params.codec_id, params.profile)
         .or_else(|| (params.bits_per_raw_sample > 0).then_some(params.bits_per_raw_sample));
 }
 
@@ -516,6 +573,238 @@ fn apply_video_range_classification(ms: &mut MediaStream, dovi_profile: Option<u
     }
 }
 
+struct AvDictionary {
+    ptr: *mut ffmpeg_sys_next::AVDictionary,
+}
+
+impl AvDictionary {
+    fn new() -> Self {
+        Self {
+            ptr: std::ptr::null_mut(),
+        }
+    }
+
+    fn set(&mut self, key: &str, value: &str) {
+        let (Ok(c_key), Ok(c_val)) = (std::ffi::CString::new(key), std::ffi::CString::new(value))
+        else {
+            return;
+        };
+        // SAFETY: `self.ptr` is null or a valid `AVDictionary`; `av_dict_set` copies both C strings.
+        unsafe {
+            ffmpeg_sys_next::av_dict_set(&mut self.ptr, c_key.as_ptr(), c_val.as_ptr(), 0);
+        }
+    }
+
+    fn as_mut_ptr(&mut self) -> *mut *mut ffmpeg_sys_next::AVDictionary {
+        &mut self.ptr
+    }
+}
+
+impl Drop for AvDictionary {
+    fn drop(&mut self) {
+        if !self.ptr.is_null() {
+            // SAFETY: `self.ptr` is owned by `Self` and freed once on drop.
+            unsafe {
+                ffmpeg_sys_next::av_dict_free(&mut self.ptr);
+            }
+        }
+    }
+}
+
+unsafe fn dict_get_str<'a>(
+    dict: *const ffmpeg_sys_next::AVDictionary,
+    key: &std::ffi::CStr,
+) -> Option<&'a str> {
+    if dict.is_null() {
+        return None;
+    }
+    // SAFETY: `dict` is borrowed from a valid `AVStream` and `key` is NUL-terminated.
+    unsafe {
+        let entry = ffmpeg_sys_next::av_dict_get(dict, key.as_ptr(), std::ptr::null(), 0);
+        if entry.is_null() || (*entry).value.is_null() {
+            return None;
+        }
+        std::ffi::CStr::from_ptr((*entry).value).to_str().ok()
+    }
+}
+
+struct ProbeInterruptState {
+    deadline: std::time::Instant,
+    timed_out: std::sync::atomic::AtomicBool,
+}
+
+unsafe extern "C" fn probe_interrupt_callback(opaque: *mut std::ffi::c_void) -> std::ffi::c_int {
+    if opaque.is_null() {
+        return 0;
+    }
+    // SAFETY: `opaque` points to a heap-pinned `ProbeInterruptState` that outlives
+    // the `AVFormatContext` and is only dropped after `avformat_close_input`.
+    let state = unsafe { &*opaque.cast::<ProbeInterruptState>() };
+    if std::time::Instant::now() >= state.deadline {
+        state
+            .timed_out
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        1
+    } else {
+        0
+    }
+}
+
+struct AvFormatInput {
+    ctx: *mut ffmpeg_sys_next::AVFormatContext,
+    _interrupt: Box<ProbeInterruptState>,
+}
+
+impl AvFormatInput {
+    fn open(
+        input: &str,
+        error_path: &str,
+        timeout: std::time::Duration,
+        mut options: Option<AvDictionary>,
+    ) -> AppResult<Self> {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let c_input = std::ffi::CString::new(input).map_err(|_| AppError::MediaProbeError {
+            path: error_path.to_string(),
+            reason: "Invalid media path: interior NUL byte".into(),
+        })?;
+
+        let interrupt = Box::new(ProbeInterruptState {
+            deadline: std::time::Instant::now() + timeout,
+            timed_out: AtomicBool::new(false),
+        });
+
+        // SAFETY: `avformat_alloc_context` allocates a fresh context; on `avformat_open_input`
+        // failure FFmpeg frees `ctx` and sets it to NULL. `interrupt` remains at a stable heap
+        // address inside `Self` until after `avformat_close_input` runs in `Drop`.
+        unsafe {
+            let mut ctx = ffmpeg_sys_next::avformat_alloc_context();
+            if ctx.is_null() {
+                return Err(AppError::MediaProbeError {
+                    path: error_path.to_string(),
+                    reason: "avformat_alloc_context returned null".into(),
+                });
+            }
+            (*ctx).interrupt_callback.callback = Some(probe_interrupt_callback);
+            (*ctx).interrupt_callback.opaque = std::ptr::from_ref(&*interrupt)
+                .cast_mut()
+                .cast::<std::ffi::c_void>();
+
+            let dict_ptr = options
+                .as_mut()
+                .map_or(std::ptr::null_mut(), AvDictionary::as_mut_ptr);
+            let open_rc = ffmpeg_sys_next::avformat_open_input(
+                &mut ctx,
+                c_input.as_ptr(),
+                std::ptr::null(),
+                dict_ptr,
+            );
+            if open_rc < 0 {
+                if !ctx.is_null() {
+                    ffmpeg_sys_next::avformat_free_context(ctx);
+                }
+                let err_msg = ffmpeg_error_string(open_rc);
+                let reason = if interrupt.timed_out.load(Ordering::Relaxed) {
+                    format!(
+                        "Media probe timed out after {}s ({err_msg})",
+                        timeout.as_secs().max(1)
+                    )
+                } else {
+                    format!("Cannot open media: {err_msg}")
+                };
+                return Err(AppError::MediaProbeError {
+                    path: error_path.to_string(),
+                    reason,
+                });
+            }
+
+            let guard = Self {
+                ctx,
+                _interrupt: interrupt,
+            };
+            let info_rc =
+                ffmpeg_sys_next::avformat_find_stream_info(guard.ctx, std::ptr::null_mut());
+            if info_rc < 0 {
+                let err_msg = ffmpeg_error_string(info_rc);
+                let reason = if guard._interrupt.timed_out.load(Ordering::Relaxed) {
+                    format!(
+                        "Media probe timed out after {}s ({err_msg})",
+                        timeout.as_secs().max(1)
+                    )
+                } else {
+                    format!("Cannot read stream info: {err_msg}")
+                };
+                return Err(AppError::MediaProbeError {
+                    path: error_path.to_string(),
+                    reason,
+                });
+            }
+            Ok(guard)
+        }
+    }
+}
+
+impl Drop for AvFormatInput {
+    fn drop(&mut self) {
+        if !self.ctx.is_null() {
+            // SAFETY: `self.ctx` was opened by `avformat_open_input` and is closed once here
+            // before `self._interrupt` drops.
+            unsafe {
+                ffmpeg_sys_next::avformat_close_input(&mut self.ctx);
+            }
+        }
+    }
+}
+
+fn ffmpeg_error_string(err: std::ffi::c_int) -> String {
+    let mut buf = [0 as std::ffi::c_char; 128];
+    // SAFETY: `buf` is a 128-byte stack buffer passed with its exact capacity.
+    let rc = unsafe { ffmpeg_sys_next::av_strerror(err, buf.as_mut_ptr(), buf.len()) };
+    if rc == 0 {
+        // SAFETY: `av_strerror` guarantees NUL termination when returning 0.
+        unsafe { std::ffi::CStr::from_ptr(buf.as_ptr()) }
+            .to_string_lossy()
+            .into_owned()
+    } else {
+        format!("AVERROR({err})")
+    }
+}
+
+fn ensure_ffmpeg_network_initialized(error_path: &str) -> AppResult<()> {
+    static NETWORK_INIT: OnceLock<Result<(), std::ffi::c_int>> = OnceLock::new();
+    let res = *NETWORK_INIT.get_or_init(|| {
+        // SAFETY: `avformat_network_init` is thread-safe and initialized once per process.
+        let rc = unsafe { ffmpeg_sys_next::avformat_network_init() };
+        if rc < 0 { Err(rc) } else { Ok(()) }
+    });
+    res.map_err(|rc| AppError::MediaProbeError {
+        path: error_path.to_string(),
+        reason: format!("ffmpeg network init failed: {}", ffmpeg_error_string(rc)),
+    })
+}
+
+fn codec_name_for_id(codec_id: ffmpeg_sys_next::AVCodecID) -> Option<String> {
+    if codec_id == ffmpeg_sys_next::AVCodecID::AV_CODEC_ID_NONE {
+        return None;
+    }
+    // SAFETY: `avcodec_get_name` performs a static descriptor lookup without opening a decoder.
+    let raw = unsafe {
+        let ptr = ffmpeg_sys_next::avcodec_get_name(codec_id);
+        if ptr.is_null() {
+            return None;
+        }
+        std::ffi::CStr::from_ptr(ptr).to_str().ok()?
+    };
+    if raw.is_empty() || raw == "none" || raw == "unknown_codec" {
+        return None;
+    }
+    Some(normalize_codec_name(raw).to_string())
+}
+
+fn rational_frame_rate(rate: ffmpeg_sys_next::AVRational) -> Option<f32> {
+    (rate.den > 0 && rate.num > 0).then(|| rate.num as f32 / rate.den as f32)
+}
+
 /// Synchronous probe implementation — runs in a blocking thread.
 fn probe_sync(input: &str, force_direct_http: bool) -> AppResult<ProbeResult> {
     probe_sync_with_timeout(input, force_direct_http, MEDIA_PROBE_TIMEOUT)
@@ -526,8 +815,7 @@ fn probe_sync_with_timeout(
     force_direct_http: bool,
     timeout: std::time::Duration,
 ) -> AppResult<ProbeResult> {
-    use ffmpeg_next as ffmpeg;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use ffmpeg_sys_next::AVMediaType;
 
     let error_path = if force_direct_http {
         redact_media_url(input)
@@ -535,76 +823,76 @@ fn probe_sync_with_timeout(
         input.to_string()
     };
 
-    // Initialize ffmpeg (idempotent)
-    ffmpeg::init().map_err(|e| AppError::MediaProbeError {
-        path: error_path.clone(),
-        reason: format!("ffmpeg init failed: {e}"),
-    })?;
+    ensure_ffmpeg_network_initialized(&error_path)?;
 
     // Attach an `AVIOInterruptCB` deadline to every probe (local, FUSE, SMB,
     // and remote HTTP/RTSP) so a stalled mount or unresponsive remote endpoint
     // aborts cleanly and releases both the blocking thread and probe permit.
-    let deadline = std::time::Instant::now() + timeout;
-    let timed_out = Arc::new(AtomicBool::new(false));
-    let timed_out_cb = Arc::clone(&timed_out);
-    let interrupt = move || {
-        if std::time::Instant::now() >= deadline {
-            timed_out_cb.store(true, Ordering::Relaxed);
-            true
-        } else {
-            false
-        }
-    };
-
-    let context = if force_direct_http {
-        let mut options = ffmpeg::Dictionary::new();
-        options.set("http_proxy", "");
+    let options = if force_direct_http {
+        let mut dict = AvDictionary::new();
+        dict.set("http_proxy", "");
         // libavformat otherwise permits an infinite network read timeout.
         // A dead STRM origin would permanently occupy both a blocking thread
         // and one of the process-wide probe permits.
         if supports_rw_timeout(input) {
-            options.set("rw_timeout", REMOTE_IO_TIMEOUT_MICROS);
-            options.set("timeout", REMOTE_IO_TIMEOUT_MICROS);
+            dict.set("rw_timeout", REMOTE_IO_TIMEOUT_MICROS);
+            dict.set("timeout", REMOTE_IO_TIMEOUT_MICROS);
         } else if matches!(media_protocol_for_input(input), MediaProtocol::Rtsp) {
-            options.set("timeout", REMOTE_IO_TIMEOUT_MICROS);
+            dict.set("timeout", REMOTE_IO_TIMEOUT_MICROS);
         }
-        ffmpeg::format::input_with_interrupt_and_dictionary(&input, interrupt, options)
+        Some(dict)
     } else {
-        ffmpeg::format::input_with_interrupt(&input, interrupt)
-    }
-    .map_err(|e| {
-        let reason = if timed_out.load(Ordering::Relaxed) {
-            format!(
-                "Media probe timed out after {}s ({e})",
-                timeout.as_secs().max(1)
-            )
-        } else {
-            format!("Cannot open media: {e}")
-        };
-        AppError::MediaProbeError {
-            path: error_path,
-            reason,
-        }
-    })?;
+        None
+    };
+
+    let format_input = AvFormatInput::open(input, &error_path, timeout, options)?;
+    let ctx = format_input.ctx;
 
     let mut streams: Vec<MediaStream> = Vec::new();
     let mut dovi_profile: Option<u8> = None;
 
-    for (stream_idx, stream) in context.streams().enumerate() {
-        let params = stream.parameters();
-        let medium = params.medium();
-        let disposition = stream.disposition();
+    // SAFETY: `ctx` is an open, initialized `AVFormatContext` valid for the lifetime of `format_input`.
+    let raw_streams: &[*mut ffmpeg_sys_next::AVStream] = unsafe {
+        let nb = (*ctx).nb_streams as usize;
+        if nb == 0 || (*ctx).streams.is_null() {
+            &[]
+        } else {
+            std::slice::from_raw_parts((*ctx).streams, nb)
+        }
+    };
 
-        let stream_type = match medium {
-            ffmpeg::media::Type::Video => MediaStreamType::Video,
-            ffmpeg::media::Type::Audio => MediaStreamType::Audio,
-            ffmpeg::media::Type::Subtitle => MediaStreamType::Subtitle,
-            ffmpeg::media::Type::Attachment => MediaStreamType::Attachment,
-            ffmpeg::media::Type::Data => MediaStreamType::Data,
+    let attached_pic_flag = ffmpeg_sys_next::AV_DISPOSITION_ATTACHED_PIC as std::ffi::c_int;
+    let default_flag = ffmpeg_sys_next::AV_DISPOSITION_DEFAULT as std::ffi::c_int;
+    let forced_flag = ffmpeg_sys_next::AV_DISPOSITION_FORCED as std::ffi::c_int;
+
+    for (stream_idx, &stream_ptr) in raw_streams.iter().enumerate() {
+        if stream_ptr.is_null() {
+            continue;
+        }
+        // SAFETY: `stream_ptr` is a non-null element of `ctx->streams`.
+        let (codecpar_ptr, disposition, metadata_ptr, avg_rate, r_rate) = unsafe {
+            (
+                (*stream_ptr).codecpar.cast_const(),
+                (*stream_ptr).disposition,
+                (*stream_ptr).metadata.cast_const(),
+                (*stream_ptr).avg_frame_rate,
+                (*stream_ptr).r_frame_rate,
+            )
+        };
+        let Some(codecpar) = (unsafe { codecpar_ptr.as_ref() }) else {
+            continue;
+        };
+
+        let stream_type = match codecpar.codec_type {
+            AVMediaType::AVMEDIA_TYPE_VIDEO => MediaStreamType::Video,
+            AVMediaType::AVMEDIA_TYPE_AUDIO => MediaStreamType::Audio,
+            AVMediaType::AVMEDIA_TYPE_SUBTITLE => MediaStreamType::Subtitle,
+            AVMediaType::AVMEDIA_TYPE_ATTACHMENT => MediaStreamType::Attachment,
+            AVMediaType::AVMEDIA_TYPE_DATA => MediaStreamType::Data,
             _ => MediaStreamType::Unknown,
         };
 
-        if disposition.contains(ffmpeg::format::stream::Disposition::ATTACHED_PIC)
+        if (disposition & attached_pic_flag) != 0
             || matches!(
                 stream_type,
                 MediaStreamType::Data | MediaStreamType::Unknown
@@ -613,47 +901,26 @@ fn probe_sync_with_timeout(
             continue;
         }
 
-        // Codec name from codec ID (static descriptor lookup; does not open a decoder).
-        let codec_name = ffmpeg::codec::decoder::find(params.id())
-            .map(|c| normalize_codec_name(c.name()).to_string());
-
         let mut ms = MediaStream {
             index: stream_idx as i32,
             stream_type: Some(stream_type.clone()),
-            codec: codec_name,
-            // Disposition flags
-            is_default: disposition.contains(ffmpeg::format::stream::Disposition::DEFAULT),
-            is_forced: disposition.contains(ffmpeg::format::stream::Disposition::FORCED),
+            codec: codec_name_for_id(codecpar.codec_id),
+            is_default: (disposition & default_flag) != 0,
+            is_forced: (disposition & forced_flag) != 0,
             ..Default::default()
         };
 
-        // SAFETY: `params.as_ptr()` is borrowed from `stream` and valid for the
-        // duration of this loop iteration; reading `AVCodecParameters` directly
-        // avoids `avcodec_open2()` decoder allocations during probing.
-        let codecpar = unsafe { params.as_ptr().as_ref() };
-
         match stream_type {
             MediaStreamType::Video => {
-                if let Some(codecpar) = codecpar {
-                    populate_video_stream_params(&mut ms, codecpar);
-                }
-
-                // Frame rate
-                let rate = stream.avg_frame_rate();
-                if rate.1 != 0 {
-                    ms.average_frame_rate = Some(rate.0 as f32 / rate.1 as f32);
-                }
-                let rate = stream.rate();
-                if rate.1 != 0 {
-                    ms.real_frame_rate = Some(rate.0 as f32 / rate.1 as f32);
-                }
+                populate_video_stream_params(&mut ms, codecpar);
+                ms.average_frame_rate = rational_frame_rate(avg_rate);
+                ms.real_frame_rate = rational_frame_rate(r_rate);
 
                 // Check FFmpeg coded side data (`AV_PKT_DATA_DOVI_CONF`) first,
                 // falling back to stream metadata tag `dv_profile`.
-                let detected_dv = detect_dovi_profile_from_stream(&stream).or_else(|| {
-                    stream
-                        .metadata()
-                        .get("dv_profile")
+                let detected_dv = detect_dovi_profile_from_codecpar(codecpar_ptr).or_else(|| {
+                    // SAFETY: `metadata_ptr` belongs to `stream_ptr` for this iteration.
+                    unsafe { dict_get_str(metadata_ptr, c"dv_profile") }
                         .and_then(|dv| dv.parse::<u8>().ok())
                 });
                 if let Some(p) = detected_dv {
@@ -662,26 +929,27 @@ fn probe_sync_with_timeout(
                 apply_video_range_classification(&mut ms, detected_dv);
             }
             MediaStreamType::Audio => {
-                if let Some(codecpar) = codecpar {
-                    populate_audio_stream_params(&mut ms, codecpar);
-                }
+                populate_audio_stream_params(&mut ms, codecpar);
             }
             MediaStreamType::Subtitle => {
                 set_embedded_subtitle_delivery(&mut ms);
             }
             MediaStreamType::Attachment => {
-                ms.title = stream.metadata().get("filename").map(String::from);
+                // SAFETY: `metadata_ptr` belongs to `stream_ptr` for this iteration.
+                ms.title = unsafe { dict_get_str(metadata_ptr, c"filename") }.map(String::from);
                 ms.display_title = ms.title.clone();
             }
             _ => {}
         }
 
-        // Metadata tags
-        if let Some(lang) = stream.metadata().get("language") {
-            ms.language = Some(lang.to_string());
-        }
-        if let Some(title) = stream.metadata().get("title") {
-            ms.title = Some(title.to_string());
+        // SAFETY: `metadata_ptr` belongs to `stream_ptr` for this iteration.
+        unsafe {
+            if let Some(lang) = dict_get_str(metadata_ptr, c"language") {
+                ms.language = Some(lang.to_string());
+            }
+            if let Some(title) = dict_get_str(metadata_ptr, c"title") {
+                ms.title = Some(title.to_string());
+            }
         }
 
         streams.push(ms);
@@ -689,7 +957,20 @@ fn probe_sync_with_timeout(
 
     // Duration: ffmpeg AV_TIME_BASE = 1,000,000 (microseconds)
     // Emby ticks = 100 nanoseconds → multiply by 10
-    let duration_us = context.duration();
+    let (duration_us, raw_bit_rate, container) = unsafe {
+        let format_name = if !(*ctx).iformat.is_null() && !(*(*ctx).iformat).name.is_null() {
+            std::ffi::CStr::from_ptr((*(*ctx).iformat).name)
+                .to_str()
+                .unwrap_or("")
+        } else {
+            ""
+        };
+        (
+            (*ctx).duration,
+            (*ctx).bit_rate,
+            format_name.split(',').next().unwrap_or("").to_string(),
+        )
+    };
     let run_time_ticks = (duration_us > 0)
         .then(|| duration_us.checked_mul(10))
         .flatten();
@@ -698,9 +979,9 @@ fn probe_sync_with_timeout(
         // Read byte length directly from the already-opened libavformat
         // AVIOContext so remote STRM probes avoid an extra HTTP HEAD request.
         unsafe {
-            let pb = (*context.as_ptr()).pb;
+            let pb = (*ctx).pb;
             if !pb.is_null() {
-                let s = ffmpeg::ffi::avio_size(pb);
+                let s = ffmpeg_sys_next::avio_size(pb);
                 (s > 0).then_some(s)
             } else {
                 None
@@ -713,20 +994,12 @@ fn probe_sync_with_timeout(
             .and_then(|metadata| i64::try_from(metadata.len()).ok())
     };
 
-    let bitrate = if context.bit_rate() > 0 {
-        i32::try_from(context.bit_rate()).ok()
+    let bitrate = if raw_bit_rate > 0 {
+        i32::try_from(raw_bit_rate).ok()
     } else {
         size.zip(run_time_ticks)
             .and_then(|(s, ticks)| estimate_bitrate_from_size_and_ticks(s, ticks))
     };
-
-    let container = context
-        .format()
-        .name()
-        .split(',')
-        .next()
-        .unwrap_or("")
-        .to_string();
 
     let source_info = MediaSourceInfo {
         id: Some(generate_source_id(input)),
@@ -755,14 +1028,14 @@ fn probe_sync_with_timeout(
 
 /// Read `AVDOVIDecoderConfigurationRecord.dv_profile` (byte offset 2) from
 /// FFmpeg's `AVCodecParameters::coded_side_data` (`AV_PKT_DATA_DOVI_CONF`).
-fn detect_dovi_profile_from_stream(stream: &ffmpeg_next::Stream<'_>) -> Option<u8> {
-    let params = stream.parameters();
-    // SAFETY: `params.as_ptr()` is owned by `stream` for the lifetime of this
-    // borrow. We bounds-check `nb_coded_side_data`, pointer nullability, and
-    // side-data byte length (`>= 3` for `dv_version_major`, `dv_version_minor`,
-    // `dv_profile`) before reading byte 2.
+fn detect_dovi_profile_from_codecpar(
+    codecpar: *const ffmpeg_sys_next::AVCodecParameters,
+) -> Option<u8> {
+    // SAFETY: Caller passes a valid `AVCodecParameters` pointer (or null). We
+    // bounds-check `nb_coded_side_data`, pointer nullability, and side-data byte
+    // length (`>= 3` for `dv_version_major`, `dv_version_minor`, `dv_profile`)
+    // before reading byte 2.
     unsafe {
-        let codecpar = params.as_ptr();
         if codecpar.is_null() {
             return None;
         }
@@ -773,7 +1046,7 @@ fn detect_dovi_profile_from_stream(stream: &ffmpeg_next::Stream<'_>) -> Option<u
         }
         let entries = std::slice::from_raw_parts(side_data, count as usize);
         for entry in entries {
-            if entry.type_ == ffmpeg_next::ffi::AVPacketSideDataType::AV_PKT_DATA_DOVI_CONF
+            if entry.type_ == ffmpeg_sys_next::AVPacketSideDataType::AV_PKT_DATA_DOVI_CONF
                 && !entry.data.is_null()
                 && entry.size >= 3
             {
@@ -1422,11 +1695,53 @@ fn json_as_f64(value: &Value) -> Option<f64> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ffmpeg_next::codec::profile::{AAC, Profile};
+
+    struct OwnedCodecParameters(*mut ffmpeg_sys_next::AVCodecParameters);
+
+    impl OwnedCodecParameters {
+        fn new() -> Self {
+            // SAFETY: `avcodec_parameters_alloc` returns a zero/default-initialized struct or NULL.
+            let ptr = unsafe { ffmpeg_sys_next::avcodec_parameters_alloc() };
+            assert!(!ptr.is_null(), "avcodec_parameters_alloc returned null");
+            Self(ptr)
+        }
+
+        fn as_ptr(&self) -> *const ffmpeg_sys_next::AVCodecParameters {
+            self.0
+        }
+
+        fn as_mut_ptr(&mut self) -> *mut ffmpeg_sys_next::AVCodecParameters {
+            self.0
+        }
+    }
+
+    impl Drop for OwnedCodecParameters {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: `self.0` was allocated by `avcodec_parameters_alloc`.
+                unsafe {
+                    ffmpeg_sys_next::avcodec_parameters_free(&mut self.0);
+                }
+            }
+        }
+    }
 
     #[test]
     fn preserves_aac_lc_profile_and_positive_video_levels() {
-        assert_eq!(audio_profile_name(Profile::AAC(AAC::Low)), Some("LC"));
+        assert_eq!(
+            audio_profile_name(
+                ffmpeg_sys_next::AVCodecID::AV_CODEC_ID_AAC,
+                AV_PROFILE_AAC_LOW
+            ),
+            Some("LC")
+        );
+        assert_eq!(
+            audio_profile_name(
+                ffmpeg_sys_next::AVCodecID::AV_CODEC_ID_DTS,
+                AV_PROFILE_DTS_HD_MA_X
+            ),
+            Some("DTS:X")
+        );
         assert_eq!(codec_level(41), Some(41.0));
         assert_eq!(codec_level(0), None);
     }
@@ -1964,18 +2279,17 @@ mod tests {
 
     #[test]
     fn extracts_video_stream_params_directly_from_codecpar() {
-        use ffmpeg_next::codec::profile::{H264, HEVC};
-        use ffmpeg_next::ffi;
+        use ffmpeg_sys_next as ffi;
 
         // 1. 8-bit SDR H.264 High @ L4.1
-        let mut h264 = ffmpeg_next::codec::Parameters::new();
+        let mut h264 = OwnedCodecParameters::new();
         unsafe {
             let p = h264.as_mut_ptr();
             (*p).codec_type = ffi::AVMediaType::AVMEDIA_TYPE_VIDEO;
             (*p).codec_id = ffi::AVCodecID::AV_CODEC_ID_H264;
             (*p).width = 1920;
             (*p).height = 1080;
-            (*p).profile = std::ffi::c_int::from(Profile::H264(H264::High));
+            (*p).profile = AV_PROFILE_H264_HIGH;
             (*p).level = 41;
             (*p).format = ffi::AVPixelFormat::AV_PIX_FMT_YUV420P as std::ffi::c_int;
             (*p).color_trc = ffi::AVColorTransferCharacteristic::AVCOL_TRC_BT709;
@@ -1996,14 +2310,14 @@ mod tests {
         assert_eq!(ms.color_range.as_deref(), Some("tv"));
 
         // 2. 10-bit HDR10 HEVC Main 10 @ L5.1
-        let mut hevc = ffmpeg_next::codec::Parameters::new();
+        let mut hevc = OwnedCodecParameters::new();
         unsafe {
             let p = hevc.as_mut_ptr();
             (*p).codec_type = ffi::AVMediaType::AVMEDIA_TYPE_VIDEO;
             (*p).codec_id = ffi::AVCodecID::AV_CODEC_ID_HEVC;
             (*p).width = 3840;
             (*p).height = 2160;
-            (*p).profile = std::ffi::c_int::from(Profile::HEVC(HEVC::Main10));
+            (*p).profile = AV_PROFILE_HEVC_MAIN_10;
             (*p).level = 153;
             (*p).format = ffi::AVPixelFormat::AV_PIX_FMT_YUV420P10LE as std::ffi::c_int;
             (*p).color_trc = ffi::AVColorTransferCharacteristic::AVCOL_TRC_SMPTE2084;
@@ -2031,7 +2345,7 @@ mod tests {
         );
 
         // 3. Unspecified dimensions/colors, unknown pixel format, and bits_per_raw_sample fallback
-        let mut unknown = ffmpeg_next::codec::Parameters::new();
+        let mut unknown = OwnedCodecParameters::new();
         unsafe {
             let p = unknown.as_mut_ptr();
             (*p).width = 0;
@@ -2056,20 +2370,37 @@ mod tests {
         assert_eq!(unknown_ms.color_range, None);
         assert_eq!(pixel_format_bit_depth(-1), None);
         assert_eq!(pixel_format_bit_depth(999_999), None);
+
+        // 4. Dolby Vision configuration record side data on AVCodecParameters
+        let mut dovi_record = [1_u8, 0, 8, 6];
+        let mut side_data_entry = ffi::AVPacketSideData {
+            data: dovi_record.as_mut_ptr(),
+            size: dovi_record.len(),
+            type_: ffi::AVPacketSideDataType::AV_PKT_DATA_DOVI_CONF,
+        };
+        let mut dovi_params = OwnedCodecParameters::new();
+        unsafe {
+            let p = dovi_params.as_mut_ptr();
+            (*p).coded_side_data = &mut side_data_entry;
+            (*p).nb_coded_side_data = 1;
+            let detected = detect_dovi_profile_from_codecpar(p);
+            (*p).coded_side_data = std::ptr::null_mut();
+            (*p).nb_coded_side_data = 0;
+            assert_eq!(detected, Some(8));
+        }
     }
 
     #[test]
     fn extracts_audio_stream_params_directly_from_codecpar() {
-        use ffmpeg_next::codec::profile::DTS;
-        use ffmpeg_next::ffi;
+        use ffmpeg_sys_next as ffi;
 
         // 1. AAC LC stereo 48 kHz
-        let mut aac = ffmpeg_next::codec::Parameters::new();
+        let mut aac = OwnedCodecParameters::new();
         unsafe {
             let p = aac.as_mut_ptr();
             (*p).codec_type = ffi::AVMediaType::AVMEDIA_TYPE_AUDIO;
             (*p).codec_id = ffi::AVCodecID::AV_CODEC_ID_AAC;
-            (*p).profile = std::ffi::c_int::from(Profile::AAC(AAC::Low));
+            (*p).profile = AV_PROFILE_AAC_LOW;
             (*p).ch_layout.nb_channels = 2;
             (*p).sample_rate = 48_000;
             (*p).bits_per_raw_sample = 0;
@@ -2083,12 +2414,12 @@ mod tests {
         assert_eq!(aac_ms.bit_depth, None);
 
         // 2. DTS-HD MA 5.1 preserves profile-derived 24-bit depth
-        let mut dts = ffmpeg_next::codec::Parameters::new();
+        let mut dts = OwnedCodecParameters::new();
         unsafe {
             let p = dts.as_mut_ptr();
             (*p).codec_type = ffi::AVMediaType::AVMEDIA_TYPE_AUDIO;
             (*p).codec_id = ffi::AVCodecID::AV_CODEC_ID_DTS;
-            (*p).profile = std::ffi::c_int::from(Profile::DTS(DTS::HD_MA));
+            (*p).profile = AV_PROFILE_DTS_HD_MA;
             (*p).ch_layout.nb_channels = 6;
             (*p).sample_rate = 48_000;
             (*p).bits_per_raw_sample = 0;
@@ -2102,7 +2433,7 @@ mod tests {
         assert_eq!(dts_ms.bit_depth, Some(24));
 
         // 3. Lossless FLAC 7.1 96 kHz 24-bit uses bits_per_raw_sample fallback
-        let mut flac = ffmpeg_next::codec::Parameters::new();
+        let mut flac = OwnedCodecParameters::new();
         unsafe {
             let p = flac.as_mut_ptr();
             (*p).codec_type = ffi::AVMediaType::AVMEDIA_TYPE_AUDIO;
@@ -2120,7 +2451,7 @@ mod tests {
         assert_eq!(flac_ms.bit_depth, Some(24));
 
         // 4. Zero/unknown channel count and sample rate yield None
-        let empty = ffmpeg_next::codec::Parameters::new();
+        let empty = OwnedCodecParameters::new();
         let mut empty_ms = MediaStream::default();
         populate_audio_stream_params(&mut empty_ms, unsafe { &*empty.as_ptr() });
         assert_eq!(empty_ms.channels, None);

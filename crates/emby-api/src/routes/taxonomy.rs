@@ -256,27 +256,22 @@ async fn taxonomy_values_for_query(
     // applied. This mirrors the existing cached People taxonomy path.
     let cache_key = format!("taxonomy-values:{cache_kind}:{scope}");
     let value = state
-        .get_or_compute_user_media_read_json(
-            policy_user_id,
-            &cache_key,
-            Duration::from_secs(30),
-            || async {
-                let values = emby_db::repo::taxonomy::list_values(
-                    &state.db,
-                    kind,
-                    &video_item_types(),
-                    &resolved.access.visible_library_ids,
-                    resolved.include_types.as_deref(),
-                    resolved.parent_id,
-                    recursive,
-                    resolved.access.parental_rating_limit,
-                    resolved.access.policy_tags(),
-                    resolved.access.policy_inclusive(),
-                )
-                .await?;
-                Ok(json!({ "Items": values }))
-            },
-        )
+        .get_or_compute_media_read_json(&cache_key, Duration::from_secs(30), || async {
+            let values = emby_db::repo::taxonomy::list_values(
+                &state.db,
+                kind,
+                &video_item_types(),
+                &resolved.access.visible_library_ids,
+                resolved.include_types.as_deref(),
+                resolved.parent_id,
+                recursive,
+                resolved.access.parental_rating_limit,
+                resolved.access.policy_tags(),
+                resolved.access.policy_inclusive(),
+            )
+            .await?;
+            Ok(json!({ "Items": values }))
+        })
         .await?;
     Ok(value
         .get("Items")
@@ -655,10 +650,8 @@ fn json_string_items(value: &Value) -> Vec<String> {
         .unwrap_or_default()
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn cached_fast_person_taxonomy_page(
     state: &ApiState,
-    user_id: Uuid,
     scope: &str,
     visible_library_ids: &[i64],
     descending: bool,
@@ -669,22 +662,17 @@ async fn cached_fast_person_taxonomy_page(
     let page_cache_key =
         format!("person-taxonomy-page:{scope}:desc={descending}:start={start}:limit={limit}");
     let page_value = state
-        .get_or_compute_user_media_read_json(
-            user_id,
-            &page_cache_key,
-            PERSON_TAXONOMY_CACHE_TTL,
-            || async {
-                let items = emby_db::repo::taxonomy::list_person_page_fast(
-                    &state.db,
-                    visible_library_ids,
-                    descending,
-                    start,
-                    limit,
-                )
-                .await?;
-                Ok(json!({ "Items": items }))
-            },
-        )
+        .get_or_compute_media_read_json(&page_cache_key, PERSON_TAXONOMY_CACHE_TTL, || async {
+            let items = emby_db::repo::taxonomy::list_person_page_fast(
+                &state.db,
+                visible_library_ids,
+                descending,
+                start,
+                limit,
+            )
+            .await?;
+            Ok(json!({ "Items": items }))
+        })
         .await?;
     let items = json_string_items(&page_value);
     let total = if !include_total {
@@ -696,19 +684,14 @@ async fn cached_fast_person_taxonomy_page(
     } else {
         let total_cache_key = format!("person-taxonomy-total:{scope}");
         let total_value = state
-            .get_or_compute_user_media_read_json(
-                user_id,
-                &total_cache_key,
-                PERSON_TAXONOMY_CACHE_TTL,
-                || async {
-                    let total = emby_db::repo::taxonomy::count_person_taxonomy_fast(
-                        &state.db,
-                        visible_library_ids,
-                    )
-                    .await?;
-                    Ok(json!({ "TotalRecordCount": total }))
-                },
-            )
+            .get_or_compute_media_read_json(&total_cache_key, PERSON_TAXONOMY_CACHE_TTL, || async {
+                let total = emby_db::repo::taxonomy::count_person_taxonomy_fast(
+                    &state.db,
+                    visible_library_ids,
+                )
+                .await?;
+                Ok(json!({ "TotalRecordCount": total }))
+            })
             .await?;
         total_value
             .get("TotalRecordCount")
@@ -795,7 +778,6 @@ async fn person_taxonomy_page_for_query(
     ) {
         return cached_fast_person_taxonomy_page(
             state,
-            user_id,
             &scope,
             &resolved.access.visible_library_ids,
             descending,
@@ -813,36 +795,31 @@ async fn person_taxonomy_page_for_query(
     // cold shared-cache miss so concurrent browse clients do not all execute
     // the same DISTINCT/materialized taxonomy query.
     let value = state
-        .get_or_compute_user_media_read_json(
-            user_id,
-            &cache_key,
-            PERSON_TAXONOMY_CACHE_TTL,
-            || async {
-                let rows = emby_db::repo::taxonomy::list_person_page(
-                    &state.db,
-                    &video_types,
-                    &resolved.access.visible_library_ids,
-                    resolved.include_types.as_deref(),
-                    resolved.parent_id,
-                    recursive,
-                    resolved.access.parental_rating_limit,
-                    resolved.access.policy_tags(),
-                    resolved.access.policy_inclusive(),
-                    search.as_deref(),
-                    enable_chinese_search,
-                    descending,
-                    start,
-                    limit,
-                )
-                .await?;
-                let total = rows.first().map(|(_, total)| *total as usize).unwrap_or(0);
-                let items: Vec<String> = rows.into_iter().filter_map(|(name, _)| name).collect();
-                Ok(json!({
-                    "Items": items,
-                    "TotalRecordCount": total,
-                }))
-            },
-        )
+        .get_or_compute_media_read_json(&cache_key, PERSON_TAXONOMY_CACHE_TTL, || async {
+            let rows = emby_db::repo::taxonomy::list_person_page(
+                &state.db,
+                &video_types,
+                &resolved.access.visible_library_ids,
+                resolved.include_types.as_deref(),
+                resolved.parent_id,
+                recursive,
+                resolved.access.parental_rating_limit,
+                resolved.access.policy_tags(),
+                resolved.access.policy_inclusive(),
+                search.as_deref(),
+                enable_chinese_search,
+                descending,
+                start,
+                limit,
+            )
+            .await?;
+            let total = rows.first().map(|(_, total)| *total as usize).unwrap_or(0);
+            let items: Vec<String> = rows.into_iter().filter_map(|(name, _)| name).collect();
+            Ok(json!({
+                "Items": items,
+                "TotalRecordCount": total,
+            }))
+        })
         .await?;
     let items = json_string_items(&value);
     let total = if include_total {
@@ -1267,13 +1244,18 @@ async fn serve_genre_image(
         }
         .into_response();
     }
+    let image_type = emby_app::image_store::canonical_image_type(image_type);
     let taxonomy_query = TaxonomyQuery::default();
     let genre = match ensure_visible_genre(state, auth, name, &taxonomy_query).await {
         Ok(genre) => genre,
         Err(error) => return error.into_response(),
     };
     let row = match emby_db::repo::images::get_owner_image(
-        &state.db, "Genre", genre.id, image_type, index,
+        &state.db,
+        "Genre",
+        genre.id,
+        &image_type,
+        index,
     )
     .await
     {
@@ -1281,7 +1263,7 @@ async fn serve_genre_image(
         Err(error) => return error.into_response(),
     };
     let Some(img) = row else {
-        return missing_genre_image_response(name, image_type, include_body);
+        return missing_genre_image_response(name, &image_type, include_body);
     };
     if let StoredImageOutcome::Served(response) =
         serve_stored_image_row(state, auth.user_id, &img, &q, request_headers, include_body).await
@@ -1307,7 +1289,7 @@ async fn serve_genre_image(
             );
         }
     }
-    missing_genre_image_response(name, image_type, include_body)
+    missing_genre_image_response(name, &image_type, include_body)
 }
 
 fn known_image_type(image_type: &str) -> bool {

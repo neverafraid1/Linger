@@ -684,7 +684,7 @@ async fn main() {
     let mount_protection = Arc::new(std::sync::Mutex::new(
         mount_guard::MountProtectionState::with_settings_loaded(settings_loaded),
     ));
-    let deleted_media_handle = start_fs_watcher(
+    let (deleted_media_handle, scan_dispatcher_handle) = start_fs_watcher(
         fs_event_rx,
         library_scan_rx,
         app_state.clone(),
@@ -762,6 +762,7 @@ async fn main() {
     let flush_handles = [
         ("metadata_scrape_resume_worker", scrape_resume),
         ("deleted_media_refresher", deleted_media_handle),
+        ("library_scan_dispatcher", scan_dispatcher_handle),
         ("activity_updater", activity_handle),
         ("playback_progress_updater", progress_handle),
         ("webhook_dispatcher", webhook_handle),
@@ -937,11 +938,12 @@ async fn drain_jobs_and_flush_workers(
     let flush_budget =
         WORKER_SHUTDOWN_FLUSH_TIMEOUT - started.elapsed().min(ACTIVE_JOB_SHUTDOWN_TIMEOUT);
     let flush_workers = async {
-        for (worker, handle) in flush_handles {
+        let tasks = flush_handles.into_iter().map(|(worker, handle)| async move {
             if let Err(error) = handle.await {
                 warn!(worker, %error, "Background worker ended with error during shutdown flush");
             }
-        }
+        });
+        futures_util::future::join_all(tasks).await;
     };
     if tokio::time::timeout(flush_budget, flush_workers)
         .await

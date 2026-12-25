@@ -18,12 +18,15 @@ pub fn require_admin(auth: &AuthenticatedUser) -> AppResult<()> {
     Ok(())
 }
 
-fn parse_forwarded_ip_list<'a>(candidates: impl IntoIterator<Item = &'a str>) -> Option<IpAddr> {
+fn parse_forwarded_ip_list<'a>(
+    candidates: impl IntoIterator<Item = &'a str>,
+    local_networks: &[String],
+) -> Option<IpAddr> {
     let parsed: Vec<IpAddr> = candidates
         .into_iter()
         .filter_map(parse_forwarded_ip_token)
         .collect();
-    select_client_ip_from_chain(&parsed)
+    select_client_ip_from_chain(&parsed, local_networks)
 }
 
 fn parse_forwarded_ip_token(value: &str) -> Option<IpAddr> {
@@ -43,18 +46,18 @@ fn parse_forwarded_ip_token(value: &str) -> Option<IpAddr> {
     host.parse::<IpAddr>().ok()
 }
 
-fn select_client_ip_from_chain(chain: &[IpAddr]) -> Option<IpAddr> {
+fn select_client_ip_from_chain(chain: &[IpAddr], local_networks: &[String]) -> Option<IpAddr> {
     // Standard reverse proxies (Nginx `$proxy_add_x_forwarded_for`, Caddy,
     // Traefik, HAProxy) append each peer IP on the right. Walk right-to-left
-    // skipping local/private proxy hops so a client-spoofed leftmost address
-    // (e.g. `127.0.0.1, 203.0.113.55`) cannot masquerade as LAN. When every
-    // hop is local (a LAN client behind local proxies), preserve the leftmost
-    // client address.
+    // skipping local/private/CGNAT and configured `local_networks` proxy hops
+    // so a client-spoofed leftmost address (e.g. `127.0.0.1, 203.0.113.55`)
+    // cannot masquerade as LAN. When every hop is local (a LAN client behind
+    // local proxies), preserve the leftmost client address.
     chain
         .iter()
         .rev()
         .copied()
-        .find(|ip| !is_local_network_address(ip.to_canonical()))
+        .find(|ip| !is_in_local_network(Some(*ip), local_networks))
         .or_else(|| chain.first().copied())
 }
 
@@ -64,14 +67,33 @@ pub(crate) fn resolve_client_ip(
     peer_ip: Option<IpAddr>,
     is_behind_proxy: bool,
 ) -> Option<IpAddr> {
+    resolve_client_ip_with_networks(headers, peer_ip, is_behind_proxy, &[])
+}
+
+/// Resolves the client IP while refusing forwarded headers from untrusted WAN
+/// peers (`peer_ip` must be `None` for in-process callers or match built-in
+/// loopback/LAN/CGNAT or configured `local_networks`).
+pub(crate) fn resolve_client_ip_with_networks(
+    headers: &HeaderMap,
+    peer_ip: Option<IpAddr>,
+    is_behind_proxy: bool,
+    local_networks: &[String],
+) -> Option<IpAddr> {
     if is_behind_proxy {
+        let peer_is_trusted_proxy = match peer_ip {
+            None => true,
+            Some(peer) => is_in_local_network(Some(peer), local_networks),
+        };
+        if !peer_is_trusted_proxy {
+            return peer_ip;
+        }
         for header_name in ["X-Forwarded-For", "X-Real-IP", "X-Client-IP"] {
             let candidates = headers
                 .get_all(header_name)
                 .iter()
                 .filter_map(|value| value.to_str().ok())
                 .flat_map(|value| value.split(','));
-            if let Some(ip) = parse_forwarded_ip_list(candidates) {
+            if let Some(ip) = parse_forwarded_ip_list(candidates, local_networks) {
                 return Some(ip);
             }
         }
@@ -87,7 +109,7 @@ pub(crate) fn resolve_client_ip(
                     .then(|| parse_forwarded_ip_token(value))?
             })
             .collect();
-        if let Some(ip) = select_client_ip_from_chain(&forwarded_ips) {
+        if let Some(ip) = select_client_ip_from_chain(&forwarded_ips, local_networks) {
             return Some(ip);
         }
     }
@@ -133,11 +155,11 @@ pub(crate) async fn resolve_request_ip_string(
     headers: &HeaderMap,
     peer_ip: Option<IpAddr>,
 ) -> Option<String> {
-    let is_behind_proxy = client_network_settings_for_app_state(state)
+    let (is_behind_proxy, local_networks) = client_network_settings_for_app_state(state)
         .await
-        .map(|(behind, _)| behind)
-        .unwrap_or(false);
-    resolve_client_ip(headers, peer_ip, is_behind_proxy).map(|ip| ip.to_canonical().to_string())
+        .unwrap_or((false, Vec::new()));
+    resolve_client_ip_with_networks(headers, peer_ip, is_behind_proxy, &local_networks)
+        .map(|ip| ip.to_canonical().to_string())
 }
 
 pub(crate) async fn resolve_client_network(
@@ -161,7 +183,8 @@ pub(crate) async fn resolve_client_network_checked(
 ) -> AppResult<(Option<IpAddr>, bool)> {
     let (is_behind_proxy, local_networks) = client_network_settings(state).await?;
     let client_ip =
-        resolve_client_ip(headers, peer_ip, is_behind_proxy).map(|ip| ip.to_canonical());
+        resolve_client_ip_with_networks(headers, peer_ip, is_behind_proxy, &local_networks)
+            .map(|ip| ip.to_canonical());
     Ok((client_ip, is_in_local_network(client_ip, &local_networks)))
 }
 
@@ -198,9 +221,16 @@ fn matches_local_networks(
     })
 }
 
+fn is_cgnat_ipv4(ip: std::net::Ipv4Addr) -> bool {
+    let octets = ip.octets();
+    octets[0] == 100 && (octets[1] & 0b1100_0000) == 64
+}
+
 fn is_local_network_address(ip: IpAddr) -> bool {
     match ip {
-        IpAddr::V4(ip) => ip.is_private() || ip.is_loopback() || ip.is_link_local(),
+        IpAddr::V4(ip) => {
+            ip.is_private() || ip.is_loopback() || ip.is_link_local() || is_cgnat_ipv4(ip)
+        }
         IpAddr::V6(ip) => ip.is_loopback() || ip.is_unique_local() || ip.is_unicast_link_local(),
     }
 }
@@ -531,6 +561,56 @@ mod tests {
         auth.is_admin = true;
         require_admin(&auth)?;
         assert_eq!(authorized_item_path_user_id(&auth, &path)?, other);
+        Ok(())
+    }
+
+    #[test]
+    fn cgnat_and_trusted_proxy_networks_control_forwarded_header_trust()
+    -> Result<(), AddrParseError> {
+        // RFC 6598 CGNAT (100.64.0.0/10, e.g. Tailscale / Carrier NAT) is local.
+        assert!(is_in_local_network(Some("100.64.0.1".parse()?), &[]));
+        assert!(is_in_local_network(Some("100.127.255.254".parse()?), &[]));
+        assert!(is_in_local_network(
+            Some("::ffff:100.100.42.9".parse()?),
+            &[]
+        ));
+        assert!(!is_in_local_network(Some("100.63.255.255".parse()?), &[]));
+        assert!(!is_in_local_network(Some("100.128.0.0".parse()?), &[]));
+
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "x-forwarded-for",
+            HeaderValue::from_static("127.0.0.1, 198.51.100.44, 203.0.113.5"),
+        );
+
+        // Untrusted WAN socket peer must NOT spoof X-Forwarded-For even when IsBehindProxy=true.
+        let untrusted_wan_peer = Some("198.51.100.99".parse()?);
+        assert_eq!(
+            resolve_client_ip_with_networks(&headers, untrusted_wan_peer, true, &[]),
+            untrusted_wan_peer
+        );
+
+        // In-process callers (`peer_ip == None`) and Tailscale/CGNAT peers remain trusted proxies.
+        assert_eq!(
+            resolve_client_ip_with_networks(&headers, None, true, &[]),
+            Some("203.0.113.5".parse()?)
+        );
+        assert_eq!(
+            resolve_client_ip_with_networks(&headers, Some("100.64.0.2".parse()?), true, &[]),
+            Some("203.0.113.5".parse()?)
+        );
+
+        // Configured `local_networks` both authorize proxy peers and skip right-hand proxy hops.
+        let trusted_proxy_nets = vec!["203.0.113.0/24".to_string()];
+        assert_eq!(
+            resolve_client_ip_with_networks(
+                &headers,
+                Some("203.0.113.10".parse()?),
+                true,
+                &trusted_proxy_nets,
+            ),
+            Some("198.51.100.44".parse()?)
+        );
         Ok(())
     }
 }

@@ -4,7 +4,124 @@ use crate::routes::users::{parse_user_uuid, require_user_scope};
 use crate::state::{PlaybackRuntimeSnapshot, PlaybackTarget};
 use axum::routing::MethodRouter;
 use chrono::{DateTime, Utc};
+use dashmap::DashMap;
 use emby_core::playback_reporting::PlaybackReportingEvent;
+use std::sync::{Arc, LazyLock, Weak};
+
+const REPORTED_HEARTBEAT_CACHE_LIMIT: usize = 16_384;
+
+#[derive(Clone)]
+struct ReportedHeartbeatState {
+    owner: Weak<emby_media::transcode::TranscodeManager>,
+    item_id: i64,
+    play_session_id: Option<String>,
+    last_paused: Option<bool>,
+    last_play_method: Option<String>,
+}
+
+static REPORTED_HEARTBEAT_STATES: LazyLock<DashMap<(usize, String), ReportedHeartbeatState>> =
+    LazyLock::new(DashMap::new);
+
+fn heartbeat_state_key(state: &ApiState, session_id: &str) -> (usize, String) {
+    (
+        Arc::as_ptr(&state.transcode_manager) as usize,
+        session_id.to_owned(),
+    )
+}
+
+fn prune_reported_heartbeat_states_if_needed() {
+    if REPORTED_HEARTBEAT_STATES.len() >= REPORTED_HEARTBEAT_CACHE_LIMIT {
+        REPORTED_HEARTBEAT_STATES.retain(|_, entry| entry.owner.strong_count() > 0);
+        if REPORTED_HEARTBEAT_STATES.len() >= REPORTED_HEARTBEAT_CACHE_LIMIT {
+            REPORTED_HEARTBEAT_STATES.clear();
+        }
+    }
+}
+
+fn record_initial_heartbeat_state(
+    state: &ApiState,
+    session_id: &str,
+    item_id: i64,
+    play_session_id: Option<&str>,
+    is_paused: Option<bool>,
+    play_method: Option<&str>,
+) {
+    prune_reported_heartbeat_states_if_needed();
+    REPORTED_HEARTBEAT_STATES.insert(
+        heartbeat_state_key(state, session_id),
+        ReportedHeartbeatState {
+            owner: Arc::downgrade(&state.transcode_manager),
+            item_id,
+            play_session_id: play_session_id.map(str::to_owned),
+            last_paused: Some(is_paused.unwrap_or(false)),
+            last_play_method: play_method.map(str::to_owned),
+        },
+    );
+}
+
+fn clear_reported_heartbeat_state(state: &ApiState, session_id: &str) {
+    REPORTED_HEARTBEAT_STATES.remove(&heartbeat_state_key(state, session_id));
+}
+
+fn compute_heartbeat_deltas(
+    last_paused: &mut Option<bool>,
+    last_play_method: &mut Option<String>,
+    current_paused: Option<bool>,
+    current_play_method: Option<String>,
+) -> (Option<bool>, Option<String>) {
+    let delta_paused = match current_paused {
+        Some(paused) if *last_paused != Some(paused) => {
+            *last_paused = Some(paused);
+            Some(paused)
+        }
+        _ => None,
+    };
+    let delta_method = match current_play_method {
+        Some(method) if last_play_method.as_deref() != Some(method.as_str()) => {
+            *last_play_method = Some(method.clone());
+            Some(method)
+        }
+        _ => None,
+    };
+    (delta_paused, delta_method)
+}
+
+fn next_progress_heartbeat_deltas(
+    state: &ApiState,
+    session_id: &str,
+    item_id: i64,
+    play_session_id: Option<&str>,
+    current_paused: Option<bool>,
+    current_play_method: Option<String>,
+) -> (Option<bool>, Option<String>) {
+    let key = heartbeat_state_key(state, session_id);
+    if let Some(mut entry) = REPORTED_HEARTBEAT_STATES.get_mut(&key)
+        && entry.owner.strong_count() > 0
+        && entry.item_id == item_id
+        && entry.play_session_id.as_deref() == play_session_id
+    {
+        let entry = entry.value_mut();
+        return compute_heartbeat_deltas(
+            &mut entry.last_paused,
+            &mut entry.last_play_method,
+            current_paused,
+            current_play_method,
+        );
+    }
+
+    prune_reported_heartbeat_states_if_needed();
+    REPORTED_HEARTBEAT_STATES.insert(
+        key,
+        ReportedHeartbeatState {
+            owner: Arc::downgrade(&state.transcode_manager),
+            item_id,
+            play_session_id: play_session_id.map(str::to_owned),
+            last_paused: Some(current_paused.unwrap_or(false)),
+            last_play_method: current_play_method.clone(),
+        },
+    );
+    (current_paused, current_play_method)
+}
 
 async fn extract_request_ip(
     state: &ApiState,
@@ -263,6 +380,15 @@ async fn apply_playback_started(
                 run_time_ticks: item_runtime,
                 played_to_completion: false,
             });
+        let reported_paused = effective_is_paused(report);
+        record_initial_heartbeat_state(
+            state,
+            &auth.session_id,
+            resolved_item_id,
+            report.play_session_id.as_deref(),
+            reported_paused,
+            play_method.as_deref(),
+        );
         state
             .inner
             .emit_playback_reporting(PlaybackReportingEvent::Start {
@@ -272,7 +398,7 @@ async fn apply_playback_started(
                 item_id: resolved_item_id,
                 play_session_id: report.play_session_id.clone(),
                 play_method,
-                is_paused: effective_is_paused(report),
+                is_paused: reported_paused,
                 client_name: auth.client_name.clone(),
                 device_id: auth.device_id.clone(),
                 device_name: client.device_name,
@@ -283,6 +409,7 @@ async fn apply_playback_started(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn emit_progress_runtime_and_events(
     state: &ApiState,
     auth: &AuthenticatedUser,
@@ -290,21 +417,48 @@ async fn emit_progress_runtime_and_events(
     report: &PlaybackProgressInfo,
     client: PlaybackClient,
     occurred_at: DateTime<Utc>,
+    starting: bool,
+    track_changed: bool,
 ) -> AppResult<()> {
     let playback_user = runtime.playback_user();
     let item_id = runtime.resolved_item_id;
+    let prev_caps = state.cached_session_capabilities(&auth.session_id);
     let pause_transition =
         update_playback_runtime_state(state, &auth.session_id, report, false).await?;
+    let caps_or_queue_changed = match (
+        prev_caps,
+        state.cached_session_capabilities(&auth.session_id),
+    ) {
+        (Some(before), Some(after)) => before != after,
+        (None, Some(_)) => true,
+        _ => {
+            play_queue_from_report(report, false).is_some()
+                || report
+                    .playlist_item_id
+                    .as_deref()
+                    .is_some_and(|id| !id.is_empty())
+        }
+    };
     // Always emit a PlaybackReporting progress heartbeat (independent of
     // pause transitions or scrobble state) so continuous uninterrupted playback
-    // stays fresh past the 2-minute staleness threshold.
+    // stays fresh past the 2-minute staleness threshold. Unchanged `(is_paused,
+    // play_method)` values are sent as `None` so `PlaybackReportingQueue` can
+    // coalesce trailing plain heartbeats in O(1).
     if let Some(user_id) = playback_user {
-        let play_method = resolve_reporting_play_method(
+        let resolved_play_method = resolve_reporting_play_method(
             state,
             report.play_method.as_ref(),
             report.play_session_id.as_deref(),
             &auth.device_id,
             Some(item_id),
+        );
+        let (delta_paused, delta_play_method) = next_progress_heartbeat_deltas(
+            state,
+            &auth.session_id,
+            item_id,
+            report.play_session_id.as_deref(),
+            effective_is_paused(report),
+            resolved_play_method,
         );
         state
             .inner
@@ -315,8 +469,8 @@ async fn emit_progress_runtime_and_events(
                 item_id: Some(item_id),
                 first_occurred_at: occurred_at,
                 play_session_id: report.play_session_id.clone(),
-                play_method,
-                is_paused: effective_is_paused(report),
+                play_method: delta_play_method,
+                is_paused: delta_paused,
                 client_name: auth.client_name.clone(),
                 device_id: auth.device_id.clone(),
                 device_name: client.device_name,
@@ -365,7 +519,9 @@ async fn emit_progress_runtime_and_events(
                 });
         }
     }
-    state.invalidate_active_sessions_snapshot();
+    if starting || pause_transition.is_some() || track_changed || caps_or_queue_changed {
+        state.invalidate_active_sessions_snapshot();
+    }
     Ok(())
 }
 
@@ -427,6 +583,7 @@ async fn apply_playback_stopped(
     // No fallible persistence remains. A retry before this point still sees
     // the same item, version, position and completion flag.
     state.finish_playback_runtime(&auth.session_id, item_id, runtime.play_session_id.clone());
+    clear_reported_heartbeat_state(state, &auth.session_id);
     state.invalidate_active_sessions_snapshot();
     if let Some(play_session_id) = runtime.play_session_id.as_deref() {
         state
@@ -691,12 +848,25 @@ async fn handle_playback_report(
                 starting,
             )
             .await?;
+            let prev_audio = runtime.last_audio_stream_index;
+            let prev_subtitle = runtime.last_subtitle_stream_index;
             if let Some(user_id) = runtime.playback_user() {
                 maybe_remember_track_selections(state, user_id, &mut runtime, &report).await;
             }
+            let track_changed = runtime.last_audio_stream_index != prev_audio
+                || runtime.last_subtitle_stream_index != prev_subtitle;
             state.cache_playback_runtime(&auth.session_id, runtime.clone());
-            emit_progress_runtime_and_events(state, auth, &runtime, &report, client, occurred_at)
-                .await?;
+            emit_progress_runtime_and_events(
+                state,
+                auth,
+                &runtime,
+                &report,
+                client,
+                occurred_at,
+                starting,
+                track_changed,
+            )
+            .await?;
         }
         PlaybackReportKind::Stop => {
             apply_playback_stopped(state, auth, runtime, &report, occurred_at).await?;
@@ -755,6 +925,44 @@ pub(super) async fn report_playback_stopped(
     .await
 }
 
+fn sync_snapshot_played_state(
+    snapshot: &mut PlaybackRuntimeSnapshot,
+    user_id: Uuid,
+    target_ids: &[i64],
+    played: bool,
+) -> bool {
+    if snapshot.playback_user() != Some(user_id) {
+        return false;
+    }
+    if !target_ids.contains(&snapshot.item_id) && !target_ids.contains(&snapshot.resolved_item_id) {
+        return false;
+    }
+    if played {
+        snapshot.complete();
+    } else {
+        snapshot.completed = false;
+        snapshot.last_position = None;
+    }
+    true
+}
+
+fn sync_cached_session_played_state(
+    state: &ApiState,
+    session_id: &str,
+    user_id: Uuid,
+    target_ids: &[i64],
+    played: bool,
+) {
+    if let Some(PlaybackTarget {
+        cached: Some(mut active),
+        ..
+    }) = state.playback_target(session_id, PlaybackReportKind::Progress, None, None)
+        && sync_snapshot_played_state(&mut active, user_id, target_ids, played)
+    {
+        state.cache_playback_runtime(session_id, active);
+    }
+}
+
 async fn set_item_played(
     state: ApiState,
     auth: AuthenticatedUser,
@@ -776,10 +984,30 @@ async fn set_item_played(
         vec![item_id]
     };
     let now = chrono::Utc::now();
-    if played {
-        emby_db::repo::playstate::mark_played_many(&state.db, user_id, &target_ids, now).await?;
-    } else {
-        emby_db::repo::playstate::mark_unplayed_many(&state.db, user_id, &target_ids).await?;
+    {
+        let lifecycle_lock = state.playback_lifecycle_lock(&auth.session_id);
+        let _lifecycle_guard = lifecycle_lock.lock().await;
+        if played {
+            emby_db::repo::playstate::mark_played_many(&state.db, user_id, &target_ids, now)
+                .await?;
+        } else {
+            emby_db::repo::playstate::mark_unplayed_many(&state.db, user_id, &target_ids).await?;
+        }
+        sync_cached_session_played_state(&state, &auth.session_id, user_id, &target_ids, played);
+    }
+    if let Ok(active_rows) = emby_db::repo::sessions::get_active(&state.db).await {
+        for row in active_rows {
+            if row.id != auth.session_id
+                && (row.user_id == Some(user_id)
+                    || row
+                        .now_playing_item_id
+                        .is_some_and(|np_id| target_ids.contains(&np_id)))
+            {
+                let lock = state.playback_lifecycle_lock(&row.id);
+                let _guard = lock.lock().await;
+                sync_cached_session_played_state(&state, &row.id, user_id, &target_ids, played);
+            }
+        }
     }
     state.invalidate_user_media_read_cache(user_id).await;
     state
@@ -1242,4 +1470,111 @@ async fn maybe_remember_track_selections(
         }
     }
     persist_reported_tracks(state, user_id, &ctx, audio_index, subtitle_index).await;
+}
+
+#[cfg(test)]
+mod playstate_unit_tests {
+    use super::*;
+    use emby_core::playback_reporting::PlaybackReportingQueue;
+
+    #[test]
+    fn unchanged_heartbeats_emit_none_deltas_enabling_o1_queue_coalescing() {
+        let mut last_paused = Some(false);
+        let mut last_method = Some("DirectPlay".to_string());
+
+        // Repeated unpaused DirectPlay heartbeats produce `(None, None)` -> plain heartbeats.
+        assert_eq!(
+            compute_heartbeat_deltas(
+                &mut last_paused,
+                &mut last_method,
+                Some(false),
+                Some("DirectPlay".into()),
+            ),
+            (None, None)
+        );
+
+        let queue = PlaybackReportingQueue::with_capacity(8);
+        let uid = Uuid::new_v4();
+        let base = Utc::now();
+        for step in 0..5 {
+            let (is_paused, play_method) = compute_heartbeat_deltas(
+                &mut last_paused,
+                &mut last_method,
+                Some(false),
+                Some("DirectPlay".into()),
+            );
+            let at = base + chrono::Duration::seconds(step * 10);
+            assert!(queue.enqueue(PlaybackReportingEvent::Progress {
+                session_id: "sess-1".into(),
+                user_id: uid,
+                logical_item_id: Some(42),
+                item_id: Some(42),
+                play_session_id: Some("ps-1".into()),
+                play_method,
+                is_paused,
+                client_name: None,
+                device_id: "dev-1".into(),
+                device_name: None,
+                remote_address: None,
+                first_occurred_at: at,
+                occurred_at: at,
+            }));
+        }
+        let (batch, _) = queue.pop_batch(16);
+        assert_eq!(
+            batch.len(),
+            1,
+            "5 unchanged heartbeats must coalesce into 1"
+        );
+
+        // Pause transition and play-method switch emit explicit deltas.
+        assert_eq!(
+            compute_heartbeat_deltas(
+                &mut last_paused,
+                &mut last_method,
+                Some(true),
+                Some("Transcode".into()),
+            ),
+            (Some(true), Some("Transcode".into()))
+        );
+        assert_eq!(
+            compute_heartbeat_deltas(
+                &mut last_paused,
+                &mut last_method,
+                Some(true),
+                Some("Transcode".into()),
+            ),
+            (None, None)
+        );
+    }
+
+    #[test]
+    fn sync_snapshot_played_state_updates_matching_active_runtime() {
+        let uid = Uuid::new_v4();
+        let mut snap = PlaybackRuntimeSnapshot {
+            user_id: uid,
+            item_id: 100,
+            resolved_item_id: 101,
+            last_position: Some((500_000_000, Utc::now())),
+            completed: false,
+            ..Default::default()
+        };
+
+        assert!(!sync_snapshot_played_state(
+            &mut snap,
+            Uuid::new_v4(),
+            &[100],
+            true
+        ));
+        assert!(!sync_snapshot_played_state(&mut snap, uid, &[999], true));
+        assert!(!snap.completed);
+
+        assert!(sync_snapshot_played_state(&mut snap, uid, &[101], true));
+        assert!(snap.completed);
+        assert!(snap.last_position.is_none());
+
+        assert!(sync_snapshot_played_state(&mut snap, uid, &[100], false));
+        assert!(!snap.completed);
+        assert!(snap.last_position.is_none());
+    }
 }

@@ -49,7 +49,7 @@ struct ViewsQuery {
     include_external_content: Option<bool>,
     #[allow(dead_code)]
     preset_views: Option<String>,
-    #[allow(dead_code)]
+    #[serde(alias = "includeHidden", alias = "includehidden")]
     include_hidden: Option<bool>,
 }
 
@@ -57,24 +57,23 @@ async fn get_user_views(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
     Path(user_id_str): Path<String>,
-    Query(_q): Query<ViewsQuery>,
+    Query(q): Query<ViewsQuery>,
 ) -> AppResult<impl IntoResponse> {
     let user_id = parse_emby_path_user_id(&user_id_str)?;
     require_user_view_scope(&auth, user_id)?;
 
-    let (libs, displayed_view_ids) = ordered_visible_libraries(&state, user_id).await?;
-    let cache_key = format!(
-        "user-views:{user_id}:libraries={}",
-        crate::state::hash_id_list(&displayed_view_ids)
-    );
+    let include_hidden = q.include_hidden == Some(true);
+    let cache_key = format!("user-views:{include_hidden}");
     // A client often asks for views from several startup components. Keep a
-    // cache miss to one libraries/images query per visible-library set.
+    // cache hit completely DB-query-free and coalesce misses per user.
     let value = state
         .get_or_compute_user_media_read_json(
             user_id,
             &cache_key,
             Duration::from_secs(60),
             || async {
+                let (libs, _) =
+                    ordered_user_view_libraries(&state, user_id, include_hidden).await?;
                 let items = collection_folder_items(&state, &libs, true).await?;
                 let total = items.len() as i32;
                 Ok(json!({
@@ -181,6 +180,36 @@ fn complete_library_display_order(configuration: &Value, available: &[i64]) -> V
         },
         available,
     )
+}
+
+fn order_user_view_libraries(
+    libraries: Vec<emby_db::models::LibraryRow>,
+    allowed: &HashSet<i64>,
+    configuration: &Value,
+    include_hidden: bool,
+) -> (Vec<emby_db::models::LibraryRow>, Vec<i64>) {
+    if !include_hidden {
+        return order_displayed_libraries(libraries, allowed, configuration);
+    }
+    let available = libraries
+        .into_iter()
+        .filter(|library| allowed.contains(&library.id))
+        .collect::<Vec<_>>();
+    let available_ids = available
+        .iter()
+        .map(|library| library.id)
+        .collect::<Vec<_>>();
+    let display_order = complete_library_display_order(configuration, &available_ids);
+    let mut by_id = available
+        .into_iter()
+        .map(|library| (library.id, library))
+        .collect::<HashMap<_, _>>();
+    let result = display_order
+        .iter()
+        .filter_map(|id| by_id.remove(id))
+        .collect::<Vec<_>>();
+    let ids = result.iter().map(|library| library.id).collect();
+    (result, ids)
 }
 
 fn order_displayed_libraries(
@@ -350,14 +379,23 @@ async fn ordered_visible_libraries(
     state: &ApiState,
     user_id: Uuid,
 ) -> AppResult<(Vec<emby_db::models::LibraryRow>, Vec<i64>)> {
+    ordered_user_view_libraries(state, user_id, false).await
+}
+
+async fn ordered_user_view_libraries(
+    state: &ApiState,
+    user_id: Uuid,
+    include_hidden: bool,
+) -> AppResult<(Vec<emby_db::models::LibraryRow>, Vec<i64>)> {
     let visible_library_ids = visible_library_ids(state, user_id).await?;
     let configuration = user_configuration(state, user_id).await?;
     let allowed: HashSet<i64> = visible_library_ids.into_iter().collect();
     let libraries = emby_db::repo::libraries::get_all(&state.db).await?;
-    Ok(order_displayed_libraries(
+    Ok(order_user_view_libraries(
         libraries,
         &allowed,
         &configuration,
+        include_hidden,
     ))
 }
 
@@ -799,11 +837,13 @@ async fn get_user_suggestions(
 mod tests {
     use super::{
         complete_library_display_order, complete_library_order, configured_view_order,
-        require_user_view_scope,
+        order_user_view_libraries, require_user_view_scope,
     };
     use crate::middleware::auth::AuthenticatedUser;
     use emby_core::error::AppError;
+    use emby_db::models::LibraryRow;
     use serde_json::json;
+    use std::collections::HashSet;
     use uuid::Uuid;
 
     #[test]
@@ -895,5 +935,37 @@ mod tests {
             require_user_view_scope(&auth, Uuid::new_v4()),
             Err(AppError::Forbidden(_))
         ));
+    }
+
+    #[test]
+    fn include_hidden_returns_all_authorized_libraries_in_complete_display_order() {
+        let make_lib = |id: i64, name: &str| LibraryRow {
+            id,
+            name: name.into(),
+            r#type: "movies".into(),
+            paths: json!([]),
+            options: json!({}),
+            created_at: chrono::Utc::now(),
+            last_scan_at: None,
+        };
+        let libraries = vec![
+            make_lib(10, "Alpha"),
+            make_lib(11, "Hidden"),
+            make_lib(12, "Omega"),
+            make_lib(99, "Forbidden"),
+        ];
+        let allowed: HashSet<i64> = [10, 11, 12].into_iter().collect();
+        let configuration = json!({
+            "LinlangLibraryDisplayConfigured": true,
+            "LinlangLibraryDisplayOrder": ["12", "11", "10"],
+            "OrderedViews": ["12", "10"],
+        });
+
+        let (_, visible_only) =
+            order_user_view_libraries(libraries.clone(), &allowed, &configuration, false);
+        assert_eq!(visible_only, vec![12, 10]);
+
+        let (_, with_hidden) = order_user_view_libraries(libraries, &allowed, &configuration, true);
+        assert_eq!(with_hidden, vec![12, 11, 10]);
     }
 }

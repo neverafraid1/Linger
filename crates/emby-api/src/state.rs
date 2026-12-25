@@ -601,13 +601,15 @@ impl ImageTargetCacheKey {
 struct ImageTargetCacheEntry {
     target: Arc<MediaVersionImageTarget>,
     expires_at: Instant,
+    generation: u64,
 }
 
 #[derive(Default)]
-struct ImageTargetCacheInner {
+struct ImageTargetCacheState {
     epoch: u64,
+    next_generation: u64,
     entries: HashMap<ImageTargetCacheKey, ImageTargetCacheEntry>,
-    order: VecDeque<ImageTargetCacheKey>,
+    order: VecDeque<(ImageTargetCacheKey, u64)>,
 }
 
 /// Bounded, read-mostly in-process cache of `MediaVersionImageTarget` metadata.
@@ -616,7 +618,7 @@ struct ImageTargetCacheInner {
 pub(crate) struct ImageTargetCache {
     max_entries: usize,
     ttl: Duration,
-    inner: StdRwLock<ImageTargetCacheInner>,
+    inner: StdRwLock<ImageTargetCacheState>,
 }
 
 impl ImageTargetCache {
@@ -685,27 +687,51 @@ impl ImageTargetCache {
             cache.order.clear();
             cache.epoch = epoch;
         }
-        if cache.order.len() > self.max_entries.saturating_mul(2) {
-            cache.entries.clear();
-            cache.order.clear();
-        }
+        cache.next_generation = cache.next_generation.wrapping_add(1);
+        let generation = cache.next_generation;
         let expires_at = now + self.ttl;
         if let Some(existing) = cache.entries.get_mut(&key) {
             existing.target = target;
             existing.expires_at = expires_at;
+            existing.generation = generation;
+            cache.order.push_back((key, generation));
+            Self::compact_order_if_needed(&mut cache, self.max_entries);
             return;
         }
         while cache.entries.len() >= self.max_entries {
-            let Some(oldest) = cache.order.pop_front() else {
+            let Some((oldest_key, oldest_gen)) = cache.order.pop_front() else {
                 cache.entries.clear();
                 break;
             };
-            cache.entries.remove(&oldest);
+            if cache
+                .entries
+                .get(&oldest_key)
+                .is_some_and(|entry| entry.generation == oldest_gen)
+            {
+                cache.entries.remove(&oldest_key);
+            }
         }
-        cache.order.push_back(key.clone());
-        cache
-            .entries
-            .insert(key, ImageTargetCacheEntry { target, expires_at });
+        cache.order.push_back((key.clone(), generation));
+        cache.entries.insert(
+            key,
+            ImageTargetCacheEntry {
+                target,
+                expires_at,
+                generation,
+            },
+        );
+        Self::compact_order_if_needed(&mut cache, self.max_entries);
+    }
+
+    fn compact_order_if_needed(cache: &mut ImageTargetCacheState, max_entries: usize) {
+        if cache.order.len() > max_entries.saturating_mul(2) {
+            let ImageTargetCacheState { entries, order, .. } = cache;
+            order.retain(|(queued_key, queued_gen)| {
+                entries
+                    .get(queued_key)
+                    .is_some_and(|entry| entry.generation == *queued_gen)
+            });
+        }
     }
 
     pub(crate) fn evict(&self, item_id: i64, image_type: &str, index: i32) {
@@ -1659,8 +1685,10 @@ impl ApiState {
         if let Some(value) = self.cached_media_read_json(cache_key).await {
             return Ok(value);
         }
+        let epoch = self.media_read_cache_epoch();
         let value = compute().await?;
-        self.cache_media_read_json(cache_key, &value, ttl).await;
+        self.cache_media_read_json_if_current(cache_key, &value, ttl, epoch)
+            .await;
         Ok(value)
     }
 
@@ -1678,13 +1706,14 @@ impl ApiState {
         if let Some(value) = self.cached_user_media_read_json(user_id, cache_key).await {
             return Ok(value);
         }
-        let cache_lock = self.media_read_cache_lock(cache_key.to_owned());
+        let cache_lock = self.media_read_cache_lock(format!("user:{user_id}:{cache_key}"));
         let _guard = cache_lock.lock().await;
         if let Some(value) = self.cached_user_media_read_json(user_id, cache_key).await {
             return Ok(value);
         }
+        let epoch = self.user_media_read_cache_epoch(user_id);
         let value = compute().await?;
-        self.cache_user_media_read_json(user_id, cache_key, &value, ttl)
+        self.cache_user_media_read_json_if_current(user_id, cache_key, &value, ttl, epoch)
             .await;
         Ok(value)
     }
@@ -2436,6 +2465,8 @@ mod tests {
                 entity_id,
                 library_id,
                 item_type: "Movie".into(),
+                official_rating: None,
+                tags: serde_json::json!([]),
                 image: None,
             })
         };
@@ -2481,5 +2512,100 @@ mod tests {
             cache.get_at(40, "Primary", 0, 2, t0).unwrap().entity_id,
             400
         );
+
+        // Evicting and re-inserting a hot key must NOT let its stale FIFO queue
+        // entry delete the newly re-inserted entry, and queue compaction must
+        // preserve all live entries without a full-cache wipe.
+        cache.insert_at(50, "Primary", 0, make_target(500, 5), 2, t0);
+        for round in 0..10 {
+            cache.evict(40, "Primary", 0);
+            cache.insert_at(40, "Primary", 0, make_target(400 + round, 4), 2, t0);
+        }
+        assert_eq!(cache.len(), 2);
+        assert!(cache.get_at(40, "Primary", 0, 2, t0).is_some());
+        assert!(cache.get_at(50, "Primary", 0, 2, t0).is_some());
+
+        // Next insert must evict 50 (the true oldest live entry), NOT 40!
+        cache.insert_at(60, "Primary", 0, make_target(600, 6), 2, t0);
+        assert_eq!(cache.len(), 2);
+        assert!(
+            cache.get_at(40, "Primary", 0, 2, t0).is_some(),
+            "stale queue entries from prior evictions must not evict newly re-inserted hot entry"
+        );
+        assert!(cache.get_at(50, "Primary", 0, 2, t0).is_none());
+        assert!(cache.get_at(60, "Primary", 0, 2, t0).is_some());
+    }
+
+    #[tokio::test]
+    async fn user_media_read_cache_locks_do_not_serialize_distinct_users() {
+        use super::ApiState;
+        use emby_core::{config::AppConfig, state::AppState};
+        use emby_media::transcode::TranscodeManager;
+
+        let config = AppConfig {
+            database_url: "postgres://localhost/unused".into(),
+            database_max_connections: 1,
+            redis_url: None,
+            redis_key_prefix: "test".into(),
+            server_host: "127.0.0.1".into(),
+            server_port: 0,
+            ffmpeg_path: "ffmpeg".into(),
+            ffprobe_path: "ffprobe".into(),
+            transcode_dir: std::env::temp_dir(),
+            cache_dir: std::env::temp_dir(),
+            config_dir: std::env::temp_dir(),
+            data_dir: std::env::temp_dir(),
+            server_id: "user-lock-isolation-test".into(),
+            web_dir: None,
+        };
+        let pool = emby_db::PgPool::connect_lazy(&config.database_url).unwrap();
+        let transcode =
+            TranscodeManager::new(config.ffmpeg_path.clone(), config.transcode_dir.clone());
+        let (tx, _rx) = tokio::sync::mpsc::channel(1);
+        let (app, _, _) = AppState::new(pool, config, tx, None);
+        let state = ApiState::new(app, Arc::new(transcode));
+
+        let user_a = Uuid::new_v4();
+        let user_b = Uuid::new_v4();
+        let (a_entered_tx, a_entered_rx) = oneshot::channel();
+        let (release_a_tx, release_a_rx) = oneshot::channel();
+
+        let state_a = state.clone();
+        let handle_a = tokio::spawn(async move {
+            state_a
+                .get_or_compute_user_media_read_json(
+                    user_a,
+                    "user-views:false",
+                    Duration::from_secs(60),
+                    || async move {
+                        let _ = a_entered_tx.send(());
+                        let _ = release_a_rx.await;
+                        Ok(serde_json::json!({"user": "a"}))
+                    },
+                )
+                .await
+                .unwrap()
+        });
+
+        a_entered_rx.await.unwrap();
+        // While user_a holds its per-user lock on "user-views:false", user_b must
+        // compute immediately without blocking on user_a!
+        let b_val = timeout(
+            Duration::from_millis(200),
+            state.get_or_compute_user_media_read_json(
+                user_b,
+                "user-views:false",
+                Duration::from_secs(60),
+                || async { Ok(serde_json::json!({"user": "b"})) },
+            ),
+        )
+        .await
+        .expect("distinct users must not serialize on the same cache key lock")
+        .unwrap();
+        assert_eq!(b_val, serde_json::json!({"user": "b"}));
+
+        let _ = release_a_tx.send(());
+        let a_val = handle_a.await.unwrap();
+        assert_eq!(a_val, serde_json::json!({"user": "a"}));
     }
 }

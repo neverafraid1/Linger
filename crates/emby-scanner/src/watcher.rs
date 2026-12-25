@@ -220,6 +220,12 @@ fn enqueue_event_with_overflow_refresh(
     }
 }
 
+fn should_suppress_self_written_sidecar(path: &Path, kind: &FsEventKind) -> bool {
+    matches!(kind, FsEventKind::Created | FsEventKind::Modified)
+        && (crate::formats::is_nfo_file(path) || crate::formats::is_image_file(path))
+        && crate::is_recent_linlang_self_write_sync(path)
+}
+
 /// One native watcher covers all roots of a single library. A backend reporting
 /// both endpoints across a boundary contributes only the locally owned half.
 fn map_notify_event(library_id: i64, roots: &[PathBuf], event: NotifyEvent) -> Vec<WatcherEvent> {
@@ -241,12 +247,33 @@ fn map_notify_event(library_id: i64, roots: &[PathBuf], event: NotifyEvent) -> V
         EventKind::Modify(ModifyKind::Name(RenameMode::Both)) if event.paths.len() == 2 => {
             let from = &event.paths[0];
             let to = &event.paths[1];
+            let from_is_temp = crate::is_linlang_atomic_temp_path(from);
+            let to_is_temp = crate::is_linlang_atomic_temp_path(to);
+            if from_is_temp && to_is_temp {
+                return Vec::new();
+            }
+            if from_is_temp {
+                if !local(to) || should_suppress_self_written_sidecar(to, &FsEventKind::Modified) {
+                    return Vec::new();
+                }
+                return vec![wrap(to.clone(), FsEventKind::Modified, None)];
+            }
+            if to_is_temp {
+                return if local(from) {
+                    vec![wrap(from.clone(), FsEventKind::Deleted, None)]
+                } else {
+                    Vec::new()
+                };
+            }
             let (path, kind) = match (local(from), local(to)) {
                 (true, true) => (to, FsEventKind::Renamed { from: from.clone() }),
                 (true, false) => (from, FsEventKind::Deleted),
                 (false, true) => (to, FsEventKind::Created),
                 (false, false) => return Vec::new(),
             };
+            if should_suppress_self_written_sidecar(path, &kind) {
+                return Vec::new();
+            }
             return vec![wrap(path.clone(), kind, None)];
         }
         EventKind::Modify(ModifyKind::Name(RenameMode::From)) => {
@@ -263,6 +290,8 @@ fn map_notify_event(library_id: i64, roots: &[PathBuf], event: NotifyEvent) -> V
     event
         .paths
         .into_iter()
+        .filter(|path| !crate::is_linlang_atomic_temp_path(path))
+        .filter(|path| !should_suppress_self_written_sidecar(path, &kind))
         .map(|path| wrap(path, kind.clone(), tracker))
         .collect()
 }
@@ -392,11 +421,32 @@ impl DebounceState {
             return;
         }
         // A burst may exceed the raw queue size even when it drains promptly.
-        // Collapse the affected library to one bounded full refresh.
+        // Collapse the noisiest library currently occupying `pending` to one
+        // bounded full refresh so an innocent sibling library is never penalized.
         if self.pending.len() >= self.limit {
-            self.pending.retain(|(id, _), _| *id != library_id);
-            self.overflowed.insert(library_id, (now, now + self.quiet));
-            return;
+            let mut counts_by_lib = HashMap::<Option<i64>, (usize, Instant)>::new();
+            for ((id, _), entry) in &self.pending {
+                counts_by_lib
+                    .entry(*id)
+                    .and_modify(|(count, earliest)| {
+                        *count += 1;
+                        if entry.first_seen < *earliest {
+                            *earliest = entry.first_seen;
+                        }
+                    })
+                    .or_insert((1, entry.first_seen));
+            }
+            let (victim_lib_id, victim_first_seen) = counts_by_lib
+                .into_iter()
+                .max_by_key(|(id, (count, _))| (*count, *id == library_id))
+                .map_or((library_id, now), |(id, (_, earliest))| (id, earliest));
+            self.pending.retain(|(id, _), _| *id != victim_lib_id);
+            let victim_due = (now + self.quiet).min(victim_first_seen + self.max_wait);
+            self.overflowed
+                .insert(victim_lib_id, (victim_first_seen, victim_due));
+            if victim_lib_id == library_id {
+                return;
+            }
         }
         self.pending.insert(key, incoming);
     }
@@ -1101,5 +1151,108 @@ mod tests {
             "ManualRefresh must not be downgraded to {:?} by a follow-up Modified event",
             flushed.kind
         );
+    }
+
+    #[test]
+    fn noisy_library_overflow_never_forces_innocent_library_into_full_rescan() {
+        let now = Instant::now();
+        let mut state = DebounceState::new(QUIET, QUIET * 4, 4);
+
+        // Library 1 fills the entire debounce capacity (4 distinct paths).
+        for idx in 0..4 {
+            state.push(
+                FsEvent {
+                    library_id: Some(1),
+                    path: PathBuf::from(format!("/media/lib1/ep{idx}.mkv")),
+                    kind: FsEventKind::Created,
+                }
+                .into(),
+                now,
+            );
+        }
+        assert_eq!(state.pending.len(), 4);
+
+        // Innocent Library 2 emits a single incremental event.
+        let lib2_path = PathBuf::from("/media/lib2/Inception (2010)/Inception.mkv");
+        state.push(
+            FsEvent {
+                library_id: Some(2),
+                path: lib2_path.clone(),
+                kind: FsEventKind::Created,
+            }
+            .into(),
+            now,
+        );
+
+        let drained = state.drain_due(Some(now + QUIET));
+        assert_eq!(drained.len(), 2, "{drained:?}");
+
+        let lib1_event = drained
+            .iter()
+            .find(|ev| ev.library_id == Some(1))
+            .expect("noisy library 1 should coalesce to full refresh");
+        assert_eq!(lib1_event.path, Path::new("/"));
+        assert!(matches!(lib1_event.kind, FsEventKind::ManualRefresh));
+
+        let lib2_event = drained
+            .iter()
+            .find(|ev| ev.library_id == Some(2))
+            .expect("innocent library 2 must retain its exact incremental event");
+        assert_eq!(lib2_event.path, lib2_path);
+        assert!(matches!(lib2_event.kind, FsEventKind::Created));
+    }
+
+    #[tokio::test]
+    async fn ignores_linlang_atomic_temp_files_and_suppresses_self_writes_without_hiding_external_edits()
+     {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        let roots = std::slice::from_ref(&root);
+        let temp_path = root.join(".movie.nfo.linlang-0123456789abcdef.tmp");
+        let nfo_path = root.join("movie.nfo");
+
+        // 1. Atomic temp file create / modify / rename-from events are completely ignored.
+        let create_temp = NotifyEvent::new(EventKind::Create(notify::event::CreateKind::Any))
+            .add_path(temp_path.clone());
+        assert!(map_notify_event(10, roots, create_temp).is_empty());
+        let from_temp = native_move(RenameMode::From, &[temp_path.to_str().unwrap()], 99);
+        assert!(map_notify_event(10, roots, from_temp).is_empty());
+
+        // 2. Self-written NFO via atomic_write_bytes is suppressed across Create/Modify/Rename.
+        let self_xml = b"<movie><year>2008</year></movie>";
+        crate::atomic_write_bytes(&nfo_path, self_xml, "movie.nfo")
+            .await
+            .unwrap();
+
+        let both_atomic = NotifyEvent::new(EventKind::Modify(ModifyKind::Name(RenameMode::Both)))
+            .add_path(temp_path.clone())
+            .add_path(nfo_path.clone());
+        assert!(
+            map_notify_event(10, roots, both_atomic).is_empty(),
+            "atomic_write_bytes RenameMode::Both echo must be suppressed"
+        );
+        let modify_echo =
+            NotifyEvent::new(EventKind::Modify(ModifyKind::Any)).add_path(nfo_path.clone());
+        assert!(
+            map_notify_event(10, roots, modify_echo).is_empty(),
+            "delayed Modify echo for self-written NFO must be suppressed"
+        );
+
+        // 3. Immediate external edit via tokio::fs::write with IDENTICAL byte length is NEVER suppressed!
+        let external_same_len = b"<movie><year>2009</year></movie>";
+        assert_eq!(external_same_len.len(), self_xml.len());
+        tokio::fs::write(&nfo_path, external_same_len)
+            .await
+            .unwrap();
+        let external_modify =
+            NotifyEvent::new(EventKind::Modify(ModifyKind::Any)).add_path(nfo_path.clone());
+        let mapped = map_notify_event(10, roots, external_modify);
+        assert_eq!(
+            mapped.len(),
+            1,
+            "external edit even 1ms later with identical size must NOT be suppressed"
+        );
+        assert_eq!(mapped[0].event.path, nfo_path);
+        assert!(matches!(mapped[0].event.kind, FsEventKind::Modified));
     }
 }

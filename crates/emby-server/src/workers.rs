@@ -670,6 +670,39 @@ pub(crate) fn start_orphaned_image_cache_retention_worker(
 }
 
 // runtime-guard: allow-blocking(spawn_blocking-orphaned-image-pruner)
+fn normalize_referenced_image_paths(
+    referenced: &HashSet<PathBuf>,
+    raw_images_dir: &Path,
+    canonical_images_dir: &Path,
+    raw_import_dir: &Path,
+    canonical_import_dir: &Path,
+) -> HashSet<PathBuf> {
+    let mut normalized = HashSet::with_capacity(referenced.len().saturating_mul(2));
+    for ref_path in referenced {
+        normalized.insert(ref_path.clone());
+        if canonical_images_dir != raw_images_dir
+            && let Ok(relative) = ref_path.strip_prefix(raw_images_dir)
+        {
+            normalized.insert(canonical_images_dir.join(relative));
+            continue;
+        }
+        if canonical_import_dir != raw_import_dir
+            && let Ok(relative) = ref_path.strip_prefix(raw_import_dir)
+        {
+            normalized.insert(canonical_import_dir.join(relative));
+            continue;
+        }
+        if !ref_path.starts_with(canonical_images_dir)
+            && !ref_path.starts_with(canonical_import_dir)
+            && let Ok(canonical_ref) = std::fs::canonicalize(ref_path)
+        {
+            normalized.insert(canonical_ref);
+        }
+    }
+    normalized
+}
+
+// runtime-guard: allow-blocking(spawn_blocking-orphaned-image-pruner)
 pub(crate) fn prune_orphaned_image_cache(
     cache_dir: &Path,
     referenced: &HashSet<PathBuf>,
@@ -678,21 +711,43 @@ pub(crate) fn prune_orphaned_image_cache(
     let Some(cutoff) = SystemTime::now().checked_sub(grace) else {
         return Ok((0, 0));
     };
-    let images_dir = cache_dir.join("images");
+    let raw_images_dir = cache_dir.join("images");
+    let images_dir =
+        std::fs::canonicalize(&raw_images_dir).unwrap_or_else(|_| raw_images_dir.clone());
+    let raw_import_dir = cache_dir.join("emby-import-images");
+    let import_dir =
+        std::fs::canonicalize(&raw_import_dir).unwrap_or_else(|_| raw_import_dir.clone());
     let rendered_dir = images_dir.join("rendered");
+    let normalized_referenced = normalize_referenced_image_paths(
+        referenced,
+        &raw_images_dir,
+        &images_dir,
+        &raw_import_dir,
+        &import_dir,
+    );
+
     let mut pending = Vec::new();
     // Legacy root files and every managed subdirectory are eligible. This
     // avoids traversing unrelated cache areas such as chapters/transcodes.
     match std::fs::read_dir(&images_dir) {
         Ok(entries) => {
             for entry in entries {
-                let entry = entry?;
+                let entry = match entry {
+                    Ok(entry) => entry,
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                    Err(error) => return Err(error),
+                };
+                let ft = match entry.file_type() {
+                    Ok(ft) => ft,
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                    Err(error) => return Err(error),
+                };
                 let path = entry.path();
-                if entry.file_type()?.is_dir() {
+                if ft.is_dir() {
                     if path != rendered_dir {
                         pending.push(path);
                     }
-                } else if entry.file_type()?.is_file() {
+                } else if ft.is_file() {
                     pending.push(path);
                 }
             }
@@ -700,20 +755,37 @@ pub(crate) fn prune_orphaned_image_cache(
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => return Err(error),
     }
-    pending.push(cache_dir.join("emby-import-images"));
+    pending.push(import_dir);
     let mut removed = 0;
     let mut bytes = 0_u64;
     while let Some(directory) = pending.pop() {
-        if directory.is_file() {
-            if referenced.contains(&directory) {
+        let dir_meta = match std::fs::symlink_metadata(&directory) {
+            Ok(meta) => meta,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error),
+        };
+        if dir_meta.is_file() {
+            if normalized_referenced.contains(&directory) {
                 continue;
             }
-            let metadata = std::fs::metadata(&directory)?;
-            if metadata.modified()? < cutoff {
-                std::fs::remove_file(&directory)?;
-                removed += 1;
-                bytes = bytes.saturating_add(metadata.len());
+            let modified = match dir_meta.modified() {
+                Ok(m) => m,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(error),
+            };
+            if modified < cutoff {
+                match std::fs::remove_file(&directory) {
+                    Ok(()) => {
+                        removed += 1;
+                        bytes = bytes.saturating_add(dir_meta.len());
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) => return Err(error),
+                }
             }
+            continue;
+        }
+        if !dir_meta.is_dir() {
             continue;
         }
         let entries = match std::fs::read_dir(&directory) {
@@ -722,9 +794,17 @@ pub(crate) fn prune_orphaned_image_cache(
             Err(error) => return Err(error),
         };
         for entry in entries {
-            let entry = entry?;
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(error),
+            };
             let path = entry.path();
-            let file_type = entry.file_type()?;
+            let file_type = match entry.file_type() {
+                Ok(ft) => ft,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(error),
+            };
             if file_type.is_dir() {
                 if path != rendered_dir {
                     pending.push(path);
@@ -732,7 +812,7 @@ pub(crate) fn prune_orphaned_image_cache(
                 continue;
             }
             if !file_type.is_file()
-                || referenced.contains(&path)
+                || normalized_referenced.contains(&path)
                 || path
                     .file_name()
                     .and_then(|name| name.to_str())
@@ -740,13 +820,27 @@ pub(crate) fn prune_orphaned_image_cache(
             {
                 continue;
             }
-            let metadata = entry.metadata()?;
-            if metadata.modified()? >= cutoff {
+            let metadata = match entry.metadata() {
+                Ok(meta) => meta,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(error),
+            };
+            let modified = match metadata.modified() {
+                Ok(m) => m,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(error),
+            };
+            if modified >= cutoff {
                 continue;
             }
-            std::fs::remove_file(&path)?;
-            removed += 1;
-            bytes = bytes.saturating_add(metadata.len());
+            match std::fs::remove_file(&path) {
+                Ok(()) => {
+                    removed += 1;
+                    bytes = bytes.saturating_add(metadata.len());
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error),
+            }
         }
     }
     Ok((removed, bytes))
@@ -1539,5 +1633,43 @@ mod tests {
             resolve_activity_log_retention_days(Err("database unavailable")),
             None
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn prune_orphaned_image_cache_preserves_referenced_files_across_symlinked_cache_dir() {
+        let base = cache_test_path("symlink-image-prune");
+        let real_cache = base.join("real_cache");
+        let real_blobs = real_cache.join("images").join("blobs").join("bb");
+        std::fs::create_dir_all(&real_blobs).unwrap();
+
+        let linked_cache = base.join("linked_cache");
+        std::os::unix::fs::symlink(&real_cache, &linked_cache).unwrap();
+
+        let keep_via_canonical = real_blobs.join("keep_canonical.jpg");
+        let keep_via_symlink = linked_cache
+            .join("images")
+            .join("blobs")
+            .join("bb")
+            .join("keep_symlink.jpg");
+        let orphan = real_blobs.join("orphan.jpg");
+        std::fs::write(&keep_via_canonical, b"canon").unwrap();
+        std::fs::write(&keep_via_symlink, b"link").unwrap();
+        std::fs::write(&orphan, b"delete").unwrap();
+
+        let referenced = HashSet::from([
+            std::fs::canonicalize(&keep_via_canonical).unwrap(),
+            keep_via_symlink.clone(),
+            real_blobs.join("already_vanished.jpg"),
+        ]);
+        let (removed, reclaimed) =
+            prune_orphaned_image_cache(&linked_cache, &referenced, Duration::ZERO).unwrap();
+
+        assert_eq!((removed, reclaimed), (1, 6));
+        assert!(keep_via_canonical.exists());
+        assert!(keep_via_symlink.exists());
+        assert!(!orphan.exists());
+
+        std::fs::remove_dir_all(&base).unwrap();
     }
 }

@@ -515,4 +515,131 @@ mod tests {
         assert!(!patched_locked.contains("<bangumiid>400602</bangumiid>"));
         Ok(())
     }
+
+    #[test]
+    fn utf8_bom_nfo_patch_preserves_lockedfields_fileinfo_and_custom_tags() -> AppResult<()> {
+        let bom_existing = "\u{FEFF}<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+<movie>\n  \
+  <title>Old Windows Title</title>\n  \
+  <plot>Locked Plot</plot>\n  \
+  <lockedfields>Overview</lockedfields>\n  \
+  <fileinfo><streamdetails><video><codec>hevc</codec></video></streamdetails></fileinfo>\n  \
+  <custom_vendor_tag attr=\"1\">preserve-me</custom_vendor_tag>\n\
+</movie>";
+        let data = NfoWriteData {
+            item_type: "movie".into(),
+            title: Some("Patched Title".into()),
+            plot: Some("Should Not Overwrite Locked Plot".into()),
+            tmdb_id: Some("27205".into()),
+            ..Default::default()
+        };
+        let patched = patch_nfo_xml(&data, Some(bom_existing));
+        assert!(!patched.starts_with('\u{FEFF}'));
+        assert!(patched.contains("<lockedfields>Overview</lockedfields>"));
+        assert!(patched.contains(
+            "<fileinfo><streamdetails><video><codec>hevc</codec></video></streamdetails></fileinfo>"
+        ));
+        assert!(patched.contains(r#"<custom_vendor_tag attr="1">preserve-me</custom_vendor_tag>"#));
+        assert!(patched.contains("<plot>Locked Plot</plot>"));
+
+        let reparsed = crate::nfo::parse_str(&patched)?;
+        assert_eq!(reparsed.title.as_deref(), Some("Patched Title"));
+        assert_eq!(reparsed.plot.as_deref(), Some("Locked Plot"));
+        assert_eq!(
+            reparsed.provider_ids.get("Tmdb").map(String::as_str),
+            Some("27205")
+        );
+
+        // Locked BOM NFO returns exact original content untouched
+        let locked_bom = "\u{FEFF}<movie><lockdata>true</lockdata><title>Keep</title></movie>";
+        assert_eq!(patch_nfo_xml(&data, Some(locked_bom)), locked_bom);
+        Ok(())
+    }
+
+    #[test]
+    fn reidentify_removes_stale_managed_uniqueids_and_replaces_old_cast() -> AppResult<()> {
+        let movie_a = r#"<?xml version="1.0" encoding="UTF-8"?>
+<movie>
+  <title>The Dark Knight</title>
+  <tmdbid>155</tmdbid>
+  <imdbid>tt0468569</imdbid>
+  <tvdbid>81189</tvdbid>
+  <uniqueid type="tmdb" default="true">155</uniqueid>
+  <uniqueid type="imdb">tt0468569</uniqueid>
+  <uniqueid type="tvdb">81189</uniqueid>
+  <uniqueid type="bangumi">12345</uniqueid>
+  <uniqueid type="custom">keep-custom-id</uniqueid>
+  <actor>
+    <name>Christian Bale</name>
+    <role>Bruce Wayne</role>
+  </actor>
+  <actor custom="caine">
+    <name>Michael Caine</name>
+    <role>Alfred</role>
+    <tmdbid>3895</tmdbid>
+    <thumb>local-caine.jpg</thumb>
+  </actor>
+  <actor>
+    <name>Heath Ledger</name>
+    <role>Joker</role>
+  </actor>
+  <fileinfo><streamdetails><video><codec>h264</codec></video></streamdetails></fileinfo>
+</movie>"#;
+
+        let movie_b = NfoWriteData {
+            item_type: "movie".into(),
+            title: Some("Inception".into()),
+            tmdb_id: Some("27205".into()),
+            imdb_id: Some("tt1375666".into()),
+            tvdb_id: None,
+            bangumi_id: None,
+            actors: vec![
+                NfoWriteActor {
+                    name: "Leonardo DiCaprio".into(),
+                    role: Some("Cobb".into()),
+                    order: Some(0),
+                    ..Default::default()
+                },
+                NfoWriteActor {
+                    name: "Michael Caine".into(),
+                    role: Some("Miles".into()),
+                    order: Some(1),
+                    provider_ids: [("Tmdb".into(), "3895".into())].into(),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+
+        let patched = patch_nfo_xml(&movie_b, Some(movie_a));
+        assert!(patched.contains(r#"<uniqueid type="custom">keep-custom-id</uniqueid>"#));
+        assert!(
+            patched.contains(r#"<actor custom="caine">"#)
+                && patched.contains("<thumb>local-caine.jpg</thumb>"),
+            "shared actor across Movie A and Movie B should keep custom XML extensions: {patched}"
+        );
+        assert!(!patched.contains("Christian Bale"), "{patched}");
+        assert!(!patched.contains("Heath Ledger"), "{patched}");
+        assert!(!patched.contains(">155<"), "{patched}");
+        assert!(!patched.contains("tt0468569"), "{patched}");
+        assert!(!patched.contains("81189"), "{patched}");
+
+        let reparsed = crate::nfo::parse_str(&patched)?;
+        assert_eq!(reparsed.title.as_deref(), Some("Inception"));
+        assert_eq!(
+            reparsed.provider_ids.get("Tmdb").map(String::as_str),
+            Some("27205")
+        );
+        assert_eq!(
+            reparsed.provider_ids.get("Imdb").map(String::as_str),
+            Some("tt1375666")
+        );
+        assert!(!reparsed.provider_ids.contains_key("Tvdb"));
+        assert!(!reparsed.provider_ids.contains_key("Bangumi"));
+
+        let actor_names: Vec<&str> = reparsed.actors.iter().map(|a| a.name.as_str()).collect();
+        assert_eq!(actor_names, vec!["Michael Caine", "Leonardo DiCaprio"]);
+        assert_eq!(reparsed.actors[0].role.as_deref(), Some("Miles"));
+        Ok(())
+    }
 }

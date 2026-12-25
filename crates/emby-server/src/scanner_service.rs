@@ -706,8 +706,9 @@ pub(crate) const SCAN_RECONCILE_DELETE_BATCH_SIZE: usize = 1_000;
 pub(crate) const MAX_RECONCILE_REMOVED_PATH_LOGS: usize = 100;
 
 /// Start the filesystem watcher background task.
-/// Returns the deleted-media refresher handle so shutdown can flush buffered
-/// library count refreshes before the server process exits.
+/// Returns `(deleted_media_refresher_handle, scan_dispatcher_handle)` so
+/// shutdown can flush buffered library count refreshes and drain active library
+/// scan tasks cleanly before the server process exits.
 pub(crate) async fn start_fs_watcher(
     fs_event_rx: mpsc::Receiver<FsEvent>,
     mut library_scan_rx: mpsc::Receiver<LibraryScanRequest>,
@@ -715,7 +716,7 @@ pub(crate) async fn start_fs_watcher(
     scrobble_state: Arc<emby_app::scrobble::ScrobbleState>,
     mount_protection: SharedMountProtection,
     shutdown_rx: watch::Receiver<bool>,
-) -> JoinHandle<()> {
+) -> (JoinHandle<()>, JoinHandle<()>) {
     let debounce_secs = emby_core::config::DEFAULT_FS_WATCHER_DEBOUNCE_SECS;
     let fs_event_buffer = emby_core::config::DEFAULT_FS_WATCHER_CHANNEL_BUFFER;
     let (watcher_tx, watcher_rx) = mpsc::channel(fs_event_buffer.max(1));
@@ -859,6 +860,16 @@ pub(crate) async fn start_fs_watcher(
                 // only rescan the changed directory. Manual and scheduled
                 // refreshes remain complete-library operations.
                 FsEventKind::Created | FsEventKind::Modified => {
+                    if is_sidecar_file(&event.path)
+                        && (emby_scanner::was_recently_written_by_linlang(&event.path).await
+                            || state_for_events.was_recently_written_by_app(&event.path))
+                    {
+                        debug!(
+                            path = %event.path.display(),
+                            "Suppressing self-written sidecar filesystem event"
+                        );
+                        continue;
+                    }
                     if let Some(library_id) = event.library_id {
                         state_for_events.unmark_recently_deleted_path(library_id, &event.path);
                         queue_incremental_scan_request(&pending_for_events, library_id, event.path)
@@ -883,14 +894,13 @@ pub(crate) async fn start_fs_watcher(
         }
     });
 
-    tokio::spawn(async move {
-        loop {
-            scan_notify.notified().await;
-            while let Some(request) = take_scan_request(&pending_scans).await {
-                process_scan_request(&state_for_scan, request, &mount_protection).await;
-            }
-        }
-    });
+    let scan_dispatcher_handle = tokio::spawn(run_scan_dispatcher(
+        state_for_scan,
+        pending_scans,
+        scan_notify,
+        mount_protection,
+        shutdown_rx.clone(),
+    ));
 
     // ── 注册实际的文件系统监听（事件驱动，库配置变更时立即刷新）──
     let watcher_state = app_state.clone();
@@ -945,7 +955,7 @@ pub(crate) async fn start_fs_watcher(
     });
 
     info!("Filesystem watcher started (debounce: {debounce_secs}s)");
-    deleted_media_handle
+    (deleted_media_handle, scan_dispatcher_handle)
 }
 
 pub(crate) async fn reconcile_library_watchers(
@@ -1022,6 +1032,132 @@ pub(crate) async fn reconcile_library_watchers(
 }
 
 pub(crate) const MAX_INCREMENTAL_SCAN_PATHS: usize = 64;
+const MAX_TRACKED_CHANGED_SIDECARS: usize = 16_384;
+
+static NEXT_PENDING_SCAN_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+fn next_pending_scan_seq() -> u64 {
+    NEXT_PENDING_SCAN_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+struct FinishedScanSlotGuard {
+    tx: mpsc::UnboundedSender<Option<i64>>,
+    library_id: Option<i64>,
+}
+
+impl Drop for FinishedScanSlotGuard {
+    fn drop(&mut self) {
+        let _ = self.tx.send(self.library_id);
+    }
+}
+
+fn release_finished_scan_slot(
+    finished_lib: Option<i64>,
+    active_libraries: &mut HashSet<i64>,
+    global_scan_active: &mut bool,
+) {
+    match finished_lib {
+        Some(lib_id) => {
+            active_libraries.remove(&lib_id);
+        }
+        None => {
+            *global_scan_active = false;
+        }
+    }
+}
+
+async fn fail_unstarted_scans_on_shutdown(
+    pending_scans: &Arc<tokio::sync::Mutex<PendingScanQueue>>,
+) {
+    while let Some(unstarted) = take_scan_request(pending_scans).await {
+        let err = Err("Library scan worker stopped during server shutdown".to_string());
+        if let Some(refresh) = unstarted.refresh {
+            let _ = refresh.completion.send(err.clone());
+        }
+        for completion in unstarted.completions {
+            let _ = completion.send(err.clone());
+        }
+    }
+}
+
+async fn run_scan_dispatcher(
+    state: AppState,
+    pending_scans: Arc<tokio::sync::Mutex<PendingScanQueue>>,
+    scan_notify: Arc<tokio::sync::Notify>,
+    mount_protection: SharedMountProtection,
+    mut shutdown_rx: watch::Receiver<bool>,
+) {
+    let mut active_libraries = HashSet::<i64>::new();
+    let mut global_scan_active = false;
+    let mut active_tasks = tokio::task::JoinSet::<()>::new();
+    let (done_tx, mut done_rx) = mpsc::unbounded_channel::<Option<i64>>();
+
+    loop {
+        while let Ok(finished_lib) = done_rx.try_recv() {
+            release_finished_scan_slot(
+                finished_lib,
+                &mut active_libraries,
+                &mut global_scan_active,
+            );
+        }
+        if *shutdown_rx.borrow() {
+            break;
+        }
+        let notified = scan_notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+
+        while let Some(request) =
+            take_next_runnable_scan_request(&pending_scans, &active_libraries, global_scan_active)
+                .await
+        {
+            let target_lib = request.library_id;
+            match target_lib {
+                Some(lib_id) => {
+                    active_libraries.insert(lib_id);
+                }
+                None => {
+                    global_scan_active = true;
+                }
+            }
+            let task_state = state.clone();
+            let task_protection = Arc::clone(&mount_protection);
+            let guard = FinishedScanSlotGuard {
+                tx: done_tx.clone(),
+                library_id: target_lib,
+            };
+            active_tasks.spawn(async move {
+                let _guard = guard;
+                process_scan_request(&task_state, request, &task_protection).await;
+            });
+        }
+
+        tokio::select! {
+            biased;
+            _ = wait_for_shutdown(&mut shutdown_rx) => break,
+            Some(finished_lib) = done_rx.recv() => {
+                release_finished_scan_slot(
+                    finished_lib,
+                    &mut active_libraries,
+                    &mut global_scan_active,
+                );
+            }
+            Some(joined) = active_tasks.join_next(), if !active_tasks.is_empty() => {
+                if let Err(error) = joined {
+                    error!(%error, "Library scan task panicked or was cancelled");
+                }
+            }
+            _ = &mut notified => {}
+        }
+    }
+
+    fail_unstarted_scans_on_shutdown(&pending_scans).await;
+    while let Some(joined) = active_tasks.join_next().await {
+        if let Err(error) = joined {
+            warn!(%error, "Active library scan task ended with error during shutdown");
+        }
+    }
+}
 
 pub(crate) struct ScheduledRefresh {
     pub(crate) cancel_rx: watch::Receiver<bool>,
@@ -1109,10 +1245,14 @@ pub(crate) struct PendingScan {
     pub(crate) full_scan: bool,
     pub(crate) skip_enrichment: bool,
     pub(crate) completions: Vec<tokio::sync::oneshot::Sender<Result<(), String>>>,
+    enqueued_seq: u64,
 }
 
 impl PendingScan {
     fn merge_work(&mut self, refresh: Option<ScheduledRefresh>) {
+        if self.enqueued_seq == 0 {
+            self.enqueued_seq = next_pending_scan_seq();
+        }
         self.has_non_scheduled_work |= refresh.is_none();
         self.refresh = refresh.or_else(|| {
             self.refresh
@@ -1122,8 +1262,135 @@ impl PendingScan {
     }
 }
 
-pub(crate) type PendingScanQueue =
-    std::collections::HashMap<Option<i64>, std::collections::VecDeque<PendingScan>>;
+#[derive(Default)]
+pub(crate) struct PendingScanQueue {
+    requests: std::collections::HashMap<Option<i64>, std::collections::VecDeque<PendingScan>>,
+    fifo_order: std::collections::VecDeque<i64>,
+}
+
+impl PendingScanQueue {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+}
+
+pub(crate) trait PendingScanQueueStorage {
+    fn requests(
+        &self,
+    ) -> &std::collections::HashMap<Option<i64>, std::collections::VecDeque<PendingScan>>;
+    fn requests_mut(
+        &mut self,
+    ) -> &mut std::collections::HashMap<Option<i64>, std::collections::VecDeque<PendingScan>>;
+    fn record_library_queued(&mut self, library_id: i64);
+    fn drain_all_ordered(&mut self) -> Vec<(Option<i64>, std::collections::VecDeque<PendingScan>)>;
+    fn pop_next_runnable_library(&mut self, active_libraries: &HashSet<i64>) -> Option<i64>;
+    fn requeue_library_tail(&mut self, library_id: i64);
+}
+
+impl PendingScanQueueStorage for PendingScanQueue {
+    fn requests(
+        &self,
+    ) -> &std::collections::HashMap<Option<i64>, std::collections::VecDeque<PendingScan>> {
+        &self.requests
+    }
+
+    fn requests_mut(
+        &mut self,
+    ) -> &mut std::collections::HashMap<Option<i64>, std::collections::VecDeque<PendingScan>> {
+        &mut self.requests
+    }
+
+    fn record_library_queued(&mut self, library_id: i64) {
+        if !self.fifo_order.contains(&library_id) {
+            self.fifo_order.push_back(library_id);
+        }
+    }
+
+    fn drain_all_ordered(&mut self) -> Vec<(Option<i64>, std::collections::VecDeque<PendingScan>)> {
+        let mut drained = Vec::with_capacity(self.requests.len());
+        if let Some(global) = self.requests.remove(&None) {
+            drained.push((None, global));
+        }
+        while let Some(lib_id) = self.fifo_order.pop_front() {
+            if let Some(queue) = self.requests.remove(&Some(lib_id)) {
+                drained.push((Some(lib_id), queue));
+            }
+        }
+        drained.extend(self.requests.drain());
+        drained
+    }
+
+    fn pop_next_runnable_library(&mut self, active_libraries: &HashSet<i64>) -> Option<i64> {
+        let mut idx = 0;
+        while idx < self.fifo_order.len() {
+            let candidate = self.fifo_order[idx];
+            if !self.requests.contains_key(&Some(candidate)) {
+                self.fifo_order.remove(idx);
+                continue;
+            }
+            if !active_libraries.contains(&candidate) {
+                return self.fifo_order.remove(idx);
+            }
+            idx += 1;
+        }
+        // Fallback if an entry was inserted directly without `record_library_queued`.
+        let fallback = self
+            .requests
+            .iter()
+            .filter_map(|(k, q)| {
+                k.filter(|id| !active_libraries.contains(id))
+                    .map(|id| (id, q.front().map_or(u64::MAX, |s| s.enqueued_seq)))
+            })
+            .min_by_key(|&(_, seq)| seq)
+            .map(|(id, _)| id);
+        if let Some(id) = fallback {
+            self.fifo_order.retain(|existing| *existing != id);
+        }
+        fallback
+    }
+
+    fn requeue_library_tail(&mut self, library_id: i64) {
+        if !self.fifo_order.contains(&library_id) {
+            self.fifo_order.push_back(library_id);
+        }
+    }
+}
+
+impl PendingScanQueueStorage
+    for std::collections::HashMap<Option<i64>, std::collections::VecDeque<PendingScan>>
+{
+    fn requests(
+        &self,
+    ) -> &std::collections::HashMap<Option<i64>, std::collections::VecDeque<PendingScan>> {
+        self
+    }
+
+    fn requests_mut(
+        &mut self,
+    ) -> &mut std::collections::HashMap<Option<i64>, std::collections::VecDeque<PendingScan>> {
+        self
+    }
+
+    fn record_library_queued(&mut self, _library_id: i64) {}
+
+    fn drain_all_ordered(&mut self) -> Vec<(Option<i64>, std::collections::VecDeque<PendingScan>)> {
+        let mut drained: Vec<_> = self.drain().collect();
+        drained.sort_by_key(|(_, q)| q.front().map_or(u64::MAX, |s| s.enqueued_seq));
+        drained
+    }
+
+    fn pop_next_runnable_library(&mut self, active_libraries: &HashSet<i64>) -> Option<i64> {
+        self.iter()
+            .filter_map(|(k, q)| {
+                k.filter(|id| !active_libraries.contains(id))
+                    .map(|id| (id, q.front().map_or(u64::MAX, |s| s.enqueued_seq)))
+            })
+            .min_by_key(|&(_, seq)| seq)
+            .map(|(id, _)| id)
+    }
+
+    fn requeue_library_tail(&mut self, _library_id: i64) {}
+}
 
 pub(crate) struct ScanRequest {
     pub(crate) library_id: Option<i64>,
@@ -1135,12 +1402,35 @@ pub(crate) struct ScanRequest {
     pub(crate) completions: Vec<tokio::sync::oneshot::Sender<Result<(), String>>>,
 }
 
-pub(crate) async fn queue_synchronous_scan_request(
-    pending: &tokio::sync::Mutex<PendingScanQueue>,
+fn partition_sidecars_for_chunk(
+    all_sidecars: &HashSet<PathBuf>,
+    chunk_dirs: &[PathBuf],
+) -> HashSet<PathBuf> {
+    if all_sidecars.is_empty() {
+        return HashSet::new();
+    }
+    all_sidecars
+        .iter()
+        .filter(|sidecar| {
+            let parent_dir = collapse_incremental_target_dir(sidecar);
+            chunk_dirs
+                .iter()
+                .any(|dir| sidecar.starts_with(dir) || parent_dir.starts_with(dir))
+        })
+        .cloned()
+        .collect()
+}
+
+pub(crate) async fn queue_synchronous_scan_request<Q: PendingScanQueueStorage>(
+    pending: &tokio::sync::Mutex<Q>,
     request: LibraryScanRequest,
 ) {
     let mut pending = pending.lock().await;
-    let scans = pending.entry(Some(request.library_id)).or_default();
+    pending.record_library_queued(request.library_id);
+    let scans = pending
+        .requests_mut()
+        .entry(Some(request.library_id))
+        .or_default();
     if let Some(scan) = scans.iter_mut().find(|scan| !scan.completions.is_empty()) {
         scan.skip_enrichment &= request.skip_enrichment;
         scan.completions.push(request.completion);
@@ -1155,28 +1445,29 @@ pub(crate) async fn queue_synchronous_scan_request(
         has_non_scheduled_work: true,
         skip_enrichment: request.skip_enrichment,
         completions: vec![request.completion],
+        enqueued_seq: next_pending_scan_seq(),
         ..PendingScan::default()
     });
 }
 
-pub(crate) async fn queue_scan_request(
-    pending: &tokio::sync::Mutex<PendingScanQueue>,
+pub(crate) async fn queue_scan_request<Q: PendingScanQueueStorage>(
+    pending: &tokio::sync::Mutex<Q>,
     library_id: Option<i64>,
     refresh: Option<ScheduledRefresh>,
 ) {
     queue_scan_request_with_path(pending, library_id, refresh, None).await;
 }
 
-pub(crate) async fn queue_incremental_scan_request(
-    pending: &tokio::sync::Mutex<PendingScanQueue>,
+pub(crate) async fn queue_incremental_scan_request<Q: PendingScanQueueStorage>(
+    pending: &tokio::sync::Mutex<Q>,
     library_id: i64,
     path: PathBuf,
 ) {
     queue_scan_request_with_path(pending, Some(library_id), None, Some(path)).await;
 }
 
-pub(crate) async fn queue_scan_request_with_path(
-    pending: &tokio::sync::Mutex<PendingScanQueue>,
+pub(crate) async fn queue_scan_request_with_path<Q: PendingScanQueueStorage>(
+    pending: &tokio::sync::Mutex<Q>,
     library_id: Option<i64>,
     refresh: Option<ScheduledRefresh>,
     incremental_path: Option<PathBuf>,
@@ -1186,43 +1477,74 @@ pub(crate) async fn queue_scan_request_with_path(
         return;
     }
     if library_id.is_none() {
-        let mut synchronous = PendingScanQueue::new();
-        let mut global = PendingScan::default();
-        for (library_id, requests) in pending.drain() {
+        let mut synchronous = Vec::<(Option<i64>, std::collections::VecDeque<PendingScan>)>::new();
+        let mut global = PendingScan {
+            enqueued_seq: next_pending_scan_seq(),
+            ..PendingScan::default()
+        };
+        for (queued_lib_id, requests) in pending.drain_all_ordered() {
+            let mut kept_sync = std::collections::VecDeque::new();
             for request in requests {
                 if request.completions.is_empty() {
                     global.has_non_scheduled_work |= request.has_non_scheduled_work;
                     global.refresh = global.refresh.or(request.refresh);
                 } else {
-                    synchronous
-                        .entry(library_id)
-                        .or_default()
-                        .push_back(request);
+                    kept_sync.push_back(request);
                 }
+            }
+            if !kept_sync.is_empty() {
+                synchronous.push((queued_lib_id, kept_sync));
             }
         }
         global.merge_work(refresh);
         global.full_scan = true;
-        pending.insert(None, std::collections::VecDeque::from([global]));
-        pending.extend(synchronous);
-    } else if let Some(global) = pending.get_mut(&None).and_then(|scans| scans.front_mut()) {
+        pending
+            .requests_mut()
+            .insert(None, std::collections::VecDeque::from([global]));
+        for (queued_lib_id, kept_sync) in synchronous {
+            if let Some(id) = queued_lib_id {
+                pending.record_library_queued(id);
+            }
+            pending.requests_mut().insert(queued_lib_id, kept_sync);
+        }
+    } else if let Some(global) = pending
+        .requests_mut()
+        .get_mut(&None)
+        .and_then(|scans| scans.front_mut())
+    {
         global.merge_work(refresh);
     } else {
-        let requests = pending.entry(library_id).or_default();
-        let regular_index = requests
-            .iter()
-            .position(|request| request.completions.is_empty());
-        if regular_index.is_none() {
-            requests.push_back(PendingScan::default());
+        if let Some(id) = library_id {
+            pending.record_library_queued(id);
         }
-        let regular_index = regular_index.unwrap_or(requests.len() - 1);
-        let request = &mut requests[regular_index];
-        request.merge_work(refresh);
+        let requests = pending.requests_mut().entry(library_id).or_default();
         match incremental_path {
-            Some(path) if !request.full_scan => {
+            Some(path) => {
+                if let Some(full_request) = requests
+                    .iter_mut()
+                    .find(|request| request.completions.is_empty() && request.full_scan)
+                {
+                    full_request.merge_work(refresh);
+                    return;
+                }
+                let regular_index = match requests
+                    .iter()
+                    .rposition(|request| request.completions.is_empty())
+                {
+                    Some(idx) => idx,
+                    None => {
+                        requests.push_back(PendingScan {
+                            enqueued_seq: next_pending_scan_seq(),
+                            ..PendingScan::default()
+                        });
+                        requests.len() - 1
+                    }
+                };
+                let request = &mut requests[regular_index];
+                request.merge_work(refresh);
                 if (emby_scanner::formats::is_nfo_file(&path)
                     || emby_scanner::formats::is_image_file(&path))
-                    && request.changed_sidecars.len() < MAX_INCREMENTAL_SCAN_PATHS
+                    && request.changed_sidecars.len() < MAX_TRACKED_CHANGED_SIDECARS
                 {
                     request.changed_sidecars.insert(path.clone());
                 }
@@ -1246,9 +1568,13 @@ pub(crate) async fn queue_scan_request_with_path(
                         request.incremental_paths.extend(minimized);
                     } else {
                         // Split large bursts into bounded targeted incremental batches
-                        // instead of degrading into a full recursive cloud-drive scan.
+                        // instead of degrading into a full recursive cloud-drive scan,
+                        // partitioning `changed_sidecars` alongside each directory chunk.
+                        let all_sidecars = std::mem::take(&mut request.changed_sidecars);
                         let mut chunks = minimized.chunks(MAX_INCREMENTAL_SCAN_PATHS);
                         if let Some(first_chunk) = chunks.next() {
+                            request.changed_sidecars =
+                                partition_sidecars_for_chunk(&all_sidecars, first_chunk);
                             request
                                 .incremental_paths
                                 .extend(first_chunk.iter().cloned());
@@ -1256,6 +1582,11 @@ pub(crate) async fn queue_scan_request_with_path(
                         for extra_chunk in chunks {
                             let mut batch = PendingScan {
                                 has_non_scheduled_work: true,
+                                changed_sidecars: partition_sidecars_for_chunk(
+                                    &all_sidecars,
+                                    extra_chunk,
+                                ),
+                                enqueued_seq: next_pending_scan_seq(),
                                 ..PendingScan::default()
                             };
                             batch.incremental_paths.extend(extra_chunk.iter().cloned());
@@ -1264,29 +1595,80 @@ pub(crate) async fn queue_scan_request_with_path(
                     }
                 }
             }
-            Some(_) => {}
             None => {
-                request.incremental_paths.clear();
-                request.changed_sidecars.clear();
-                request.full_scan = true;
+                // Coalesce all pending non-completion incremental batches for this
+                // library into one full library scan.
+                let mut merged = PendingScan {
+                    full_scan: true,
+                    enqueued_seq: next_pending_scan_seq(),
+                    ..PendingScan::default()
+                };
+                let mut kept = std::collections::VecDeque::with_capacity(requests.len() + 1);
+                let mut inserted_full = false;
+                for existing in requests.drain(..) {
+                    if existing.completions.is_empty() {
+                        if existing.enqueued_seq != 0 && existing.enqueued_seq < merged.enqueued_seq
+                        {
+                            merged.enqueued_seq = existing.enqueued_seq;
+                        }
+                        merged.has_non_scheduled_work |= existing.has_non_scheduled_work;
+                        merged.refresh = merged.refresh.or(existing.refresh);
+                        if !inserted_full {
+                            kept.push_back(PendingScan::default());
+                            inserted_full = true;
+                        }
+                    } else {
+                        kept.push_back(existing);
+                    }
+                }
+                merged.merge_work(refresh);
+                if inserted_full {
+                    if let Some(slot) = kept.iter_mut().find(|r| r.completions.is_empty()) {
+                        *slot = merged;
+                    }
+                } else {
+                    kept.push_back(merged);
+                }
+                *requests = kept;
             }
         }
     }
 }
 
-pub(crate) async fn take_scan_request(
-    pending: &tokio::sync::Mutex<PendingScanQueue>,
+pub(crate) async fn take_scan_request<Q: PendingScanQueueStorage>(
+    pending: &tokio::sync::Mutex<Q>,
 ) -> Option<ScanRequest> {
+    take_next_runnable_scan_request(pending, &HashSet::new(), false).await
+}
+
+pub(crate) async fn take_next_runnable_scan_request<Q: PendingScanQueueStorage>(
+    pending: &tokio::sync::Mutex<Q>,
+    active_libraries: &HashSet<i64>,
+    global_scan_active: bool,
+) -> Option<ScanRequest> {
+    if global_scan_active {
+        return None;
+    }
     let mut pending = pending.lock().await;
-    let library_id = if pending.contains_key(&None) {
+    let library_id = if pending.requests().contains_key(&None) {
+        if !active_libraries.is_empty() {
+            return None;
+        }
         None
     } else {
-        *pending.keys().next()?
+        Some(pending.pop_next_runnable_library(active_libraries)?)
     };
-    let requests = pending.get_mut(&library_id)?;
-    let request = requests.pop_front()?;
-    if requests.is_empty() {
-        pending.remove(&library_id);
+    let (request, has_more) = {
+        let requests = pending.requests_mut().get_mut(&library_id)?;
+        let request = requests.pop_front()?;
+        (request, !requests.is_empty())
+    };
+    if has_more {
+        if let Some(id) = library_id {
+            pending.requeue_library_tail(id);
+        }
+    } else {
+        pending.requests_mut().remove(&library_id);
     }
     let incremental_paths =
         (library_id.is_some() && !request.full_scan && !request.incremental_paths.is_empty())
@@ -4062,5 +4444,97 @@ mod tests {
         assert_eq!(remaining, 60);
         assert_eq!(ingestion.changes.removed_count, 0);
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn pending_scan_queue_preserves_fifo_fairness_and_concurrent_per_library_dispatch() {
+        let pending = tokio::sync::Mutex::new(PendingScanQueue::new());
+        for lib_id in [30_i64, 10, 50, 20, 40] {
+            queue_scan_request(&pending, Some(lib_id), None).await;
+        }
+
+        // Library 30 is first in FIFO order. Mark 30 active and enqueue a follow-up event on 30.
+        let mut active = HashSet::new();
+        let first = take_next_runnable_scan_request(&pending, &active, false)
+            .await
+            .unwrap();
+        assert_eq!(first.library_id, Some(30));
+        active.insert(30);
+
+        queue_incremental_scan_request(&pending, 30, PathBuf::from("/media/lib30/new.mkv")).await;
+
+        // While library 30 is active, libraries 10, 50, 20, 40 dequeue in exact FIFO order
+        // without blocking behind library 30!
+        let mut concurrent_order = Vec::new();
+        while let Some(req) = take_next_runnable_scan_request(&pending, &active, false).await {
+            let id = req.library_id.unwrap();
+            concurrent_order.push(id);
+            active.insert(id);
+        }
+        assert_eq!(concurrent_order, vec![10, 50, 20, 40]);
+
+        // Once library 30 finishes, its queued follow-up incremental scan becomes runnable.
+        assert!(
+            take_next_runnable_scan_request(&pending, &active, false)
+                .await
+                .is_none()
+        );
+        active.remove(&30);
+        let follow_up = take_next_runnable_scan_request(&pending, &active, false)
+            .await
+            .expect("follow-up scan for library 30 must run after initial scan completes");
+        assert_eq!(follow_up.library_id, Some(30));
+        assert!(follow_up.incremental_paths.is_some());
+    }
+
+    #[tokio::test]
+    async fn bulk_sidecar_edits_over_64_are_preserved_and_partitioned_across_split_chunks() {
+        let pending = tokio::sync::Mutex::new(PendingScanQueue::new());
+        let library_id = 77_i64;
+
+        // 1. >64 sidecars inside a SINGLE season directory (collapses to 1 dir, keeps all 90 sidecars).
+        for ep in 1..=90 {
+            queue_incremental_scan_request(
+                &pending,
+                library_id,
+                PathBuf::from(format!("/media/TV/Show/Season 01/S01E{ep:03}.nfo")),
+            )
+            .await;
+        }
+        let single_dir_req = take_scan_request(&pending).await.unwrap();
+        assert_eq!(single_dir_req.changed_sidecars.len(), 90);
+
+        // 2. 100 sidecars across 100 distinct movie folders -> splits into 2 chunks,
+        //    each chunk carrying its own matching `changed_sidecars` with 0 dropped!
+        let mut expected_sidecars = HashSet::new();
+        for idx in 0..100 {
+            let nfo = PathBuf::from(format!("/media/Movies/Film{idx:03}/movie.nfo"));
+            expected_sidecars.insert(nfo.clone());
+            queue_incremental_scan_request(&pending, library_id, nfo).await;
+        }
+
+        let mut observed_sidecars = HashSet::new();
+        let mut chunk_count = 0usize;
+        while let Some(req) = take_scan_request(&pending).await {
+            let chunk_dirs = req.incremental_paths.expect("must stay incremental");
+            assert!(chunk_dirs.len() <= MAX_INCREMENTAL_SCAN_PATHS);
+            assert_eq!(
+                req.changed_sidecars.len(),
+                chunk_dirs.len(),
+                "every split chunk must carry its own partitioned sidecars"
+            );
+            for sidecar in &req.changed_sidecars {
+                assert!(
+                    chunk_dirs.iter().any(|dir| sidecar.starts_with(dir)),
+                    "sidecar {} was placed in wrong chunk {:?}",
+                    sidecar.display(),
+                    chunk_dirs
+                );
+            }
+            observed_sidecars.extend(req.changed_sidecars);
+            chunk_count += 1;
+        }
+        assert_eq!(chunk_count, 2);
+        assert_eq!(observed_sidecars, expected_sidecars);
     }
 }

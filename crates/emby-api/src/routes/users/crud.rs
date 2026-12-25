@@ -2,6 +2,8 @@ use super::*;
 use crate::routes::access::require_admin;
 use crate::routes::ensure_json_object;
 use crate::routes::system::require_server_feature;
+use axum::extract::ConnectInfo;
+use std::net::{IpAddr, SocketAddr};
 
 async fn global_subtitle_mode(state: &ApiState) -> String {
     state
@@ -280,7 +282,89 @@ pub(super) struct StoredPasswordResetPin {
     pub(super) failed_attempts: u8,
 }
 
-pub(super) const PASSWORD_RESET_MAX_ATTEMPTS: u8 = 5;
+// Exceeds a single IP's 5-attempt lockout threshold (`LOGIN_ACCOUNT_MAX_FAILURES`)
+// so one brute-forcing remote IP receives `429 Too Many Requests` without burning
+// the legitimate user's active `passwordreset.txt` PIN file, while still bounding
+// distributed multi-IP guesses against the 6-digit PIN.
+pub(super) const PASSWORD_RESET_MAX_ATTEMPTS: u8 = 10;
+const FORGOT_PASSWORD_RATE_LIMIT_BUCKET: &str = "forgot-password-pin";
+
+fn forgot_password_rate_limit_error(retry_after: std::time::Duration) -> AppError {
+    let retry_after_secs = retry_after.as_secs().max(1);
+    AppError::TooManyRequests {
+        message: format!(
+            "Too many password reset attempts. Please try again in {retry_after_secs} seconds."
+        ),
+        retry_after_secs,
+    }
+}
+
+async fn resolve_password_reset_rate_limit_ip(
+    state: &ApiState,
+    headers: &HeaderMap,
+    connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
+) -> Option<IpAddr> {
+    let peer_ip = connect_info.map(|Extension(ConnectInfo(addr))| addr.ip());
+    let (client_ip, is_lan) =
+        crate::routes::access::resolve_client_network(state, headers, peer_ip).await;
+    client_ip.filter(|_| !is_lan)
+}
+
+async fn hash_password_off_thread(state: &ApiState, password: &str) -> AppResult<String> {
+    let permit = state.acquire_password_verification_permit().await?;
+    let password = password.to_owned();
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        password_hash_for(&password)
+    })
+    .await
+    .map_err(|error| AppError::InternalError(format!("Password hashing task failed: {error}")))?
+}
+
+async fn revoke_user_sessions(
+    state: &ApiState,
+    user_id: Uuid,
+    keep_session_id: Option<&str>,
+) -> AppResult<()> {
+    let active_sessions = emby_db::repo::sessions::get_active(&state.db).await?;
+    let mut revoked_session_ids = Vec::new();
+    for session in active_sessions {
+        if session.user_id != Some(user_id) {
+            continue;
+        }
+        if keep_session_id.is_some_and(|keep| session.id == keep) {
+            continue;
+        }
+        while let Some(token) =
+            emby_db::repo::sessions::access_token_for_session(&state.db, &session.id).await?
+        {
+            emby_db::repo::sessions::logout_by_access_token(&state.db, &token).await?;
+            state.remove_cached_session(&token).await;
+        }
+        revoked_session_ids.push(session.id);
+    }
+    if !revoked_session_ids.is_empty() {
+        state
+            .evict_cached_sessions_by_ids(&revoked_session_ids)
+            .await;
+    }
+    let extra_tokens: Vec<String> = state
+        .sessions
+        .iter()
+        .filter(|entry| {
+            let cached = entry.value();
+            cached.user_id == user_id
+                && !cached.is_api_key
+                && !keep_session_id.is_some_and(|keep| cached.session_id == keep)
+        })
+        .map(|entry| entry.key().clone())
+        .collect();
+    for token in extra_tokens {
+        state.remove_cached_session(&token).await;
+    }
+    state.invalidate_active_sessions_snapshot();
+    Ok(())
+}
 
 pub(super) fn password_reset_expiration(
     stored: &StoredPasswordResetPin,
@@ -306,8 +390,23 @@ pub(super) fn password_reset_pin_matches(expected: &str, entered: &str) -> bool 
 
 pub(super) async fn forgot_password(
     State(state): State<ApiState>,
+    headers: HeaderMap,
+    connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
     Json(body): Json<ForgotPasswordBody>,
 ) -> AppResult<impl IntoResponse> {
+    let rate_limit_ip = resolve_password_reset_rate_limit_ip(&state, &headers, connect_info).await;
+    if let Some(ip) = rate_limit_ip {
+        if let Err(retry_after) = state
+            .login_rate_limiter
+            .check(ip, FORGOT_PASSWORD_RATE_LIMIT_BUCKET)
+        {
+            return Err(forgot_password_rate_limit_error(retry_after));
+        }
+        state
+            .login_rate_limiter
+            .record_failure(ip, FORGOT_PASSWORD_RATE_LIMIT_BUCKET);
+    }
+
     let username = body
         .entered_username
         .as_deref()
@@ -385,9 +484,21 @@ pub(super) async fn forgot_password(
 
 pub(super) async fn redeem_forgot_password_pin(
     State(state): State<ApiState>,
+    headers: HeaderMap,
+    connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
     Json(body): Json<ForgotPasswordPinBody>,
 ) -> AppResult<impl IntoResponse> {
+    let rate_limit_ip = resolve_password_reset_rate_limit_ip(&state, &headers, connect_info).await;
+    if let Some(ip) = rate_limit_ip
+        && let Err(retry_after) = state
+            .login_rate_limiter
+            .check(ip, FORGOT_PASSWORD_RATE_LIMIT_BUCKET)
+    {
+        return Err(forgot_password_rate_limit_error(retry_after));
+    }
+
     let entered_pin = body.pin.as_deref().map(str::trim).unwrap_or_default();
+    let mut reset_user_ids: Vec<Uuid> = Vec::new();
     let result = emby_db::repo::users::redeem_password_reset_pin_state(&state.db, |raw| {
         let mut stored: StoredPasswordResetPin = match serde_json::from_str(&raw) {
             Ok(stored) => stored,
@@ -408,11 +519,12 @@ pub(super) async fn redeem_forgot_password_pin(
             })?;
             return Ok(emby_db::repo::users::PasswordResetRedeemDecision::FailedUpdate(encoded));
         }
-        let target_ids = stored
+        let target_ids: Vec<Uuid> = stored
             .user_ids
             .iter()
             .filter_map(|id| Uuid::parse_str(id).ok())
             .collect();
+        reset_user_ids = target_ids.clone();
         Ok(emby_db::repo::users::PasswordResetRedeemDecision::ClearPasswords(target_ids))
     })
     .await?;
@@ -420,13 +532,32 @@ pub(super) async fn redeem_forgot_password_pin(
     match result {
         emby_db::repo::users::PasswordResetRedeemResult::NoActivePin
         | emby_db::repo::users::PasswordResetRedeemResult::FailedAttemptRecorded => {
+            if let Some(ip) = rate_limit_ip {
+                state
+                    .login_rate_limiter
+                    .record_failure(ip, FORGOT_PASSWORD_RATE_LIMIT_BUCKET);
+            }
             Ok(Json(json!({ "Success": false, "UsersReset": [] })))
         }
         emby_db::repo::users::PasswordResetRedeemResult::DeletedInvalidOrExhausted => {
+            if let Some(ip) = rate_limit_ip {
+                state
+                    .login_rate_limiter
+                    .record_failure(ip, FORGOT_PASSWORD_RATE_LIMIT_BUCKET);
+            }
             remove_password_reset_file(&state).await;
             Ok(Json(json!({ "Success": false, "UsersReset": [] })))
         }
         emby_db::repo::users::PasswordResetRedeemResult::ResetUsers(users_reset) => {
+            if let Some(ip) = rate_limit_ip {
+                state
+                    .login_rate_limiter
+                    .record_success(ip, FORGOT_PASSWORD_RATE_LIMIT_BUCKET);
+            }
+            for user_id in reset_user_ids {
+                revoke_user_sessions(&state, user_id, None).await?;
+                evict_cached_user_sessions(&state, user_id).await;
+            }
             remove_password_reset_file(&state).await;
             Ok(Json(json!({
                 "Success": true,
@@ -693,8 +824,15 @@ pub(super) async fn change_password(
         .as_deref()
         .or(body.new_password.as_deref())
         .unwrap_or("");
-    let hash = password_hash_for(new_pw)?;
+    let hash = hash_password_off_thread(&state, new_pw).await?;
     emby_db::repo::users::update_password(&state.db, uid, &hash).await?;
+    if body.reset_password == Some(true) || auth.user_id != uid {
+        revoke_user_sessions(&state, uid, None).await?;
+        evict_cached_user_sessions(&state, uid).await;
+    } else {
+        let keep_session = (!auth.session_id.is_empty()).then_some(auth.session_id.as_str());
+        revoke_user_sessions(&state, uid, keep_session).await?;
+    }
     activity::record_user_password_changed(&state, row.id, &row.name).await?;
     emit_user_change(&state, UserWebhookKind::PasswordChanged, row.id, row.name);
     Ok(StatusCode::NO_CONTENT)

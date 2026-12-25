@@ -67,8 +67,7 @@ const PUBLIC_PATHS: &[&str] = &[
 
 /// Path prefixes that are always public (static files, web UI).
 const PUBLIC_PREFIXES: &[&str] = &[
-    "/web/", // Web UI 静态文件（JS/CSS/HTML）
-    "/web",  // /web 重定向
+    "/web/", // Web UI 静态文件（JS/CSS/HTML）及 /web 重定向
     "/",     // 根路径重定向
 ];
 
@@ -311,8 +310,27 @@ fn extract_token(req: &Request<Body>) -> Option<String> {
     None
 }
 
+/// Fast-path extraction of a caller's reported `DeviceId` without parsing IP
+/// forwarding headers or allocating full device metadata.
+fn extract_request_device_id(req: &Request<Body>) -> Option<String> {
+    let headers = req.headers();
+    parse_emby_auth_headers(headers)
+        .device_id
+        .filter(|v| !v.trim().is_empty())
+        .or_else(|| header_value(headers, &["X-Emby-Device-Id", "X-MediaBrowser-Device-Id"]))
+}
+
 /// Extract device info from Emby auth headers and lightweight client headers.
+#[cfg(test)]
 fn extract_device_info(req: &Request<Body>, is_behind_proxy: bool) -> RequestDeviceInfo {
+    extract_device_info_with_networks(req, is_behind_proxy, &[])
+}
+
+fn extract_device_info_with_networks(
+    req: &Request<Body>,
+    is_behind_proxy: bool,
+    local_networks: &[String],
+) -> RequestDeviceInfo {
     let headers = req.headers();
     let parsed = parse_emby_auth_headers(headers);
     let header_device_id = header_value(headers, &["X-Emby-Device-Id", "X-MediaBrowser-Device-Id"]);
@@ -329,9 +347,13 @@ fn extract_device_info(req: &Request<Body>, is_behind_proxy: bool) -> RequestDev
         .extensions()
         .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
         .map(|ci| ci.0.ip());
-    let remote_end_point =
-        crate::routes::access::resolve_client_ip(headers, peer_ip, is_behind_proxy)
-            .map(|ip| ip.to_canonical().to_string());
+    let remote_end_point = crate::routes::access::resolve_client_ip_with_networks(
+        headers,
+        peer_ip,
+        is_behind_proxy,
+        local_networks,
+    )
+    .map(|ip| ip.to_canonical().to_string());
     let has_client_identity = parsed.device_id.is_some()
         || parsed.client.is_some()
         || parsed.device.is_some()
@@ -344,6 +366,7 @@ fn extract_device_info(req: &Request<Body>, is_behind_proxy: bool) -> RequestDev
     RequestDeviceInfo {
         device_id: parsed
             .device_id
+            .filter(|v| !v.trim().is_empty())
             .or(header_device_id)
             .unwrap_or_else(|| "unknown".into()),
         client_name: parsed.client.or(header_client),
@@ -362,9 +385,10 @@ pub(crate) async fn device_is_disabled(state: &AppState, device_id: &str) -> App
     if let Some(disabled) = state.cached_device_disabled(device_id).await {
         return Ok(disabled);
     }
+    let epoch = state.auth_cache_epoch();
     let disabled = emby_db::repo::devices::is_disabled(&state.db, device_id).await?;
     state
-        .cache_device_disabled(device_id.to_string(), disabled)
+        .cache_device_disabled_if_current(device_id.to_string(), disabled, epoch)
         .await;
     Ok(disabled)
 }
@@ -497,71 +521,66 @@ pub async fn auth_middleware(
 
     tracing::debug!(%path, "auth_middleware: authenticating request");
 
-    // Look up session in cache first (fast path)
-    // 注意：必须在 next.run 之前 drop DashMap 的 Ref，否则会死锁
-    // （logout handler 里的 sessions.remove 需要写锁，而 Ref 持有读锁）
-    let cached = state.cached_session(&token).await.map(|s| {
-        (
-            s.session_id.clone(),
-            s.user_id,
-            s.user_name.clone(),
-            s.is_admin,
-            s.is_api_key,
-            s.device_id.clone(),
-            s.client_name.clone(),
-        )
-    });
-
-    if let Some((
-        session_id,
-        user_id,
-        cached_user_name,
-        is_admin,
-        is_api_key,
-        device_id,
-        cached_client,
-    )) = cached
-    {
-        // An API key may be reused across multiple caller DeviceIds. Only take
-        // the cached fast path when the request's explicit DeviceId matches the
-        // validated device (or is omitted); otherwise fall through to the full
-        // API-key validation path so device bans and user device allowlists are
-        // evaluated against the actual requesting device.
-        let api_key_device_changed = is_api_key && {
-            let req_device_id = extract_device_info(&req, false).device_id;
-            req_device_id != "unknown" && req_device_id != device_id
-        };
-        if !api_key_device_changed {
-            match device_is_disabled(&state, &device_id).await {
-                Ok(true) => return disabled_device_response(),
-                Err(error) => return error.into_response(),
-                Ok(false) => {}
+    // Look up session in cache first (fast path).
+    // Multiple automation tools may share one API key with distinct `DeviceId`
+    // headers; look up the per-(token, device_id) API-key cache whenever the
+    // primary token slot holds a different device so steady-state multi-device
+    // API key traffic hits memory without thrashing PostgreSQL.
+    let cached = match state.cached_session(&token).await {
+        Some(s) if s.is_api_key => {
+            let req_device_id = extract_request_device_id(&req).unwrap_or_else(|| "unknown".into());
+            if req_device_id == s.device_id {
+                Some(s)
+            } else {
+                state.cached_api_key_session(&token, &req_device_id).await
             }
-
-            // A session is inserted only after its user and device policy have
-            // been checked. User policy changes evict all of that user's cached
-            // sessions, so the steady-state playback path needs no user query.
-
-            req.extensions_mut().insert(AuthenticatedUser {
-                user_id,
-                user_name: cached_user_name,
-                is_admin,
-                is_api_key,
-                device_id,
-                client_name: cached_client,
-                token: token.clone(),
-                session_id: session_id.clone(),
-            });
-
-            // The device was registered when the session entered the cache. Keep
-            // segment requests read/write-free and batch only session activity.
-            // Segment and image requests can arrive far faster than the 30-second
-            // activity flush.  A full bounded queue only drops a duplicate touch;
-            // it must never backpressure media delivery or grow without bound.
-            let _ = state.activity_tx.try_send(session_id);
-
-            return next.run(req).await;
         }
+        None => {
+            let req_device_id = extract_request_device_id(&req).unwrap_or_else(|| "unknown".into());
+            state.cached_api_key_session(&token, &req_device_id).await
+        }
+        other => other,
+    };
+
+    if let Some(s) = cached {
+        let session_id = s.session_id;
+        let user_id = s.user_id;
+        let cached_user_name = s.user_name;
+        let is_admin = s.is_admin;
+        let is_api_key = s.is_api_key;
+        let device_id = s.device_id;
+        let cached_client = s.client_name;
+
+        match device_is_disabled(&state, &device_id).await {
+            Ok(true) => return disabled_device_response(),
+            Err(error) => return error.into_response(),
+            Ok(false) => {}
+        }
+
+        // A session is inserted only after its user and device policy have
+        // been checked. User policy changes evict all of that user's cached
+        // sessions, so the steady-state playback path needs no user query.
+        req.extensions_mut().insert(AuthenticatedUser {
+            user_id,
+            user_name: cached_user_name,
+            is_admin,
+            is_api_key,
+            device_id: device_id.clone(),
+            client_name: cached_client,
+            token: token.clone(),
+            session_id: session_id.clone(),
+        });
+
+        // The device was registered when the session entered the cache. Keep
+        // segment requests read/write-free and batch only session activity.
+        // Segment and image requests can arrive far faster than the 30-second
+        // activity flush. A full bounded queue only drops a duplicate touch;
+        // it must never backpressure media delivery or grow without bound.
+        if !is_api_key || device_id != "unknown" {
+            let _ = state.activity_tx.try_send(session_id);
+        }
+
+        return next.run(req).await;
     }
 
     match emby_db::repo::api_keys::get_by_key(&state.db, &token).await {
@@ -611,11 +630,13 @@ async fn authenticate_api_key(
                     .unwrap_or(false)
             })
             .unwrap_or(false);
-    let is_behind_proxy = crate::routes::access::client_network_settings_for_app_state(state)
-        .await
-        .map(|(behind, _)| behind)
-        .unwrap_or(false);
-    let mut request_device = extract_device_info(&req, is_behind_proxy);
+    let (is_behind_proxy, local_networks) =
+        crate::routes::access::client_network_settings_for_app_state(state)
+            .await
+            .unwrap_or((false, Vec::new()));
+    let raw_req_device_id = extract_request_device_id(&req).unwrap_or_else(|| "unknown".into());
+    let mut request_device =
+        extract_device_info_with_networks(&req, is_behind_proxy, &local_networks);
     if request_device.device_id == "unknown"
         && let Some(reported_device_id) = api_key.reported_device_id.as_deref()
     {
@@ -671,21 +692,31 @@ async fn authenticate_api_key(
     }
 
     let user_name_owned = user_name.map(str::to_owned);
+    let session_cache = emby_core::state::SessionCache {
+        session_id: session_id.clone(),
+        user_id,
+        user_name: user_name_owned.clone(),
+        device_id: request_device.device_id.clone(),
+        is_admin,
+        is_api_key: true,
+        client_name: request_device.client_name.clone(),
+        device_name: request_device.device_name.clone(),
+    };
     state
-        .cache_session(
+        .cache_session(token.clone(), session_cache.clone())
+        .await;
+    state
+        .cache_api_key_session(
             token.clone(),
-            emby_core::state::SessionCache {
-                session_id: session_id.clone(),
-                user_id,
-                user_name: user_name_owned.clone(),
-                device_id: request_device.device_id.clone(),
-                is_admin,
-                is_api_key: true,
-                client_name: request_device.client_name.clone(),
-                device_name: request_device.device_name.clone(),
-            },
+            request_device.device_id.clone(),
+            session_cache.clone(),
         )
         .await;
+    if raw_req_device_id != request_device.device_id {
+        state
+            .cache_api_key_session(token.clone(), raw_req_device_id, session_cache)
+            .await;
+    }
 
     req.extensions_mut().insert(AuthenticatedUser {
         user_id,
@@ -775,11 +806,12 @@ async fn authenticate_stored_session(
         )
         .await;
 
-    let is_behind_proxy = crate::routes::access::client_network_settings_for_app_state(state)
-        .await
-        .map(|(behind, _)| behind)
-        .unwrap_or(false);
-    let mut request_device = extract_device_info(&req, is_behind_proxy);
+    let (is_behind_proxy, local_networks) =
+        crate::routes::access::client_network_settings_for_app_state(state)
+            .await
+            .unwrap_or((false, Vec::new()));
+    let mut request_device =
+        extract_device_info_with_networks(&req, is_behind_proxy, &local_networks);
     request_device.device_id = session_row.device_id.clone();
     if request_device.client_name.is_none() {
         request_device.client_name = session_row.client_name.clone();
@@ -1002,11 +1034,49 @@ mod tests {
         assert!(is_public("/web/index.html"));
         assert!(is_public("/web/"));
         assert!(is_public("/web"));
+        assert!(is_public("/WEB"));
+        assert!(!is_public("/webhooks"));
+        assert!(!is_public("/webhooks/test"));
+        assert!(!is_public("/emby/webhooks/test"));
+        assert!(!is_public("/webdav"));
         assert!(!is_public("/web/ConfigurationPages"));
         assert!(!is_public("/web/strings"));
         assert!(is_public("/"));
         assert!(!is_public("/Items"));
         assert!(!is_public("/Users/123/Items"));
+    }
+
+    #[test]
+    fn fast_path_request_device_id_extracts_auth_and_lightweight_headers() {
+        let auth_req = Request::builder()
+            .uri("/Items")
+            .header(
+                "X-Emby-Authorization",
+                r#"MediaBrowser Client="Bot", DeviceId="bot-a", Token="k1""#,
+            )
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(
+            extract_request_device_id(&auth_req).as_deref(),
+            Some("bot-a")
+        );
+
+        let header_req = Request::builder()
+            .uri("/Items")
+            .header("X-Emby-Device-Id", "bot-b")
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(
+            extract_request_device_id(&header_req).as_deref(),
+            Some("bot-b")
+        );
+
+        let empty_req = Request::builder()
+            .uri("/Items")
+            .header("X-Emby-Authorization", r#"MediaBrowser DeviceId="   ""#)
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(extract_request_device_id(&empty_req), None);
     }
 
     #[test]

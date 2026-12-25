@@ -233,7 +233,7 @@ pub async fn access_token_for_session(
 
 pub async fn update_now_playing(
     pool: &PgPool,
-    token: &str,
+    session_id: &str,
     item_id: Option<i64>,
     position_ticks: Option<i64>,
 ) -> AppResult<()> {
@@ -244,7 +244,7 @@ pub async fn update_now_playing(
                last_activity_date = NOW()
            WHERE id = $1"#,
     )
-    .bind(token)
+    .bind(session_id)
     .bind(item_id)
     .bind(position_ticks)
     .execute(pool)
@@ -257,7 +257,7 @@ pub async fn update_now_playing(
 /// is `None` for anonymous stops). Returns `true` if the session row matched.
 pub async fn clear_now_playing_if_matches(
     pool: &PgPool,
-    token: &str,
+    session_id: &str,
     expected_item_id: Option<i64>,
 ) -> AppResult<bool> {
     let result = match expected_item_id {
@@ -270,7 +270,7 @@ pub async fn clear_now_playing_if_matches(
                    WHERE id = $1
                      AND (now_playing_item_id IS NULL OR now_playing_item_id = $2)"#,
             )
-            .bind(token)
+            .bind(session_id)
             .bind(expected)
             .execute(pool)
             .await?
@@ -283,7 +283,7 @@ pub async fn clear_now_playing_if_matches(
                        last_activity_date = NOW()
                    WHERE id = $1"#,
             )
-            .bind(token)
+            .bind(session_id)
             .execute(pool)
             .await?
         }
@@ -373,8 +373,8 @@ pub async fn logout_by_access_token(pool: &PgPool, token: &str) -> AppResult<()>
 ///
 /// 锁顺序严格遵循 `users`（按 `id` 升序）→ `sessions`，与
 /// `users::update_policy_and_revoke_sessions` 一致，避免并发死锁。
-pub async fn touch_batch(pool: &PgPool, tokens: &[String]) -> AppResult<()> {
-    if tokens.is_empty() {
+pub async fn touch_batch(pool: &PgPool, session_ids: &[String]) -> AppResult<()> {
+    if session_ids.is_empty() {
         return Ok(());
     }
     let now = Utc::now();
@@ -385,7 +385,7 @@ pub async fn touch_batch(pool: &PgPool, tokens: &[String]) -> AppResult<()> {
            WHERE id = ANY($1) AND user_id IS NOT NULL
            ORDER BY user_id"#,
     )
-    .bind(tokens)
+    .bind(session_ids)
     .fetch_all(&mut *tx)
     .await?;
     if !user_ids.is_empty() {
@@ -408,7 +408,7 @@ pub async fn touch_batch(pool: &PgPool, tokens: &[String]) -> AppResult<()> {
            SET last_activity_date = GREATEST(COALESCE(last_activity_date, $2), $2)
            WHERE id = ANY($1)"#,
     )
-    .bind(tokens)
+    .bind(session_ids)
     .bind(now)
     .execute(&mut *tx)
     .await?;
@@ -437,11 +437,11 @@ pub async fn timeout_inactive(pool: &PgPool, cutoff: DateTime<Utc>) -> AppResult
 
 pub async fn update_capabilities(
     pool: &PgPool,
-    token: &str,
+    session_id: &str,
     capabilities: &JsonValue,
 ) -> AppResult<()> {
     sqlx::query("UPDATE sessions SET capabilities = $2 WHERE id = $1")
-        .bind(token)
+        .bind(session_id)
         .bind(capabilities)
         .execute(pool)
         .await?;

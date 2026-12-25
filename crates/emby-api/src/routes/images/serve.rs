@@ -22,7 +22,7 @@ pub(super) async fn list_item_images(
     {
         return list_person_images(&state, auth.user_id, &id).await;
     }
-    let owner = require_image_owner_access(&state, auth.user_id, request_id).await?;
+    let owner = require_image_owner_access(&state, auth.user_id, auth.is_admin, request_id).await?;
     let rows = listed_owner_images(&state, owner).await?;
     let mut items = Vec::with_capacity(rows.len());
     for image in rows {
@@ -341,6 +341,7 @@ pub(super) async fn serve_image(
     let request = ItemImageRequest {
         state,
         user_id,
+        is_admin,
         q: &q,
         request_headers,
         include_body,
@@ -360,6 +361,7 @@ pub(super) async fn serve_image(
 struct ItemImageRequest<'a> {
     state: &'a ApiState,
     user_id: Uuid,
+    is_admin: bool,
     q: &'a ImageQuery,
     request_headers: &'a HeaderMap,
     include_body: bool,
@@ -397,8 +399,34 @@ impl ItemImageRequest<'_> {
             }
             target
         };
-        if !can_access_library(self.state, self.user_id, target.library_id).await? {
-            return Err(not_found());
+        if self.user_id.is_nil() {
+            if !can_access_library(self.state, self.user_id, target.library_id).await? {
+                return Err(not_found());
+            }
+        } else {
+            let access =
+                crate::routes::access::UserAccessContext::for_user(&self.state.inner, self.user_id)
+                    .await?;
+            if !access.can_view_item_fields(
+                target.library_id,
+                target.official_rating.as_deref(),
+                &target.tags,
+            ) {
+                return Err(not_found());
+            }
+            if access.parental_rating_limit.is_some()
+                && target.official_rating.is_none()
+                && matches!(target.item_type.as_str(), "Season" | "Episode")
+                && crate::routes::access::require_item_access(
+                    &self.state.inner,
+                    self.user_id,
+                    item_id,
+                )
+                .await
+                .is_err()
+            {
+                return Err(not_found());
+            }
         }
         if image_type.eq_ignore_ascii_case("Chapter")
             && let Some(response) = serve_chapter_image(
@@ -438,9 +466,14 @@ impl ItemImageRequest<'_> {
         image_type: &str,
         index: i32,
     ) -> AppResult<Response> {
-        let owner =
-            require_image_owner_access_for_kind(self.state, self.user_id, item_id, Some(kind))
-                .await?;
+        let owner = require_image_owner_access_for_kind(
+            self.state,
+            self.user_id,
+            self.is_admin,
+            item_id,
+            Some(kind),
+        )
+        .await?;
         let row = images::get_owner_image(
             &self.state.db,
             owner.storage_type,

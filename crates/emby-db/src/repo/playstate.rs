@@ -923,21 +923,29 @@ pub async fn get_resume_item_page(
         crate::repo::positional_policy_filter("candidate", 5, policy_tags, policy_inclusive);
     let candidate_filter = resume_candidate_filter_sql(&policy_filter);
     let sql = trusted_sql!(
-        r#"SELECT {}
-           FROM user_item_data data
-           JOIN LATERAL (
-               SELECT candidate.id AS entity_id,
-                      candidate.primary_version_id AS version_id
-                 FROM media_entities candidate
-                WHERE {candidate_filter}
-                ORDER BY candidate.date_created ASC, candidate.id ASC
-                LIMIT 1
-           ) resolved ON TRUE
-           JOIN media_entities media_items ON media_items.id = resolved.entity_id
-           JOIN media_versions version ON version.id = resolved.version_id
-           WHERE {RESUME_DATA_FILTER_SQL}
-           ORDER BY data.last_played_date DESC NULLS LAST, version.id ASC
-           OFFSET $8 LIMIT $9"#,
+        r#"WITH paged_resume AS (
+               SELECT resolved.entity_id,
+                      resolved.version_id,
+                      data.last_played_date,
+                      data.data_key
+                 FROM user_item_data data
+                 JOIN LATERAL (
+                     SELECT candidate.id AS entity_id,
+                            candidate.primary_version_id AS version_id
+                       FROM media_entities candidate
+                      WHERE {candidate_filter}
+                      ORDER BY candidate.date_created ASC, candidate.id ASC
+                      LIMIT 1
+                 ) resolved ON TRUE
+                WHERE {RESUME_DATA_FILTER_SQL}
+                ORDER BY data.last_played_date DESC NULLS LAST, data.data_key ASC
+                OFFSET $8 LIMIT $9
+           )
+           SELECT {}
+             FROM paged_resume
+             JOIN media_entities media_items ON media_items.id = paged_resume.entity_id
+             JOIN media_versions version ON version.id = paged_resume.version_id
+            ORDER BY paged_resume.last_played_date DESC NULLS LAST, paged_resume.data_key ASC"#,
         crate::repo::items::media_item_select_cols(),
     );
     let rows = sqlx::query_as::<_, crate::models::MediaItemRow>(sql)

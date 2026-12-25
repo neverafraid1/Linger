@@ -948,16 +948,41 @@ impl TranscodeManager {
                 .any(|output| output.session_id == session_id && output.device_id != device_id)
     }
 
-    /// Cancel all active transcodes for a device.
+    /// Cancel all active transcodes and remove tracked HLS sessions and output
+    /// directories for a device.
     pub fn cancel_by_device(&self, device_id: &str) {
-        let session_ids: Vec<String> = self
-            .active_tasks
-            .iter()
-            .filter(|task| task.device_id == device_id)
-            .map(|task| task.key().clone())
-            .collect();
-        for session_id in session_ids {
-            self.cancel(&session_id);
+        let snapshot = self.stop_snapshot(None, Some(device_id));
+        if snapshot.is_empty() {
+            return;
+        }
+        let mut dirs_to_remove = Vec::new();
+        for (session_id, targets) in snapshot {
+            if let Some(active_gen) = targets.active_generation
+                && let Some(control) = self.process_controls.get(&session_id)
+                && control.generation == active_gen
+            {
+                let _ = control.cancel_tx.send(true);
+            }
+            for target in targets.outputs {
+                let removed = self.hls_outputs.remove_if(&target.storage_id, |_, output| {
+                    output.generation == target.generation && output.output_dir == target.output_dir
+                });
+                if let Some((_, output)) = removed {
+                    self.hls_sessions.remove_if(&session_id, |_, session| {
+                        session.storage_id == target.storage_id
+                    });
+                    dirs_to_remove.push(output.output_dir);
+                }
+            }
+        }
+        if !dirs_to_remove.is_empty()
+            && let Ok(handle) = tokio::runtime::Handle::try_current()
+        {
+            handle.spawn(async move {
+                for dir in dirs_to_remove {
+                    remove_hls_dir(&dir).await;
+                }
+            });
         }
     }
 
@@ -2057,6 +2082,34 @@ mod tests {
         manager.stop_all_for_device("device-a").await;
         assert!(!dir_a.exists(), "device-a HLS directory must be cleaned up");
         assert!(dir_b.exists(), "device-b HLS directory must stay intact");
+
+        // Also verify synchronous `cancel_by_device` evicts `hls_sessions` +
+        // `hls_outputs` and asynchronously deletes the device's HLS temp dir.
+        let (exit_tx, _) = watch::channel(false);
+        manager.hls_sessions.insert(
+            "ps-b".into(),
+            HlsSessionInfo {
+                storage_id: "bbbb".into(),
+                item_id: "item-2".into(),
+                user_id: "user-2".into(),
+                request_meta: HlsRequestMetadata::default(),
+                params: TranscodeParams::default(),
+                fell_back_to_software: false,
+                playlist_path: dir_b.join("bbbb.m3u8"),
+                exit_tx,
+                exit_failed: Arc::new(AtomicBool::new(false)),
+            },
+        );
+        manager.cancel_by_device("device-b");
+        assert!(!manager.hls_sessions.contains_key("ps-b"));
+        assert!(!manager.hls_outputs.contains_key("bbbb"));
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while dir_b.exists() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("cancel_by_device should remove device-b HLS directory");
 
         let _ = tokio::fs::remove_dir_all(root).await;
     }

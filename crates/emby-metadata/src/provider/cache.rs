@@ -97,6 +97,50 @@ fn normalized_key(provider: &str, mut url: Url) -> Arc<str> {
     .into()
 }
 
+fn is_secret_artwork_query_param(name: &str) -> bool {
+    matches!(
+        name.trim().to_ascii_lowercase().as_str(),
+        "api_key"
+            | "apikey"
+            | "api-key"
+            | "token"
+            | "access_token"
+            | "refresh_token"
+            | "auth"
+            | "auth_token"
+            | "authorization"
+            | "secret"
+            | "client_secret"
+            | "password"
+            | "passwd"
+            | "x-emby-token"
+    )
+}
+
+fn artwork_cache_key(mut url: Url) -> Arc<str> {
+    let _ = url.set_username("");
+    let _ = url.set_password(None);
+    url.set_fragment(None);
+    let mut pairs: Vec<_> = url
+        .query_pairs()
+        .filter(|(name, _)| !is_secret_artwork_query_param(name))
+        .map(|(name, value)| (name.into_owned(), value.into_owned()))
+        .collect();
+    pairs.sort();
+    url.set_query(None);
+    if !pairs.is_empty() {
+        url.query_pairs_mut().extend_pairs(pairs);
+    }
+    let query = url.query().unwrap_or_default();
+    format!(
+        "artwork:{}{}?{}",
+        url.origin().ascii_serialization(),
+        url.path().trim_end_matches('/'),
+        query
+    )
+    .into()
+}
+
 /// Successful image bodies stream to the blob store. Only negative responses
 /// occupy the shared JSON cache, even for simultaneous requests to a dead URL.
 pub(crate) async fn get_artwork_response(
@@ -105,7 +149,7 @@ pub(crate) async fn get_artwork_response(
 ) -> AppResult<reqwest::Response> {
     let url =
         Url::parse(url).map_err(|_| AppError::ValidationError("Invalid artwork URL".into()))?;
-    let key = normalized_key("artwork", url.clone());
+    let key = artwork_cache_key(url.clone());
     let missing = || AppError::NotFound("Artwork HTTP 404 Not Found".into());
     let flight = match super::RESPONSE_CACHE.acquire(key).await {
         Lookup::Hit(_) => return Err(missing()),
@@ -371,5 +415,38 @@ mod tests {
         drop(leader);
         let result = tokio::time::timeout(Duration::from_secs(1), waiter).await;
         assert!(matches!(result, Ok(Lookup::Leader(_))));
+    }
+
+    #[test]
+    fn artwork_keys_preserve_distinct_query_params_while_redacting_secrets() {
+        let img_a = Url::parse(
+            "https://user:pass@images.example.test/proxy?file=poster_a.jpg&api_key=secret1&token=tok1#frag",
+        )
+        .unwrap();
+        let img_b = Url::parse(
+            "https://images.example.test/proxy?file=poster_b.jpg&APIKEY=secret2&X-Emby-Token=tok2",
+        )
+        .unwrap();
+        let img_a_same =
+            Url::parse("https://images.example.test/proxy/?access_token=other&file=poster_a.jpg")
+                .unwrap();
+
+        let key_a = artwork_cache_key(img_a);
+        let key_b = artwork_cache_key(img_b);
+        let key_a_same = artwork_cache_key(img_a_same);
+
+        assert_ne!(
+            key_a, key_b,
+            "distinct query-addressed artwork URLs must never share a 404 negative-cache key"
+        );
+        assert_eq!(key_a, key_a_same);
+        for leaked in [
+            "secret1", "secret2", "tok1", "tok2", "other", "user", "pass", "frag",
+        ] {
+            assert!(!key_a.contains(leaked), "leaked {leaked} in {key_a}");
+            assert!(!key_b.contains(leaked), "leaked {leaked} in {key_b}");
+        }
+        assert!(key_a.contains("file=poster_a.jpg"));
+        assert!(key_b.contains("file=poster_b.jpg"));
     }
 }

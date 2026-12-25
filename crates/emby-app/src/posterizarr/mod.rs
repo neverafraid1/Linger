@@ -2,8 +2,8 @@ mod config;
 pub mod dispatcher;
 pub mod ws_sync;
 
-use std::collections::VecDeque;
-use std::sync::{Arc, Mutex};
+use std::collections::{HashMap, VecDeque};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 
 use emby_core::{
@@ -170,7 +170,10 @@ impl PosterizarrService {
             ..Default::default()
         })?;
         let start = Instant::now();
-        let error = post_arr(&draft, &json!({"eventType": "Test"})).await.err();
+        let error = post_arr(&draft, &json!({"eventType": "Test"}))
+            .await
+            .err()
+            .map(|err| err.message);
         self.record("test", None, start, error);
         Ok(PosterizarrTestResult {
             ok: error.is_none(),
@@ -184,18 +187,75 @@ fn elapsed(start: Instant) -> u64 {
     u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX)
 }
 
-async fn post_arr(config: &PosterizarrConfig, body: &Value) -> Result<(), &'static str> {
-    let response = http_client(config.timeout_ms, &config.api_key)?
-        .post(format!("{}/api/webhook/arr", config.server_url))
-        .json(body)
-        .send()
-        .await
-        .map_err(|_| "Webhook request failed")?;
-    match response.status().as_u16() {
-        200..=299 => Ok(()),
-        401 | 403 => Err("Authentication failed"),
-        _ => Err("Webhook rejected"),
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct PostArrError {
+    pub(super) message: &'static str,
+    pub(super) retryable: bool,
+}
+
+const MAX_CACHED_WEBHOOK_CLIENTS: usize = 16;
+static POSTERIZARR_WEBHOOK_CLIENTS: OnceLock<Mutex<HashMap<u64, reqwest::Client>>> =
+    OnceLock::new();
+
+fn cached_webhook_client(timeout_ms: u64) -> Result<reqwest::Client, &'static str> {
+    let clamped = timeout_ms.clamp(1_000, 30_000);
+    let cache = POSTERIZARR_WEBHOOK_CLIENTS.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some(existing) = lock_unpoisoned(cache).get(&clamped).cloned() {
+        return Ok(existing);
     }
+    let built = http_client(clamped, "")?;
+    let mut guard = lock_unpoisoned(cache);
+    if guard.len() >= MAX_CACHED_WEBHOOK_CLIENTS && !guard.contains_key(&clamped) {
+        guard.clear();
+    }
+    Ok(guard.entry(clamped).or_insert(built).clone())
+}
+
+fn classify_webhook_status(status: u16) -> Result<(), PostArrError> {
+    match status {
+        200..=299 => Ok(()),
+        401 | 403 => Err(PostArrError {
+            message: "Authentication failed",
+            retryable: false,
+        }),
+        500..=599 => Err(PostArrError {
+            message: "Webhook rejected",
+            retryable: true,
+        }),
+        _ => Err(PostArrError {
+            message: "Webhook rejected",
+            retryable: false,
+        }),
+    }
+}
+
+async fn post_arr(config: &PosterizarrConfig, body: &Value) -> Result<(), PostArrError> {
+    let api_key_header = if config.api_key.is_empty() {
+        None
+    } else {
+        let mut header =
+            reqwest::header::HeaderValue::from_str(&config.api_key).map_err(|_| PostArrError {
+                message: "Invalid API key",
+                retryable: false,
+            })?;
+        header.set_sensitive(true);
+        Some(header)
+    };
+    let client = cached_webhook_client(config.timeout_ms).map_err(|message| PostArrError {
+        message,
+        retryable: false,
+    })?;
+    let mut request = client
+        .post(format!("{}/api/webhook/arr", config.server_url))
+        .json(body);
+    if let Some(header) = api_key_header {
+        request = request.header("x-api-key", header);
+    }
+    let response = request.send().await.map_err(|_| PostArrError {
+        message: "Webhook request failed",
+        retryable: true,
+    })?;
+    classify_webhook_status(response.status().as_u16())
 }
 
 #[cfg(test)]
@@ -229,5 +289,40 @@ mod tests {
         assert_eq!(logs[0].target, "209");
         assert_eq!(logs[199].target, "10");
         assert!(!format!("{view:?}{logs:?}").contains("private"));
+    }
+
+    #[test]
+    fn webhook_client_cache_reuses_timeout_buckets_and_classifies_retryable_statuses() {
+        let c1 = cached_webhook_client(500).expect("clamped to 1000ms");
+        let c2 = cached_webhook_client(1_000).expect("same 1000ms bucket");
+        let _c3 = cached_webhook_client(5_000).expect("5000ms bucket");
+        // Verify cache stores distinct normalized timeout entries without rebuilding duplicates.
+        let cache = POSTERIZARR_WEBHOOK_CLIENTS.get().unwrap();
+        assert!(lock_unpoisoned(cache).contains_key(&1_000));
+        assert!(lock_unpoisoned(cache).contains_key(&5_000));
+        drop((c1, c2));
+
+        assert_eq!(classify_webhook_status(200), Ok(()));
+        assert_eq!(
+            classify_webhook_status(503),
+            Err(PostArrError {
+                message: "Webhook rejected",
+                retryable: true,
+            })
+        );
+        assert_eq!(
+            classify_webhook_status(401),
+            Err(PostArrError {
+                message: "Authentication failed",
+                retryable: false,
+            })
+        );
+        assert_eq!(
+            classify_webhook_status(400),
+            Err(PostArrError {
+                message: "Webhook rejected",
+                retryable: false,
+            })
+        );
     }
 }
