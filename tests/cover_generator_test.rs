@@ -118,9 +118,33 @@ async fn cover_generator_config_preview_and_generate_for_physical_virtual_and_co
         .unwrap();
     assert_eq!(cfg_resp.status(), 200);
     let cfg_body: Value = cfg_resp.json().await.unwrap();
-    assert!(
-        !cfg_body["Fonts"].as_array().unwrap().is_empty(),
-        "expected built-in font list in config response"
+    assert_eq!(cfg_body["DefaultFontScale"], "standard");
+    let builtin_fonts: Vec<&Value> = cfg_body["Fonts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|f| f["IsCustom"] == false)
+        .collect();
+    assert_eq!(
+        builtin_fonts.len(),
+        11,
+        "expected 11 built-in SIL OFL fonts"
+    );
+    assert_eq!(
+        builtin_fonts
+            .iter()
+            .filter(|f| f["IsLatinOnly"] == false)
+            .count(),
+        7,
+        "expected 7 built-in CJK fonts"
+    );
+    assert_eq!(
+        builtin_fonts
+            .iter()
+            .filter(|f| f["IsLatinOnly"] == true)
+            .count(),
+        4,
+        "expected 4 built-in Latin fonts"
     );
 
     let phys_target = find_target(&cfg_body, &phys_key);
@@ -141,69 +165,92 @@ async fn cover_generator_config_preview_and_generate_for_physical_virtual_and_co
     assert_eq!(col_target["IsVirtual"], false);
     assert_eq!(col_target["DefaultAspectRatio"], "portrait_2x3");
 
-    // 3. POST /Linlang/CoverGenerator/Preview renders 1920x1080 (library) and 1000x1500 (collection).
-    let lib_preview = app
-        .post_auth("/Linlang/CoverGenerator/Preview", &admin_token)
-        .json(&json!({
-            "TargetKey": phys_key,
-            "Template": "diagonal_collage",
-            "OutputFormat": "jpeg"
-        }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(lib_preview.status(), 200);
-    assert_eq!(lib_preview.headers()[CONTENT_TYPE], "image/jpeg");
-    assert_eq!(lib_preview.headers()[CACHE_CONTROL], "no-store");
-    let palette = lib_preview
-        .headers()
-        .get("x-cover-palette")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("");
-    assert!(
-        palette.starts_with('#') && palette.len() == 7,
-        "palette={palette}"
-    );
-    let lib_preview_bytes = lib_preview.bytes().await.unwrap();
-    assert_eq!(
-        emby_metadata::images::read_image_dimensions_with_limits(&lib_preview_bytes).unwrap(),
-        (1920, 1080)
-    );
+    // 3. POST /Linlang/CoverGenerator/Preview renders all 4 templates across 16:9 / 2:3 and font scales.
+    for (template, font_scale) in [
+        ("diagonal_collage", "standard"),
+        ("layered_fan", "large"),
+        ("hero_backdrop", "compact"),
+        ("grid_collage", "large"),
+    ] {
+        let lib_preview = app
+            .post_auth("/Linlang/CoverGenerator/Preview", &admin_token)
+            .json(&json!({
+                "TargetKey": phys_key,
+                "Template": template,
+                "FontScale": font_scale,
+                "OutputFormat": "jpeg"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(lib_preview.status(), 200);
+        assert_eq!(lib_preview.headers()[CONTENT_TYPE], "image/jpeg");
+        assert_eq!(lib_preview.headers()[CACHE_CONTROL], "no-store");
+        let palette = lib_preview
+            .headers()
+            .get("x-cover-palette")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        assert!(
+            palette.starts_with('#') && palette.len() == 7,
+            "palette={palette}"
+        );
+        let lib_preview_bytes = lib_preview.bytes().await.unwrap();
+        assert_eq!(
+            emby_metadata::images::read_image_dimensions_with_limits(&lib_preview_bytes).unwrap(),
+            (1920, 1080)
+        );
 
-    let col_preview = app
-        .post_auth("/Linlang/CoverGenerator/Preview", &admin_token)
-        .json(&json!({
-            "TargetKey": col_key,
-            "Template": "grid_collage",
-            "OutputFormat": "jpeg"
-        }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(col_preview.status(), 200);
-    assert_eq!(col_preview.headers()[CONTENT_TYPE], "image/jpeg");
-    let col_preview_bytes = col_preview.bytes().await.unwrap();
-    assert_eq!(
-        emby_metadata::images::read_image_dimensions_with_limits(&col_preview_bytes).unwrap(),
-        (1000, 1500)
-    );
+        let col_preview = app
+            .post_auth("/Linlang/CoverGenerator/Preview", &admin_token)
+            .json(&json!({
+                "TargetKey": col_key,
+                "Template": template,
+                "FontScale": font_scale,
+                "OutputFormat": "jpeg"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(col_preview.status(), 200);
+        assert_eq!(col_preview.headers()[CONTENT_TYPE], "image/jpeg");
+        let col_preview_bytes = col_preview.bytes().await.unwrap();
+        assert_eq!(
+            emby_metadata::images::read_image_dimensions_with_limits(&col_preview_bytes).unwrap(),
+            (1000, 1500)
+        );
+    }
 
-    // 4. POST /Linlang/CoverGenerator/Generate applies covers to all 3 targets and serves via Emby Images API.
-    for (target_key, item_id, expected_dims, template) in [
+    // 4. POST /Linlang/CoverGenerator/Generate applies covers to all 3 targets and persists FontScale.
+    for (target_key, item_id, expected_dims, template, font_scale) in [
         (
             &phys_key,
             phys_lib,
             (1920_u32, 1080_u32),
             "diagonal_collage",
+            "large",
         ),
-        (&vlib_key, vlib_id, (1920_u32, 1080_u32), "layered_fan"),
-        (&col_key, col_id, (1000_u32, 1500_u32), "grid_collage"),
+        (
+            &vlib_key,
+            vlib_id,
+            (1920_u32, 1080_u32),
+            "layered_fan",
+            "standard",
+        ),
+        (
+            &col_key,
+            col_id,
+            (1000_u32, 1500_u32),
+            "grid_collage",
+            "compact",
+        ),
     ] {
         let gen_resp = app
             .post_auth("/Linlang/CoverGenerator/Generate", &admin_token)
             .json(&json!({
                 "TargetKey": target_key,
                 "Template": template,
+                "FontScale": font_scale,
                 "OutputFormat": "jpeg",
                 "SaveConfig": true
             }))
@@ -254,6 +301,14 @@ async fn cover_generator_config_preview_and_generate_for_physical_virtual_and_co
         );
         assert!(summary["Config"]["LastGeneratedAt"].is_string());
     }
+    assert_eq!(
+        find_target(&cfg_after, &phys_key)["Config"]["FontScale"],
+        "large"
+    );
+    assert_eq!(
+        find_target(&cfg_after, &col_key)["Config"]["FontScale"],
+        "compact"
+    );
 
     let _ = emby_db::repo::collections::delete(&pool, col_id).await;
     let _ = emby_db::repo::libraries::delete(&pool, vlib_id).await;

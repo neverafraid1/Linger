@@ -8,15 +8,12 @@ import {
   Folder,
   FolderCog,
   FolderOpen,
-  Globe,
   ImagePlus,
-  Layers,
   MoreHorizontal,
   Pencil,
   Plus,
   RefreshCw,
   Settings2,
-  SlidersHorizontal,
   Sparkles,
   Trash2,
   Tv,
@@ -25,8 +22,8 @@ import {
 } from 'lucide-react'
 import { createSingleFlightPoller } from '../lib/singleFlightPoller'
 import { api, subscribeAdminEvents } from '../api'
-import type { EmbyImportJob, ExternalList, Library, MediaPathInfo } from '../api'
-import { formatDateTime, formatRelativeTime, itemImageUrl } from '../lib/format'
+import type { EmbyImportJob, Library, MediaPathInfo } from '../api'
+import { itemImageUrl } from '../lib/format'
 import {
   COLLECTION_TYPES,
   DEFAULT_LIBRARY_OPTIONS,
@@ -34,9 +31,7 @@ import {
   type LibraryOptions,
 } from '../types/library'
 import CoverGeneratorModal, { BatchCoverGeneratorModal } from '../components/CoverGeneratorModal'
-import ExternalListModal from '../components/ExternalListModal'
 import LibraryOptionsEditor from '../components/LibraryOptionsEditor'
-import VirtualLibraryModal from '../components/VirtualLibraryModal'
 import SafeImage from '../components/SafeImage'
 import { useFeedback } from '../components/Feedback'
 import { Button, DeleteIconButton } from '../components/ui/button'
@@ -59,18 +54,8 @@ import {
 } from '../lib/viewCache'
 import { cn } from '../lib/utils'
 import { applyLibraryPathChange, libraryFolderState, type LibraryPathChange } from './librariesPathLogic'
-import { formatVirtualLibrarySummary, virtualCollectionTypeLabel } from './virtualLibraryLogic'
-import {
-  externalListOutputModeLabel,
-  externalListProviderLabel,
-  externalListStatusBadge,
-  formatAutoRefreshLabel,
-  formatExternalListProgress,
-  formatExternalListSource,
-} from './externalListLogic'
 
 const LIBRARIES_CACHE_KEY = 'page:libraries'
-const EXTERNAL_LISTS_CACHE_KEY = 'page:external-lists'
 const IMPORT_JOBS_CACHE_KEY = 'page:libraries:jobs'
 
 import {
@@ -698,16 +683,6 @@ type LibraryEditor =
   | { kind: 'folders'; id: string }
   | { kind: 'options'; id: string; original?: LibraryOptions; draft: LibraryOptions }
 
-type VirtualLibraryModalState =
-  | { mode: 'create' }
-  | { mode: 'edit'; library: Library }
-
-type ExternalListModalState =
-  | { mode: 'create' }
-  | { mode: 'edit'; list: ExternalList }
-
-type LibrariesTab = 'libraries' | 'external_lists'
-
 function libraryOptionsDraft(library: Library): LibraryOptions {
   return {
     ...DEFAULT_LIBRARY_OPTIONS,
@@ -731,47 +706,21 @@ function libraryOptionsDraft(library: Library): LibraryOptions {
 export default function LibrariesPage() {
   const { toast, confirm, confirmDelete, prompt } = useFeedback()
   const cachedLibraries = getCachedView<Library[]>(LIBRARIES_CACHE_KEY)
-  const cachedExternalLists = getCachedView<ExternalList[]>(EXTERNAL_LISTS_CACHE_KEY)
   const [libraries, setLibraries] = useState<Library[]>(() => cachedLibraries || [])
-  const [externalLists, setExternalLists] = useState<ExternalList[]>(() => cachedExternalLists || [])
   const [importJobs, setImportJobs] = useState<EmbyImportJob[]>(() => getCachedView<EmbyImportJob[]>(IMPORT_JOBS_CACHE_KEY) || [])
   const [loading, setLoading] = useState(true)
   const [hasLoaded, setHasLoaded] = useState(false)
-  const [loadingLists, setLoadingLists] = useState(true)
-  const [hasLoadedLists, setHasLoadedLists] = useState(false)
-  const [listsError, setListsError] = useState('')
   const librariesSeqRef = useRef(0)
-  const listsSeqRef = useRef(0)
-  const [activeTab, setActiveTab] = useState<LibrariesTab>('libraries')
   const [scanning, setScanning] = useState(false)
   const [scanningLibraryId, setScanningLibraryId] = useState<string | null>(null)
-  const [syncingListIds, setSyncingListIds] = useState<Record<string, boolean>>({})
   const navigate = useNavigate()
   const [showCreate, setShowCreate] = useState(false)
   const [coverModalTarget, setCoverModalTarget] = useState<{ key: string; name?: string } | null>(null)
   const [showBatchCovers, setShowBatchCovers] = useState(false)
-  const [virtualModal, setVirtualModal] = useState<VirtualLibraryModalState | null>(null)
-  const [externalListModal, setExternalListModal] = useState<ExternalListModalState | null>(null)
   const [editor, setEditor] = useState<LibraryEditor | null>(null)
-  const selectedLibrary = libraries.find(lib => lib.Id === editor?.id)
   const physicalLibraries = useMemo(() => libraries.filter(lib => !lib.IsVirtual), [libraries])
-  const physicalNameById = useMemo(
-    () => Object.fromEntries(physicalLibraries.map(lib => [lib.Id, lib.Name])),
-    [physicalLibraries],
-  )
-  const externalListById = useMemo(
-    () => Object.fromEntries(externalLists.map(item => [item.Id, item])),
-    [externalLists],
-  )
-  const externalListByTargetLibraryId = useMemo(
-    () =>
-      Object.fromEntries(
-        externalLists
-          .filter(item => Boolean(item.TargetLibraryId))
-          .map(item => [item.TargetLibraryId as string, item]),
-      ),
-    [externalLists],
-  )
+  const hasVirtualLibraries = useMemo(() => libraries.some(lib => Boolean(lib.IsVirtual)), [libraries])
+  const selectedLibrary = physicalLibraries.find(lib => lib.Id === editor?.id)
   const [savingOptions, setSavingOptions] = useState(false)
   const [error, setError] = useState('')
   const coverInputs = useRef<Record<string, HTMLInputElement | null>>({})
@@ -790,32 +739,13 @@ export default function LibrariesPage() {
       setLibraries(Items)
       setCachedView(LIBRARIES_CACHE_KEY, Items)
       setHasLoaded(true)
-      setEditor(current => current && Items.some(lib => lib.Id === current.id) ? current : null)
+      setEditor(current => current && Items.some(lib => !lib.IsVirtual && lib.Id === current.id) ? current : null)
     } catch (err) {
       if (seq === librariesSeqRef.current) {
         setError(err instanceof Error ? err.message : '媒体库加载失败')
       }
     } finally {
       if (seq === librariesSeqRef.current) setLoading(false)
-    }
-  }, [])
-
-  const loadExternalLists = useCallback(async () => {
-    const seq = ++listsSeqRef.current
-    setLoadingLists(true)
-    setListsError('')
-    try {
-      const { Items } = await api.getExternalLists()
-      if (seq !== listsSeqRef.current) return
-      setExternalLists(Items)
-      setCachedView(EXTERNAL_LISTS_CACHE_KEY, Items)
-      setHasLoadedLists(true)
-    } catch (err) {
-      if (seq === listsSeqRef.current) {
-        setListsError(err instanceof Error ? err.message : '外部榜单加载失败')
-      }
-    } finally {
-      if (seq === listsSeqRef.current) setLoadingLists(false)
     }
   }, [])
 
@@ -863,15 +793,13 @@ export default function LibrariesPage() {
   const loadImportJobs = poller.refresh
   useEffect(() => {
     void loadLibraries()
-    void loadExternalLists()
     poller.start()
     return () => {
       poller.stop()
       librariesSeqRef.current++
-      listsSeqRef.current++
       importJobsSeqRef.current++
     }
-  }, [loadExternalLists, loadLibraries, poller])
+  }, [loadLibraries, poller])
 
   useEffect(() => {
     return subscribeAdminEvents(event => {
@@ -953,92 +881,15 @@ export default function LibrariesPage() {
     }
   }
 
-  function findLinkedExternalList(lib: Library): ExternalList | undefined {
-    if (!lib.IsVirtual || lib.VirtualLibraryConfig?.Mode !== 'external_list') return undefined
-    const listId = lib.VirtualLibraryConfig.ExternalListId
-    if (listId && externalListById[listId]) return externalListById[listId]
-    return externalListByTargetLibraryId[lib.Id]
-  }
-
   function handleDelete(lib: Library) {
-    const isVirtual = Boolean(lib.IsVirtual)
-    const linkedExternalList = findLinkedExternalList(lib)
-    if (linkedExternalList) {
-      return confirmDelete({
-        title: `删除外部榜单虚拟库「${lib.Name}」`,
-        description: '将同时删除关联的外部榜单配置与该虚拟媒体库，不影响任何物理媒体库与磁盘文件。',
-        remove: () => api.deleteExternalList(linkedExternalList.Id, true),
-        onSuccess: () => {
-          invalidateLibraryRelatedCaches()
-          deleteCachedView(EXTERNAL_LISTS_CACHE_KEY)
-          deleteCachedView(LIBRARIES_CACHE_KEY)
-          toast.success('已删除外部榜单及关联虚拟库')
-          void loadExternalLists()
-          void loadLibraries()
-        },
-      })
-    }
     return confirmDelete({
-      title: isVirtual ? `删除虚拟媒体库「${lib.Name}」` : `删除媒体库「${lib.Name}」`,
-      description: isVirtual
-        ? '仅删除该虚拟媒体库与规则配置，不影响任何物理媒体库与磁盘文件。'
-        : '仅删除库配置与索引，不会删除磁盘上的媒体文件。',
-      remove: () => (isVirtual ? api.deleteVirtualLibrary(lib.Id) : api.deleteLibrary(lib.Id)),
+      title: `删除媒体库「${lib.Name}」`,
+      description: '仅删除库配置与索引，不会删除磁盘上的媒体文件。',
+      remove: () => api.deleteLibrary(lib.Id),
       onSuccess: () => {
         invalidateLibraryRelatedCaches()
-        toast.success(isVirtual ? '已删除虚拟媒体库' : '已删除媒体库')
-        void loadLibraries()
-        if (isVirtual) void loadExternalLists()
-      },
-    })
-  }
-
-  async function handleSyncExternalList(list: ExternalList) {
-    if (syncingListIds[list.Id]) return
-    setSyncingListIds(current => ({ ...current, [list.Id]: true }))
-    try {
-      const res = await api.syncExternalList(list.Id)
-      setExternalLists(current => {
-        const next = current.map(item => item.Id === list.Id ? res.List : item)
-        setCachedView(EXTERNAL_LISTS_CACHE_KEY, next)
-        return next
-      })
-      invalidateLibraryRelatedCaches()
-      if (res.SyncedCollectionItems != null) {
-        toast.success(
-          `「${list.Name}」同步完成：已入库 ${res.MatchedEntries} / ${res.TotalEntries} 条，合集更新 ${res.SyncedCollectionItems} 条`,
-        )
-      } else {
-        toast.success(`「${list.Name}」同步完成：已入库 ${res.MatchedEntries} / ${res.TotalEntries} 条`)
-      }
-      void loadLibraries()
-    } catch (err) {
-      toast.error(err instanceof Error ? err.message : '同步外部榜单失败')
-      void loadExternalLists()
-    } finally {
-      setSyncingListIds(current => {
-        const next = { ...current }
-        delete next[list.Id]
-        return next
-      })
-    }
-  }
-
-  function handleDeleteExternalList(list: ExternalList) {
-    const targetDesc =
-      list.OutputMode === 'collection'
-        ? '将同时删除关联的智能合集，不会删除磁盘上的任何媒体文件。'
-        : '将同时删除关联的虚拟媒体库，不会删除磁盘上的任何媒体文件。'
-    return confirmDelete({
-      title: `删除外部榜单「${list.Name}」`,
-      description: targetDesc,
-      remove: () => api.deleteExternalList(list.Id, true),
-      onSuccess: () => {
-        invalidateLibraryRelatedCaches()
-        deleteCachedView(EXTERNAL_LISTS_CACHE_KEY)
         deleteCachedView(LIBRARIES_CACHE_KEY)
-        toast.success('已删除外部榜单')
-        void loadExternalLists()
+        toast.success('已删除媒体库')
         void loadLibraries()
       },
     })
@@ -1055,9 +906,9 @@ export default function LibrariesPage() {
     try {
       await api.renameLibrary(lib.Id, next)
       invalidateLibraryRelatedCaches()
+      deleteCachedView(LIBRARIES_CACHE_KEY)
       toast.success('已重命名')
       loadLibraries()
-      if (lib.IsVirtual) void loadExternalLists()
     } catch (err) {
       toast.error(err instanceof Error ? err.message : '重命名失败')
     }
@@ -1116,491 +967,202 @@ export default function LibrariesPage() {
     <div>
       <PageHeader
         title="媒体库"
-        count={activeTab === 'libraries' ? libraries.length : externalLists.length}
+        count={physicalLibraries.length}
         actions={
-          activeTab === 'libraries' ? (
-            <>
-              <Button variant="secondary" onClick={() => navigate('/emby-migration')}>
-                <Download className="h-4 w-4" />
-                从 Emby 迁移
-              </Button>
-              <Button variant="secondary" onClick={handleScanAll} disabled={scanning}>
-                <RefreshCw className={cn('h-4 w-4', scanning && 'animate-spin')} />
-                扫描全部
-              </Button>
-              <Button variant="secondary" onClick={() => setShowBatchCovers(true)}>
-                <WandSparkles className="h-4 w-4" />
-                批量生成封面
-              </Button>
-              <Button variant="secondary" onClick={() => setExternalListModal({ mode: 'create' })}>
-                <Globe className="h-4 w-4" />
-                新建外部榜单
-              </Button>
-              <Button variant="secondary" onClick={() => setVirtualModal({ mode: 'create' })}>
-                <Sparkles className="h-4 w-4" />
-                新建虚拟库
-              </Button>
+          <>
+            <Button variant="secondary" onClick={() => navigate('/emby-migration')}>
+              <Download className="h-4 w-4" />
+              从 Emby 迁移
+            </Button>
+            <Button variant="secondary" onClick={handleScanAll} disabled={scanning}>
+              <RefreshCw className={cn('h-4 w-4', scanning && 'animate-spin')} />
+              扫描全部
+            </Button>
+            <Button variant="secondary" onClick={() => setShowBatchCovers(true)}>
+              <WandSparkles className="h-4 w-4" />
+              批量生成封面
+            </Button>
+            <Button variant="primary" onClick={() => setShowCreate(true)}>
+              <Plus className="h-4 w-4" />
+              新建媒体库
+            </Button>
+          </>
+        }
+      />
+
+      {hasVirtualLibraries && (
+        <div className="mb-4 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-accent/20 bg-accent-soft/40 px-4 py-2.5 text-xs text-ink-muted">
+          <div className="flex items-center gap-2">
+            <Sparkles className="h-3.5 w-3.5 text-accent shrink-0" />
+            <span>
+              虚拟媒体库、按条件智能合集与外部榜单已统一迁移至 <strong className="font-semibold text-ink">扩展 → 智能编排</strong>
+            </span>
+          </div>
+          <Button
+            variant="ghost"
+            size="sm"
+            className="h-7 px-2.5 text-xs text-accent hover:text-accent"
+            onClick={() => navigate('/smart-curation')}
+          >
+            智能编排（虚拟库与榜单） →
+          </Button>
+        </div>
+      )}
+
+      {error && (
+        <AlertBanner
+          tone="error"
+          action={!hasLoaded && <Button size="sm" onClick={() => void loadLibraries()}>重试</Button>}
+        >
+          {error}
+        </AlertBanner>
+      )}
+
+      <ImportJobsPanel jobs={importJobs} onDismiss={job => void handleDismissImportJob(job)} />
+
+      {loading && !hasLoaded && !cachedLibraries ? (
+        <LoadingState />
+      ) : physicalLibraries.length === 0 ? (
+        <Card>
+          <EmptyState
+            icon={<Folder className="h-5 w-5" />}
+            title="暂无物理媒体库"
+            action={
               <Button variant="primary" onClick={() => setShowCreate(true)}>
                 <Plus className="h-4 w-4" />
                 新建媒体库
               </Button>
-            </>
-          ) : (
-            <>
-              <Button variant="secondary" onClick={() => void loadExternalLists()} disabled={loadingLists}>
-                <RefreshCw className={cn('h-4 w-4', loadingLists && 'animate-spin')} />
-                刷新
-              </Button>
-              <Button variant="primary" onClick={() => setExternalListModal({ mode: 'create' })}>
-                <Globe className="h-4 w-4" />
-                新建外部榜单
-              </Button>
-            </>
-          )
-        }
-      />
-
-      <div className="mb-5 inline-flex items-center gap-1 rounded-xl border border-line bg-subtle/60 p-1">
-        <button
-          type="button"
-          onClick={() => setActiveTab('libraries')}
-          className={cn(
-            'inline-flex h-8 items-center gap-1.5 rounded-lg px-3 text-[13px] font-medium transition-colors',
-            activeTab === 'libraries'
-              ? 'bg-surface text-ink shadow-2xs font-semibold'
-              : 'text-ink-muted hover:text-ink',
-          )}
-        >
-          <Folder className="h-3.5 w-3.5" />
-          <span>媒体库 ({libraries.length})</span>
-        </button>
-        <button
-          type="button"
-          onClick={() => setActiveTab('external_lists')}
-          className={cn(
-            'inline-flex h-8 items-center gap-1.5 rounded-lg px-3 text-[13px] font-medium transition-colors',
-            activeTab === 'external_lists'
-              ? 'bg-surface text-ink shadow-2xs font-semibold'
-              : 'text-ink-muted hover:text-ink',
-          )}
-        >
-          <Globe className="h-3.5 w-3.5" />
-          <span>外部榜单 ({externalLists.length})</span>
-        </button>
-      </div>
-
-      {activeTab === 'libraries' ? (
-        <>
-          {error && (
-            <AlertBanner
-              tone="error"
-              action={!hasLoaded && <Button size="sm" onClick={() => void loadLibraries()}>重试</Button>}
-            >
-              {error}
-            </AlertBanner>
-          )}
-
-          <ImportJobsPanel jobs={importJobs} onDismiss={job => void handleDismissImportJob(job)} />
-
-          {loading && !hasLoaded && !cachedLibraries ? (
-            <LoadingState />
-          ) : libraries.length === 0 ? (
-            <Card>
-              <EmptyState
-                icon={<Folder className="h-5 w-5" />}
-                title="暂无媒体库"
-                action={
-                  <Button variant="primary" onClick={() => setShowCreate(true)}>
-                    <Plus className="h-4 w-4" />
-                    新建媒体库
-                  </Button>
-                }
-              />
-            </Card>
-          ) : (
-            <div className="grid grid-cols-1 gap-3">
-              {libraries.map(lib => {
-                const isVirtual = Boolean(lib.IsVirtual)
-                const isExternalListLibrary = isVirtual && lib.VirtualLibraryConfig?.Mode === 'external_list'
-                const linkedExternalList = findLinkedExternalList(lib)
-                const virtualSummary = isVirtual
-                  ? formatVirtualLibrarySummary(lib.VirtualLibraryConfig, physicalNameById)
-                  : []
-                return (
-                <Card key={lib.Id} className="p-4">
-                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-                    <div className="flex items-center gap-4 min-w-0 flex-1">
-                      <div
-                        className={cn(
-                          'relative h-16 w-28 shrink-0 overflow-hidden rounded-lg border flex items-center justify-center',
-                          isVirtual && !lib.PrimaryImageTag
-                            ? 'border-accent/25 bg-accent-soft/60'
-                            : 'border-line bg-subtle',
-                        )}
-                      >
-                        <SafeImage
-                          src={
-                            lib.PrimaryImageTag
-                              ? itemImageUrl(lib.Id, 'Primary', { tag: lib.PrimaryImageTag })
-                              : null
-                          }
-                          alt={lib.Name}
-                          className="h-full w-full object-cover"
-                          fallback={
-                            isExternalListLibrary ? (
-                              <Globe className="h-5 w-5 text-accent" />
-                            ) : isVirtual ? (
-                              <Sparkles className="h-5 w-5 text-accent" />
-                            ) : lib.CollectionType === 'tvshows' ? (
-                              <Tv className="h-5 w-5 text-ink-faint" />
-                            ) : (
-                              <Film className="h-5 w-5 text-ink-faint" />
-                            )
-                          }
-                        />
-                      </div>
-                      <div className="min-w-0 flex-1">
-                        <div className="flex items-center gap-2 flex-wrap">
-                          <span className="text-[15px] font-semibold text-ink truncate">{lib.Name}</span>
-                          {isExternalListLibrary ? (
-                            <>
-                              <Badge tone="accent">
-                                <Globe className="h-3 w-3" />
-                                外部榜单
-                              </Badge>
-                              <Badge tone="neutral">{virtualCollectionTypeLabel(lib.CollectionType)}</Badge>
-                              {linkedExternalList?.ShowMissingItems && (
-                                <Badge tone="neutral">完整榜单</Badge>
-                              )}
-                            </>
-                          ) : isVirtual ? (
-                            <>
-                              <Badge tone="accent">
-                                <Sparkles className="h-3 w-3" />
-                                虚拟库
-                              </Badge>
-                              <Badge tone="neutral">{virtualCollectionTypeLabel(lib.CollectionType)}</Badge>
-                            </>
-                          ) : (
-                            <Badge tone="accent">{typeLabel(lib.CollectionType)}</Badge>
-                          )}
-                        </div>
-                        {isExternalListLibrary ? (
-                          <div className="mt-1.5 flex flex-wrap gap-1.5">
-                            {linkedExternalList && (
-                              <>
-                                <span className="inline-flex items-center rounded-md border border-line bg-subtle/80 px-2 py-0.5 text-[11.5px] text-ink-muted">
-                                  {externalListProviderLabel(linkedExternalList.Provider)}
-                                </span>
-                                <span className="inline-flex items-center rounded-md border border-line bg-subtle/80 px-2 py-0.5 text-[11.5px] text-ink-muted tabular-nums">
-                                  {formatExternalListProgress(linkedExternalList)}
-                                </span>
-                              </>
-                            )}
-                            {virtualSummary.map(tag => (
-                              <span
-                                key={tag}
-                                className="inline-flex items-center rounded-md border border-line bg-subtle/80 px-2 py-0.5 text-[11.5px] text-ink-muted"
-                              >
-                                {tag}
-                              </span>
-                            ))}
-                            {!linkedExternalList && virtualSummary.length === 0 && (
-                              <span className="text-xs text-ink-faint">由外部榜单驱动的动态虚拟媒体库</span>
-                            )}
-                          </div>
-                        ) : isVirtual ? (
-                          <div className="mt-1.5 flex flex-wrap gap-1.5">
-                            {virtualSummary.length > 0 ? (
-                              virtualSummary.map(tag => (
-                                <span
-                                  key={tag}
-                                  className="inline-flex items-center rounded-md border border-line bg-subtle/80 px-2 py-0.5 text-[11.5px] text-ink-muted"
-                                >
-                                  {tag}
-                                </span>
-                              ))
-                            ) : (
-                              <span className="text-xs text-ink-faint">匹配全部有权限的媒体内容</span>
-                            )}
-                          </div>
+            }
+          />
+        </Card>
+      ) : (
+        <div className="grid grid-cols-1 gap-3">
+          {physicalLibraries.map(lib => (
+            <Card key={lib.Id} className="p-4">
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+                <div className="flex items-center gap-4 min-w-0 flex-1">
+                  <div className="relative h-16 w-28 shrink-0 overflow-hidden rounded-lg border border-line bg-subtle flex items-center justify-center">
+                    <SafeImage
+                      src={
+                        lib.PrimaryImageTag
+                          ? itemImageUrl(lib.Id, 'Primary', { tag: lib.PrimaryImageTag })
+                          : null
+                      }
+                      alt={lib.Name}
+                      className="h-full w-full object-cover"
+                      fallback={
+                        lib.CollectionType === 'tvshows' ? (
+                          <Tv className="h-5 w-5 text-ink-faint" />
                         ) : (
-                          <div className="mt-1.5 flex flex-wrap gap-x-3 gap-y-1">
-                            {lib.Locations?.length ? (
-                              lib.Locations.map(location => (
-                                <span key={location} className="font-mono text-xs text-ink-muted break-all">
-                                  {location}
-                                </span>
-                              ))
-                            ) : (
-                              <span className="text-xs text-ink-faint">未配置目录</span>
-                            )}
-                          </div>
-                        )}
-                      </div>
+                          <Film className="h-5 w-5 text-ink-faint" />
+                        )
+                      }
+                    />
+                  </div>
+                  <div className="min-w-0 flex-1">
+                    <div className="flex items-center gap-2 flex-wrap">
+                      <span className="text-[15px] font-semibold text-ink truncate">{lib.Name}</span>
+                      <Badge tone="accent">{typeLabel(lib.CollectionType)}</Badge>
                     </div>
-
-                    <div className="flex items-center gap-1.5 flex-wrap sm:justify-end shrink-0">
-                      <input
-                        ref={el => { coverInputs.current[lib.Id] = el }}
-                        type="file"
-                        accept="image/*"
-                        hidden
-                        onChange={e => {
-                          const file = e.target.files?.[0]
-                          if (file) void handleUploadCover(lib, file)
-                          e.currentTarget.value = ''
-                        }}
-                      />
-                      {isExternalListLibrary ? (
-                        <Button
-                          variant="secondary"
-                          size="sm"
-                          disabled={!hasLoaded || loading}
-                          onClick={() => {
-                            if (linkedExternalList) {
-                              setExternalListModal({ mode: 'edit', list: linkedExternalList })
-                            } else {
-                              setActiveTab('external_lists')
-                            }
-                          }}
-                        >
-                          <Globe className="h-3.5 w-3.5" />
-                          编辑榜单
-                        </Button>
-                      ) : isVirtual ? (
-                        <Button
-                          variant="secondary"
-                          size="sm"
-                          disabled={!hasLoaded || loading}
-                          onClick={() => setVirtualModal({ mode: 'edit', library: lib })}
-                        >
-                          <SlidersHorizontal className="h-3.5 w-3.5" />
-                          编辑规则
-                        </Button>
+                    <div className="mt-1.5 flex flex-wrap gap-x-3 gap-y-1">
+                      {lib.Locations?.length ? (
+                        lib.Locations.map(location => (
+                          <span key={location} className="font-mono text-xs text-ink-muted break-all">
+                            {location}
+                          </span>
+                        ))
                       ) : (
-                        <>
-                          <Button
-                            variant="secondary"
-                            size="sm"
-                            onClick={() => void handleLibraryScan(lib)}
-                            disabled={scanningLibraryId === lib.Id}
-                          >
-                            <RefreshCw className={cn('h-3.5 w-3.5', scanningLibraryId === lib.Id && 'animate-spin')} />
-                            扫描
-                          </Button>
-                          <Button
-                            variant="secondary"
-                            size="sm"
-                            disabled={!hasLoaded || loading || savingOptions}
-                            onClick={() => setEditor({ kind: 'folders', id: lib.Id })}
-                          >
-                            <FolderCog className="h-3.5 w-3.5" />
-                            目录
-                          </Button>
-                          <Button
-                            variant="secondary"
-                            size="sm"
-                            disabled={!hasLoaded || loading || savingOptions}
-                            onClick={() => setEditor({
-                              kind: 'options',
-                              id: lib.Id,
-                              original: lib.LibraryOptions,
-                              draft: libraryOptionsDraft(lib),
-                            })}
-                          >
-                            <Settings2 className="h-3.5 w-3.5" />
-                            设置
-                          </Button>
-                        </>
+                        <span className="text-xs text-ink-faint">未配置目录</span>
                       )}
-                      <Button
-                        variant="secondary"
-                        size="sm"
-                        onClick={() => setCoverModalTarget({ key: `library:${lib.Id}`, name: lib.Name })}
-                      >
-                        <WandSparkles className="h-3.5 w-3.5" />
-                        生成封面
-                      </Button>
-                      <DropdownMenu>
-                        <DropdownMenuTrigger asChild>
-                          <Button variant="ghost" size="icon-sm" aria-label="更多操作">
-                            <MoreHorizontal className="h-4 w-4" />
-                          </Button>
-                        </DropdownMenuTrigger>
-                        <DropdownMenuContent align="end">
-                          {!isExternalListLibrary && (
-                            <DropdownMenuItem onSelect={() => void handleRename(lib)}>
-                              <Pencil className="h-3.5 w-3.5 text-ink-muted" />
-                              重命名
-                            </DropdownMenuItem>
-                          )}
-                          <DropdownMenuItem onSelect={() => coverInputs.current[lib.Id]?.click()}>
-                            <ImagePlus className="h-3.5 w-3.5 text-ink-muted" />
-                            上传封面
-                          </DropdownMenuItem>
-                          {lib.PrimaryImageTag && (
-                            <DropdownMenuItem onSelect={() => void handleDeleteCover(lib)}>
-                              <Trash2 className="h-3.5 w-3.5 text-ink-muted" />
-                              删除封面
-                            </DropdownMenuItem>
-                          )}
-                          <DropdownMenuSeparator />
-                          <DropdownMenuItem danger onSelect={() => void handleDelete(lib)}>
-                            <Trash2 className="h-3.5 w-3.5" />
-                            删除媒体库
-                          </DropdownMenuItem>
-                        </DropdownMenuContent>
-                      </DropdownMenu>
                     </div>
                   </div>
-                </Card>
-                )
-              })}
-            </div>
-          )}
-        </>
-      ) : (
-        <>
-          {listsError && (
-            <AlertBanner
-              tone="error"
-              action={!hasLoadedLists && <Button size="sm" onClick={() => void loadExternalLists()}>重试</Button>}
-            >
-              {listsError}
-            </AlertBanner>
-          )}
+                </div>
 
-          {loadingLists && !hasLoadedLists && !cachedExternalLists ? (
-            <LoadingState />
-          ) : externalLists.length === 0 ? (
-            <Card>
-              <EmptyState
-                icon={<Globe className="h-5 w-5" />}
-                title="暂无外部榜单"
-                action={
-                  <Button variant="primary" onClick={() => setExternalListModal({ mode: 'create' })}>
-                    <Globe className="h-4 w-4" />
-                    新建外部榜单
+                <div className="flex items-center gap-1.5 flex-wrap sm:justify-end shrink-0">
+                  <input
+                    ref={el => { coverInputs.current[lib.Id] = el }}
+                    type="file"
+                    accept="image/*"
+                    hidden
+                    onChange={e => {
+                      const file = e.target.files?.[0]
+                      if (file) void handleUploadCover(lib, file)
+                      e.currentTarget.value = ''
+                    }}
+                  />
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    onClick={() => void handleLibraryScan(lib)}
+                    disabled={scanningLibraryId === lib.Id}
+                  >
+                    <RefreshCw className={cn('h-3.5 w-3.5', scanningLibraryId === lib.Id && 'animate-spin')} />
+                    扫描
                   </Button>
-                }
-              />
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    disabled={!hasLoaded || loading || savingOptions}
+                    onClick={() => setEditor({ kind: 'folders', id: lib.Id })}
+                  >
+                    <FolderCog className="h-3.5 w-3.5" />
+                    目录
+                  </Button>
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    disabled={!hasLoaded || loading || savingOptions}
+                    onClick={() => setEditor({
+                      kind: 'options',
+                      id: lib.Id,
+                      original: lib.LibraryOptions,
+                      draft: libraryOptionsDraft(lib),
+                    })}
+                  >
+                    <Settings2 className="h-3.5 w-3.5" />
+                    设置
+                  </Button>
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    onClick={() => setCoverModalTarget({ key: `library:${lib.Id}`, name: lib.Name })}
+                  >
+                    <WandSparkles className="h-3.5 w-3.5" />
+                    生成封面
+                  </Button>
+                  <DropdownMenu>
+                    <DropdownMenuTrigger asChild>
+                      <Button variant="ghost" size="icon-sm" aria-label="更多操作">
+                        <MoreHorizontal className="h-4 w-4" />
+                      </Button>
+                    </DropdownMenuTrigger>
+                    <DropdownMenuContent align="end">
+                      <DropdownMenuItem onSelect={() => void handleRename(lib)}>
+                        <Pencil className="h-3.5 w-3.5 text-ink-muted" />
+                        重命名
+                      </DropdownMenuItem>
+                      <DropdownMenuItem onSelect={() => coverInputs.current[lib.Id]?.click()}>
+                        <ImagePlus className="h-3.5 w-3.5 text-ink-muted" />
+                        上传封面
+                      </DropdownMenuItem>
+                      {lib.PrimaryImageTag && (
+                        <DropdownMenuItem onSelect={() => void handleDeleteCover(lib)}>
+                          <Trash2 className="h-3.5 w-3.5 text-ink-muted" />
+                          删除封面
+                        </DropdownMenuItem>
+                      )}
+                      <DropdownMenuSeparator />
+                      <DropdownMenuItem danger onSelect={() => void handleDelete(lib)}>
+                        <Trash2 className="h-3.5 w-3.5" />
+                        删除媒体库
+                      </DropdownMenuItem>
+                    </DropdownMenuContent>
+                  </DropdownMenu>
+                </div>
+              </div>
             </Card>
-          ) : (
-            <div className="grid grid-cols-1 gap-3">
-              {externalLists.map(list => {
-                const status = externalListStatusBadge(list)
-                const isSyncing = Boolean(syncingListIds[list.Id])
-                const sourceText = formatExternalListSource(list)
-                const scopeNames = list.SourceLibraryIds.map(id => physicalNameById[id] || `#${id}`)
-                return (
-                  <Card key={list.Id} className="p-4">
-                    <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-4">
-                      <div className="flex items-start gap-3.5 min-w-0 flex-1">
-                        <div className="flex h-11 w-11 shrink-0 items-center justify-center rounded-xl border border-accent/25 bg-accent-soft/60 text-accent">
-                          {list.OutputMode === 'collection' ? (
-                            <Layers className="h-5 w-5" />
-                          ) : (
-                            <Globe className="h-5 w-5" />
-                          )}
-                        </div>
-                        <div className="min-w-0 flex-1">
-                          <div className="flex items-center gap-2 flex-wrap">
-                            <span className="text-[15px] font-semibold text-ink truncate">{list.Name}</span>
-                            <Badge tone="accent">{externalListProviderLabel(list.Provider)}</Badge>
-                            <Badge tone="neutral">{externalListOutputModeLabel(list.OutputMode)}</Badge>
-                            <Badge tone="neutral">{virtualCollectionTypeLabel(list.CollectionType)}</Badge>
-                            {list.ShowMissingItems && <Badge tone="accent">完整榜单</Badge>}
-                            <Badge tone={status.tone}>{status.label}</Badge>
-                            {!list.Enabled && <Badge tone="neutral">已停用</Badge>}
-                          </div>
-
-                          <div className="mt-1.5 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-ink-muted tabular-nums">
-                            <span className="font-medium text-ink">{formatExternalListProgress(list)}</span>
-                            {sourceText && (
-                              <span
-                                className="font-mono text-ink-muted truncate max-w-[360px]"
-                                title={sourceText}
-                              >
-                                {sourceText}
-                              </span>
-                            )}
-                            <span>{formatAutoRefreshLabel(list.AutoRefreshHours)}</span>
-                            {list.LastSyncedAt && (
-                              <span title={formatDateTime(list.LastSyncedAt)}>
-                                上次同步：{formatRelativeTime(list.LastSyncedAt, {
-                                  justNow: true,
-                                  includeTimeOnFallback: true,
-                                })}
-                              </span>
-                            )}
-                          </div>
-
-                          {(scopeNames.length > 0 || list.MaxItems != null || list.PinnedItemIds.length > 0) && (
-                            <div className="mt-2 flex flex-wrap gap-1.5">
-                              {scopeNames.length > 0 && (
-                                <span className="inline-flex items-center rounded-md border border-line bg-subtle/80 px-2 py-0.5 text-[11.5px] text-ink-muted">
-                                  来源：{scopeNames.join('、')}
-                                </span>
-                              )}
-                              {list.MaxItems != null && (
-                                <span className="inline-flex items-center rounded-md border border-line bg-subtle/80 px-2 py-0.5 text-[11.5px] text-ink-muted tabular-nums">
-                                  上限 {list.MaxItems} 条
-                                </span>
-                              )}
-                              {list.PinnedItemIds.length > 0 && (
-                                <span className="inline-flex items-center rounded-md border border-line bg-subtle/80 px-2 py-0.5 text-[11.5px] text-ink-muted tabular-nums">
-                                  置顶 {list.PinnedItemIds.length} 条
-                                </span>
-                              )}
-                            </div>
-                          )}
-                        </div>
-                      </div>
-
-                      <div className="flex items-center gap-1.5 flex-wrap sm:justify-end shrink-0">
-                        <Button
-                          variant="secondary"
-                          size="sm"
-                          disabled={isSyncing}
-                          onClick={() => void handleSyncExternalList(list)}
-                        >
-                          <RefreshCw className={cn('h-3.5 w-3.5', isSyncing && 'animate-spin')} />
-                          {isSyncing ? '同步中...' : '立即同步'}
-                        </Button>
-                        <Button
-                          variant="secondary"
-                          size="sm"
-                          disabled={isSyncing}
-                          onClick={() => setExternalListModal({ mode: 'edit', list })}
-                        >
-                          <Pencil className="h-3.5 w-3.5" />
-                          编辑
-                        </Button>
-                        <Button
-                          variant="ghost"
-                          size="sm"
-                          className="text-danger hover:bg-danger-soft hover:text-danger"
-                          disabled={isSyncing}
-                          onClick={() => void handleDeleteExternalList(list)}
-                        >
-                          <Trash2 className="h-3.5 w-3.5" />
-                          删除
-                        </Button>
-                      </div>
-                    </div>
-
-                    {list.LastError && (
-                      <AlertBanner tone="error" className="mt-3 mb-0">
-                        {list.LastError}
-                      </AlertBanner>
-                    )}
-                  </Card>
-                )
-              })}
-            </div>
-          )}
-        </>
+          ))}
+        </div>
       )}
 
       {showCreate && (
@@ -1608,36 +1170,8 @@ export default function LibrariesPage() {
           onClose={() => setShowCreate(false)}
           onCreated={() => {
             invalidateLibraryRelatedCaches()
-            loadLibraries()
-          }}
-        />
-      )}
-
-      {virtualModal && (
-        <VirtualLibraryModal
-          key={virtualModal.mode === 'edit' ? virtualModal.library.Id : 'create'}
-          library={virtualModal.mode === 'edit' ? virtualModal.library : undefined}
-          physicalLibraries={physicalLibraries}
-          onClose={() => setVirtualModal(null)}
-          onSaved={() => {
-            invalidateLibraryRelatedCaches()
-            void loadLibraries()
-          }}
-        />
-      )}
-
-      {externalListModal && (
-        <ExternalListModal
-          key={externalListModal.mode === 'edit' ? externalListModal.list.Id : 'create'}
-          list={externalListModal.mode === 'edit' ? externalListModal.list : undefined}
-          physicalLibraries={physicalLibraries}
-          onClose={() => setExternalListModal(null)}
-          onSaved={() => {
-            invalidateLibraryRelatedCaches()
-            deleteCachedView(EXTERNAL_LISTS_CACHE_KEY)
             deleteCachedView(LIBRARIES_CACHE_KEY)
-            void loadExternalLists()
-            void loadLibraries()
+            loadLibraries()
           }}
         />
       )}

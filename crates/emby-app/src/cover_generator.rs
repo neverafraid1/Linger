@@ -13,10 +13,11 @@ use chrono::Utc;
 use emby_core::concurrency::KeyedAsyncLocks;
 use emby_core::cover_generator::{
     COVER_GENERATOR_SETTING_KEY, CUSTOM_FONT_PREFIX, CoverAspectRatio, CoverColorMode,
-    CoverGeneratorConfig, CoverImageFormat, CoverSelectionMode, CoverTargetConfig, CoverTargetKind,
-    CoverTemplate, DEFAULT_COVER_ENGLISH_FONT, DEFAULT_COVER_FONT, ResolvedCoverTargetConfig,
-    default_english_subtitle_for_kind, format_cover_target_key, normalize_hex_color,
-    parse_cover_target_key, parse_custom_font_id, sanitize_custom_font_filename,
+    CoverFontScale, CoverGeneratorConfig, CoverImageFormat, CoverSelectionMode, CoverTargetConfig,
+    CoverTargetKind, CoverTemplate, DEFAULT_COVER_ENGLISH_FONT, DEFAULT_COVER_FONT,
+    ResolvedCoverTargetConfig, default_english_subtitle_for_kind, format_cover_target_key,
+    normalize_hex_color, parse_cover_target_key, parse_custom_font_id,
+    sanitize_custom_font_filename,
 };
 use emby_core::error::{AppError, AppResult};
 use emby_core::state::AppState;
@@ -28,10 +29,10 @@ use emby_db::repo::VisibilityPolicy;
 use emby_db::repo::items::{ItemQuery, VirtualLibraryQuery};
 use emby_dto::admin::cover_generator::{
     CoverAspectRatioDto, CoverBatchGenerateResponse, CoverBatchItemResultDto,
-    CoverBatchItemStatusDto, CoverColorModeDto, CoverFontInfoDto, CoverGenerateRequest,
-    CoverGenerateResponse, CoverGeneratorConfigResponse, CoverImageFormatDto, CoverPreviewRequest,
-    CoverSelectionModeDto, CoverTargetConfigDto, CoverTargetConfigPatchDto, CoverTargetKindDto,
-    CoverTargetSummaryDto, CoverTemplateDto, UpdateCoverGeneratorConfigRequest,
+    CoverBatchItemStatusDto, CoverColorModeDto, CoverFontInfoDto, CoverFontScaleDto,
+    CoverGenerateRequest, CoverGenerateResponse, CoverGeneratorConfigResponse, CoverImageFormatDto,
+    CoverPreviewRequest, CoverSelectionModeDto, CoverTargetConfigDto, CoverTargetConfigPatchDto,
+    CoverTargetKindDto, CoverTargetSummaryDto, CoverTemplateDto, UpdateCoverGeneratorConfigRequest,
 };
 use emby_media::cover_generator::{
     CoverFontInfo, CoverPosterInput, CoverRenderError, CoverRenderInput, RenderedCover,
@@ -120,6 +121,7 @@ pub struct CoverOverrideParams {
     pub subtitle: Option<String>,
     pub font: Option<String>,
     pub english_font: Option<String>,
+    pub font_scale: Option<CoverFontScale>,
     pub selection_mode: Option<CoverSelectionMode>,
     pub color_mode: Option<CoverColorMode>,
     pub bg_color: Option<String>,
@@ -251,6 +253,9 @@ fn apply_global_config_patch(
     if let Some(ref english_font) = req.default_english_font {
         cfg.default_english_font = validate_font_id(english_font, "DefaultEnglishFont")?;
     }
+    if let Some(font_scale) = req.default_font_scale {
+        cfg.default_font_scale = font_scale_from_dto(font_scale);
+    }
     if let Some(selection_mode) = req.default_selection_mode {
         cfg.default_selection_mode = selection_mode_from_dto(selection_mode);
     }
@@ -337,6 +342,9 @@ fn apply_target_typography_patch(
             Some(raw) if !raw.trim().is_empty() => Some(validate_font_id(raw, "EnglishFont")?),
             _ => None,
         };
+    }
+    if let Some(font_scale) = patch.font_scale {
+        entry.font_scale = font_scale.map(font_scale_from_dto);
     }
     Ok(())
 }
@@ -949,18 +957,24 @@ async fn read_local_entity_posters(
     prefer_backdrop: bool,
     limit: usize,
 ) -> AppResult<Vec<CoverPosterInput>> {
-    let image_types: [(&str, bool); 2] = if prefer_backdrop {
-        [("Backdrop", true), ("Primary", false)]
-    } else {
-        [("Primary", false), ("Backdrop", true)]
-    };
+    const BACKDROP_FIRST: [(&str, bool); 2] = [("Backdrop", true), ("Primary", false)];
+    const PRIMARY_FIRST: [(&str, bool); 2] = [("Primary", false), ("Backdrop", true)];
 
     let mut posters = Vec::with_capacity(limit);
+    let mut has_backdrop = false;
     for &entity_id in entity_ids {
         if posters.len() >= limit {
             break;
         }
-        if let Some(poster) = load_first_local_entity_image(state, entity_id, &image_types).await? {
+        // Once we have one widescreen backdrop for HeroBackdrop, prefer 2:3 Primary
+        // posters for subsequent entities so floating hero cards get true portrait art.
+        let image_types = if prefer_backdrop && !has_backdrop {
+            &BACKDROP_FIRST
+        } else {
+            &PRIMARY_FIRST
+        };
+        if let Some(poster) = load_first_local_entity_image(state, entity_id, image_types).await? {
+            has_backdrop |= poster.is_backdrop;
             posters.push(poster);
         }
     }
@@ -1097,6 +1111,7 @@ async fn render_for_descriptor(
         subtitle: resolved.subtitle,
         font: resolved.font,
         english_font: resolved.english_font,
+        font_scale: resolved.font_scale,
         color_mode: resolved.color_mode,
         bg_color: resolved.bg_color,
         output_format: resolved.output_format,
@@ -1184,6 +1199,9 @@ fn apply_runtime_typography_overrides(
     }
     if let Some(ref english_font) = ov.english_font {
         resolved.english_font = validate_font_id(english_font, "EnglishFont")?;
+    }
+    if let Some(font_scale) = ov.font_scale {
+        resolved.font_scale = font_scale;
     }
     Ok(())
 }
@@ -1323,6 +1341,9 @@ fn merge_typography_overrides_into_target_config(
     }
     if let Some(ref english_font) = ov.english_font {
         entry.english_font = Some(validate_font_id(english_font, "EnglishFont")?);
+    }
+    if let Some(font_scale) = ov.font_scale {
+        entry.font_scale = Some(font_scale);
     }
     Ok(())
 }
@@ -1802,6 +1823,22 @@ pub fn color_mode_from_dto(value: CoverColorModeDto) -> CoverColorMode {
     }
 }
 
+pub fn font_scale_to_dto(value: CoverFontScale) -> CoverFontScaleDto {
+    match value {
+        CoverFontScale::Compact => CoverFontScaleDto::Compact,
+        CoverFontScale::Standard => CoverFontScaleDto::Standard,
+        CoverFontScale::Large => CoverFontScaleDto::Large,
+    }
+}
+
+pub fn font_scale_from_dto(value: CoverFontScaleDto) -> CoverFontScale {
+    match value {
+        CoverFontScaleDto::Compact => CoverFontScale::Compact,
+        CoverFontScaleDto::Standard => CoverFontScale::Standard,
+        CoverFontScaleDto::Large => CoverFontScale::Large,
+    }
+}
+
 pub fn image_format_to_dto(value: CoverImageFormat) -> CoverImageFormatDto {
     match value {
         CoverImageFormat::Jpeg => CoverImageFormatDto::Jpeg,
@@ -1842,6 +1879,7 @@ pub fn target_config_to_dto(cfg: CoverTargetConfig) -> CoverTargetConfigDto {
         subtitle: cfg.subtitle,
         font: cfg.font,
         english_font: cfg.english_font,
+        font_scale: cfg.font_scale.map(font_scale_to_dto),
         selection_mode: cfg.selection_mode.map(selection_mode_to_dto),
         color_mode: cfg.color_mode.map(color_mode_to_dto),
         bg_color: cfg.bg_color,
@@ -1888,6 +1926,7 @@ pub fn build_config_response(
         default_template: template_to_dto(cfg.default_template),
         default_font: cfg.default_font.clone(),
         default_english_font: cfg.default_english_font.clone(),
+        default_font_scale: font_scale_to_dto(cfg.default_font_scale),
         default_selection_mode: selection_mode_to_dto(cfg.default_selection_mode),
         default_color_mode: color_mode_to_dto(cfg.default_color_mode),
         default_bg_color: cfg.default_bg_color.clone(),
@@ -1918,6 +1957,7 @@ pub fn preview_request_to_params(req: CoverPreviewRequest) -> AppResult<CoverOve
         subtitle: req.subtitle,
         font: req.font,
         english_font: req.english_font,
+        font_scale: req.font_scale.map(font_scale_from_dto),
         selection_mode: req.selection_mode.map(selection_mode_from_dto),
         color_mode: req.color_mode.map(color_mode_from_dto),
         bg_color: req.bg_color,
@@ -1948,6 +1988,7 @@ pub fn generate_request_to_params(req: CoverGenerateRequest) -> AppResult<Genera
             subtitle: req.subtitle,
             font: req.font,
             english_font: req.english_font,
+            font_scale: req.font_scale.map(font_scale_from_dto),
             selection_mode: req.selection_mode.map(selection_mode_from_dto),
             color_mode: req.color_mode.map(color_mode_from_dto),
             bg_color: req.bg_color,
@@ -2119,5 +2160,58 @@ mod tests {
             lock_other.try_lock().is_ok(),
             "distinct target keys must not block one another"
         );
+    }
+
+    #[test]
+    fn font_scale_wires_through_config_patch_and_request_params() {
+        let mut cfg = CoverGeneratorConfig::default();
+        assert_eq!(cfg.default_font_scale, CoverFontScale::Standard);
+
+        let update_req = UpdateCoverGeneratorConfigRequest {
+            default_font_scale: Some(CoverFontScaleDto::Large),
+            ..UpdateCoverGeneratorConfigRequest::default()
+        };
+        apply_global_config_patch(&mut cfg, &update_req).unwrap();
+        assert_eq!(cfg.default_font_scale, CoverFontScale::Large);
+
+        let mut target_cfg = CoverTargetConfig::default();
+        apply_target_config_patch(
+            &mut target_cfg,
+            CoverTargetConfigPatchDto {
+                font_scale: Some(Some(CoverFontScaleDto::Compact)),
+                ..CoverTargetConfigPatchDto::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(target_cfg.font_scale, Some(CoverFontScale::Compact));
+
+        apply_target_config_patch(
+            &mut target_cfg,
+            CoverTargetConfigPatchDto {
+                font_scale: Some(None),
+                ..CoverTargetConfigPatchDto::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(target_cfg.font_scale, None);
+
+        let resp = build_config_response(&cfg, Vec::new(), Vec::new());
+        assert_eq!(resp.default_font_scale, CoverFontScaleDto::Large);
+
+        let preview = preview_request_to_params(CoverPreviewRequest {
+            target_key: "library:1".to_string(),
+            font_scale: Some(CoverFontScaleDto::Compact),
+            ..CoverPreviewRequest::default()
+        })
+        .unwrap();
+        assert_eq!(preview.font_scale, Some(CoverFontScale::Compact));
+
+        let generate = generate_request_to_params(CoverGenerateRequest {
+            target_key: "collection:2".to_string(),
+            font_scale: Some(CoverFontScaleDto::Large),
+            ..CoverGenerateRequest::default()
+        })
+        .unwrap();
+        assert_eq!(generate.overrides.font_scale, Some(CoverFontScale::Large));
     }
 }

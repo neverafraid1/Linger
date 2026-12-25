@@ -126,6 +126,15 @@ impl Default for VirtualLibraryConfigDto {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts-bindings", derive(ts_rs::TS))]
+#[serde(rename_all = "snake_case")]
+pub enum VirtualOutputModeDto {
+    #[default]
+    VirtualLibrary,
+    Collection,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts-bindings", derive(ts_rs::TS))]
 #[serde(rename_all = "PascalCase")]
@@ -133,8 +142,16 @@ pub struct VirtualLibraryDto {
     pub id: String,
     pub name: String,
     pub collection_type: String,
+    #[serde(default)]
+    pub output_mode: VirtualOutputModeDto,
     pub primary_image_tag: Option<String>,
     pub created_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts-bindings", ts(optional = nullable))]
+    pub matched_count: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts-bindings", ts(optional = nullable))]
+    pub last_synced_at: Option<String>,
     pub config: VirtualLibraryConfigDto,
 }
 
@@ -152,7 +169,18 @@ pub struct UpsertVirtualLibraryRequest {
     pub name: String,
     pub collection_type: String,
     #[serde(default)]
+    #[cfg_attr(feature = "ts-bindings", ts(as = "Option<_>", optional))]
+    pub output_mode: VirtualOutputModeDto,
+    #[serde(default)]
     pub config: VirtualLibraryConfigDto,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts-bindings", derive(ts_rs::TS))]
+#[serde(rename_all = "PascalCase")]
+pub struct SmartCollectionSyncResponse {
+    pub item: VirtualLibraryDto,
+    pub synced_items: i32,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]

@@ -519,9 +519,15 @@ pub(super) async fn apply_search_result(
     // before the background scrape fills the remaining metadata.
     let _ = emby_db::repo::items::refresh_library_item_counts(&state.db, row.library_id).await;
     state.invalidate_media_read_cache().await;
+    if matches!(row.r#type.as_str(), "Movie" | "Episode") {
+        state
+            .inner
+            .emit_scrobble_library_items(row.library_id, vec![item_id]);
+    }
 
     let pool = state.db.clone();
     let cache_state = state.clone();
+    let library_id = row.library_id;
     let item_type = row.r#type.clone();
     let media_path = row.path.as_deref().map(PathBuf::from);
     let selected_name = body
@@ -584,6 +590,10 @@ pub(super) async fn apply_search_result(
                 // to its Seasons and Episodes so their titles, overviews, and
                 // artwork match the newly identified show.
                 let mut updated_ids = vec![item_id.to_string()];
+                let mut scrobble_ids = Vec::new();
+                if matches!(item_type.as_str(), "Movie" | "Episode") {
+                    scrobble_ids.push(item_id);
+                }
                 for child_id in descendants {
                     let Ok(Some(child)) = emby_db::repo::items::get_by_id(&pool, child_id).await
                     else {
@@ -618,7 +628,12 @@ pub(super) async fn apply_search_result(
                         options: &child_opts,
                     };
                     match request.manual(&cache_state).await {
-                        Ok(()) => updated_ids.push(child.id.to_string()),
+                        Ok(()) => {
+                            updated_ids.push(child.id.to_string());
+                            if matches!(child.r#type.as_str(), "Movie" | "Episode") {
+                                scrobble_ids.push(child.id);
+                            }
+                        }
                         Err(err) => {
                             tracing::warn!(
                                 series_id = %item_id,
@@ -630,6 +645,11 @@ pub(super) async fn apply_search_result(
                     }
                 }
                 cache_state.invalidate_media_read_cache().await;
+                if !scrobble_ids.is_empty() {
+                    cache_state
+                        .inner
+                        .emit_scrobble_library_items(library_id, scrobble_ids);
+                }
                 broadcast_refresh_success(&cache_state, item_id, &updated_ids);
             }
         }

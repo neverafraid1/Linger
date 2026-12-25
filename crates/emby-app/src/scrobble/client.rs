@@ -499,6 +499,7 @@ pub struct RemoteWatchedEpisode {
     pub show_ids: ExternalMediaIds,
     pub season: i32,
     pub number: i32,
+    pub episode_ids: ExternalMediaIds,
     pub plays: i32,
     pub last_watched_at: Option<DateTime<Utc>>,
 }
@@ -509,6 +510,7 @@ pub struct RemotePlaybackItem {
     pub ids: ExternalMediaIds,
     pub season: Option<i32>,
     pub number: Option<i32>,
+    pub episode_ids: ExternalMediaIds,
     pub progress: f64,
     pub paused_at: DateTime<Utc>,
 }
@@ -588,6 +590,10 @@ impl ScrobbleClient {
 
     pub fn auth_base_url(&self, provider: ScrobbleProvider) -> &str {
         self.overrides.auth_base_url(provider)
+    }
+
+    pub fn library_sync_debounce(&self) -> Duration {
+        self.overrides.library_sync_debounce()
     }
 
     pub fn is_configured(&self, provider: ScrobbleProvider) -> bool {
@@ -1511,6 +1517,7 @@ impl ScrobbleClient {
                                 ids,
                                 season: None,
                                 number: None,
+                                episode_ids: ExternalMediaIds::default(),
                                 progress,
                                 paused_at,
                             });
@@ -1518,22 +1525,25 @@ impl ScrobbleClient {
                     } else {
                         let show_ids =
                             parse_remote_ids(item.get("show").and_then(|s| s.get("ids")));
-                        let season = item
-                            .get("episode")
+                        let ep_obj = item.get("episode");
+                        let season = ep_obj
                             .and_then(|e| e.get("season"))
                             .and_then(Value::as_i64)
                             .map(|v| v as i32);
-                        let number = item
-                            .get("episode")
+                        let number = ep_obj
                             .and_then(|e| e.get("number"))
                             .and_then(Value::as_i64)
                             .map(|v| v as i32);
-                        if !show_ids.is_empty() && season.is_some() && number.is_some() {
+                        let episode_ids = parse_remote_ids(ep_obj.and_then(|e| e.get("ids")));
+                        if !show_ids.is_empty()
+                            && ((season.is_some() && number.is_some()) || !episode_ids.is_empty())
+                        {
                             out.push(RemotePlaybackItem {
                                 is_movie: false,
                                 ids: show_ids,
                                 season,
                                 number,
+                                episode_ids,
                                 progress,
                                 paused_at,
                             });
@@ -1858,10 +1868,12 @@ fn parse_watched_shows(rows: Vec<Value>) -> WatchedSnapshot<RemoteWatchedEpisode
                 // A show may span pages, but each episode must be distinct.
                 complete &= watched_ids(&show_ids).all(|id| seen.insert((id, season, number)));
                 let (plays, last_watched_at) = watch_details(ep, &mut complete);
+                let episode_ids = parse_remote_ids(ep.get("ids"));
                 items.push(RemoteWatchedEpisode {
                     show_ids: show_ids.clone(),
                     season,
                     number,
+                    episode_ids,
                     plays,
                     last_watched_at,
                 });

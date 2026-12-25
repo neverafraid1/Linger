@@ -1,4 +1,4 @@
-//! Dominant color extraction and cinematic dark palette derivation.
+//! Dominant color extraction and luminous jewel-tone palette derivation.
 
 use emby_core::cover_generator::is_valid_hex_color;
 use image::{DynamicImage, GenericImageView};
@@ -10,12 +10,13 @@ const HUE_BUCKETS: usize = 24;
 const SAMPLE_GRID: u32 = 24;
 const MAX_SAMPLED_POSTERS: usize = 6;
 
-/// Derived palette tones used across gradients, scrims, and accent bars.
+/// Derived palette tones used across aurora gradients, scrims, and accent lockups.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CoverPalette {
     pub base: [u8; 3],
     pub deep: [u8; 3],
     pub highlight: [u8; 3],
+    pub glow: [u8; 3],
     pub accent: [u8; 3],
 }
 
@@ -45,12 +46,12 @@ struct HueBucket {
     val: f32,
 }
 
-/// Extract a rich, dark, high-contrast dominant backdrop color from poster images.
+/// Extract a rich, jewel-tone, high-contrast dominant backdrop color from poster images.
 ///
 /// Samples posters on a compact grid, converts to HSV, scores chromatic colors
-/// weighted by saturation, and clamps to a deep cinematic range (`V` in `0.16..=0.34`,
-/// `S` in `0.28..=0.68`) with verified low relative luminance so white typography
-/// always retains crisp contrast. Falls back to [`DEFAULT_BG_RGB`] (`#182235`).
+/// weighted by saturation, and clamps to a vibrant jewel-tone range (`V` in `0.26..=0.46`,
+/// `S` in `0.38..=0.78`) with verified relative luminance (`<= 0.17`) so white typography
+/// always retains crisp contrast over colorful backgrounds. Falls back to [`DEFAULT_BG_RGB`] (`#182235`).
 pub fn extract_dominant_color(posters: &[DynamicImage]) -> [u8; 3] {
     extract_dominant_color_refs(posters.iter())
 }
@@ -103,47 +104,60 @@ pub(crate) fn extract_dominant_color_refs<'a>(
     if hue < 0.0 {
         hue += 360.0;
     }
-    let sat = (sum_s / total_w).clamp(0.28, 0.68);
-    let mut val = (sum_v / total_w).clamp(0.16, 0.34);
+    let sat = (sum_s / total_w).clamp(0.38, 0.78);
+    let mut val = (sum_v / total_w).clamp(0.26, 0.46);
 
     let mut rgb = hsv_to_rgb(hue, sat, val);
-    // Guard WCAG contrast against white typography for naturally brighter hues (e.g. yellow/lime).
-    if relative_luminance(rgb) > 0.095 {
-        val = (val * 0.80).max(0.16);
+    // Guard WCAG contrast against white typography for naturally brighter hues (e.g. yellow/lime)
+    // while keeping rich jewel-tone vibrancy.
+    if relative_luminance(rgb) > 0.17 {
+        val = (val * 0.84).max(0.24);
         rgb = hsv_to_rgb(hue, sat, val);
+        if relative_luminance(rgb) > 0.17 {
+            val = (val * 0.86).max(0.22);
+            rgb = hsv_to_rgb(hue, sat, val);
+        }
     }
     rgb
 }
 
-/// Derive a cohesive 4-tone cinematic palette from a base color.
+/// Derive a cohesive 5-tone luminous jewel-tone palette from a base color.
 pub fn derive_palette(base: [u8; 3]) -> CoverPalette {
     let (h, s, v) = rgb_to_hsv(base[0], base[1], base[2]);
     if s < 0.06 {
-        let deep_v = (v * 0.45).clamp(0.05, 0.14);
-        let hi_v = (v * 1.45).clamp(0.22, 0.42);
+        let deep_v = (v * 0.52).clamp(0.08, 0.16);
+        let hi_v = (v * 1.85).clamp(0.36, 0.58);
+        let glow_v = (v * 1.65).clamp(0.32, 0.54);
         return CoverPalette {
             base,
-            deep: hsv_to_rgb(218.0, 0.10, deep_v),
-            highlight: hsv_to_rgb(218.0, 0.10, hi_v),
+            deep: hsv_to_rgb(220.0, 0.16, deep_v),
+            highlight: hsv_to_rgb(216.0, 0.18, hi_v),
+            glow: hsv_to_rgb(248.0, 0.24, glow_v),
             accent: [148, 184, 232],
         };
     }
 
     let deep = hsv_to_rgb(
-        (h + 354.0) % 360.0,
-        (s * 1.12).clamp(0.20, 0.78),
-        (v * 0.44).clamp(0.05, 0.16),
+        (h + 352.0) % 360.0,
+        (s * 1.15).clamp(0.28, 0.82),
+        (v * 0.46).clamp(0.10, 0.20),
     );
     let highlight = hsv_to_rgb(
-        (h + 12.0) % 360.0,
-        (s * 0.90).clamp(0.20, 0.66),
-        (v * 1.52).clamp(0.24, 0.48),
+        (h + 18.0) % 360.0,
+        (s * 0.96).clamp(0.40, 0.76),
+        (v * 1.62).clamp(0.44, 0.68),
     );
-    let accent = hsv_to_rgb((h + 8.0) % 360.0, s.clamp(0.56, 0.84), 0.88);
+    let glow = hsv_to_rgb(
+        (h + 324.0) % 360.0,
+        (s * 0.92).clamp(0.42, 0.80),
+        (v * 1.48).clamp(0.38, 0.64),
+    );
+    let accent = hsv_to_rgb((h + 12.0) % 360.0, (s * 1.10).clamp(0.60, 0.88), 0.95);
     CoverPalette {
         base,
         deep,
         highlight,
+        glow,
         accent,
     }
 }
@@ -294,16 +308,22 @@ mod tests {
         let extracted = extract_dominant_color(&[crimson]);
         let (h, s, v) = rgb_to_hsv(extracted[0], extracted[1], extracted[2]);
         assert!(h <= 25.0 || h >= 335.0, "expected red hue, got {h}");
-        assert!((0.26..=0.70).contains(&s), "s={s}");
-        assert!((0.15..=0.35).contains(&v), "v={v}");
-        assert!(relative_luminance(extracted) <= 0.10);
+        assert!((0.36..=0.80).contains(&s), "s={s}");
+        assert!((0.24..=0.48).contains(&v), "v={v}");
+        assert!(relative_luminance(extracted) <= 0.18);
 
         let cyan = DynamicImage::ImageRgb8(RgbImage::from_pixel(120, 180, Rgb([30, 175, 220])));
         let extracted_cyan = extract_dominant_color(&[cyan]);
         let (hc, sc, vc) = rgb_to_hsv(extracted_cyan[0], extracted_cyan[1], extracted_cyan[2]);
         assert!((175.0..=215.0).contains(&hc), "expected cyan hue, got {hc}");
-        assert!((0.26..=0.70).contains(&sc), "sc={sc}");
-        assert!((0.15..=0.35).contains(&vc), "vc={vc}");
+        assert!((0.36..=0.80).contains(&sc), "sc={sc}");
+        assert!((0.24..=0.48).contains(&vc), "vc={vc}");
+        assert!(relative_luminance(extracted_cyan) <= 0.18);
+
+        let bright_lime =
+            DynamicImage::ImageRgb8(RgbImage::from_pixel(120, 180, Rgb([150, 248, 70])));
+        let extracted_lime = extract_dominant_color(&[bright_lime]);
+        assert!(relative_luminance(extracted_lime) <= 0.18);
     }
 
     #[test]
@@ -311,10 +331,12 @@ mod tests {
         let p = derive_palette([24, 34, 53]);
         assert_eq!(p.base, [24, 34, 53]);
         assert_ne!(p.deep, p.highlight);
+        assert_ne!(p.highlight, p.glow);
         assert_ne!(p.accent, p.base);
 
         let neutral = derive_palette([36, 36, 36]);
         assert_eq!(neutral.base, [36, 36, 36]);
+        assert_ne!(neutral.highlight, neutral.glow);
         assert_eq!(neutral.accent, [148, 184, 232]);
     }
 }

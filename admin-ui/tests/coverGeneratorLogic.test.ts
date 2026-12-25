@@ -5,10 +5,12 @@ import {
   buildTargetConfigPatch,
   countEligibleBatchTargets,
   COVER_COLOR_PRESETS,
+  COVER_FONT_SCALES,
   COVER_SELECTION_MODES,
   COVER_TEMPLATES,
   createCoverDraft,
   defaultAspectRatioForKind,
+  DISCRETE_PREVIEW_DEBOUNCE_MS,
   formatBatchResultSummary,
   formatFontOptionLabel,
   formatTargetBadge,
@@ -17,6 +19,8 @@ import {
   groupCoverTargets,
   MAX_FONT_FILE_BYTES,
   normalizeHexColor,
+  resolveCoverPreviewDebounceMs,
+  TYPING_PREVIEW_DEBOUNCE_MS,
   updateExcludedTargetKeys,
   validateFontFile,
   validateHexColor,
@@ -34,6 +38,7 @@ function makeTargetConfig(overrides: Partial<CoverTargetConfigDto> = {}): CoverT
     Subtitle: null,
     Font: null,
     EnglishFont: null,
+    FontScale: null,
     SelectionMode: null,
     ColorMode: null,
     BgColor: null,
@@ -73,6 +78,7 @@ function makeGlobalConfig(
     DefaultTemplate: 'diagonal_collage',
     DefaultFont: 'smiley_sans',
     DefaultEnglishFont: 'montserrat_bold',
+    DefaultFontScale: 'standard',
     DefaultSelectionMode: 'top_rated',
     DefaultColorMode: 'auto_palette',
     DefaultBgColor: '#182235',
@@ -126,14 +132,23 @@ function makeGlobalConfig(
   }
 }
 
-test('metadata constants expose all 4 templates, 3 selection modes, and 6 color presets', () => {
+test('metadata constants expose all 4 templates, 3 font scales, 3 selection modes, and 6 color presets', () => {
   assert.deepEqual(
     COVER_TEMPLATES.map(item => [item.id, item.name]),
     [
-      ['diagonal_collage', '斜向海报墙'],
-      ['layered_fan', '扇形叠卡'],
-      ['hero_backdrop', '电影感大片'],
-      ['grid_collage', '经典网格拼图'],
+      ['diagonal_collage', '流光斜拼'],
+      ['layered_fan', '立体叠扇'],
+      ['hero_backdrop', '巨幕焦点'],
+      ['grid_collage', '精选画廊'],
+    ],
+  )
+
+  assert.deepEqual(
+    COVER_FONT_SCALES.map(item => [item.value, item.label]),
+    [
+      ['compact', '紧凑'],
+      ['standard', '标准醒目'],
+      ['large', '超大巨幕'],
     ],
   )
 
@@ -164,6 +179,7 @@ test('createCoverDraft applies 16:9 library defaults, 2:3 collection defaults, a
     DefaultTemplate: 'layered_fan',
     DefaultFont: 'lxgw_wenkai',
     DefaultEnglishFont: 'montserrat_bold',
+    DefaultFontScale: 'large',
     DefaultSelectionMode: 'recently_added',
     DefaultColorMode: 'custom',
     DefaultBgColor: '#2B1420',
@@ -185,6 +201,7 @@ test('createCoverDraft applies 16:9 library defaults, 2:3 collection defaults, a
   assert.equal(libDraft.subtitle, '')
   assert.equal(libDraft.font, 'lxgw_wenkai')
   assert.equal(libDraft.englishFont, 'montserrat_bold')
+  assert.equal(libDraft.fontScale, 'large')
   assert.equal(libDraft.selectionMode, 'recently_added')
   assert.equal(libDraft.colorMode, 'custom')
   assert.equal(libDraft.bgColor, '#2b1420')
@@ -217,6 +234,7 @@ test('createCoverDraft applies 16:9 library defaults, 2:3 collection defaults, a
       Subtitle: 'DOCU SERIES',
       Font: 'source_han_serif',
       EnglishFont: 'custom_brand',
+      FontScale: 'compact',
       SelectionMode: 'random',
       ColorMode: 'auto_palette',
       BgColor: '#122925',
@@ -232,6 +250,7 @@ test('createCoverDraft applies 16:9 library defaults, 2:3 collection defaults, a
   assert.equal(overriddenDraft.subtitle, 'DOCU SERIES')
   assert.equal(overriddenDraft.font, 'source_han_serif')
   assert.equal(overriddenDraft.englishFont, 'custom_brand')
+  assert.equal(overriddenDraft.fontScale, 'compact')
   assert.equal(overriddenDraft.selectionMode, 'random')
   assert.equal(overriddenDraft.colorMode, 'auto_palette')
   assert.equal(overriddenDraft.bgColor, '#122925')
@@ -268,6 +287,7 @@ test('buildPreviewPayload and buildTargetConfigPatch preserve null inheritance a
     Subtitle: '',
     Font: 'smiley_sans',
     EnglishFont: 'montserrat_bold',
+    FontScale: 'standard',
     SelectionMode: 'top_rated',
     ColorMode: 'auto_palette',
     OutputFormat: 'jpeg',
@@ -308,6 +328,7 @@ test('buildPreviewPayload and buildTargetConfigPatch preserve null inheritance a
     Subtitle: null,
     Font: null,
     EnglishFont: null,
+    FontScale: null,
     SelectionMode: null,
     ColorMode: null,
     BgColor: null,
@@ -331,6 +352,7 @@ test('buildPreviewPayload and buildTargetConfigPatch preserve null inheritance a
       Subtitle: null,
       Font: null,
       EnglishFont: null,
+      FontScale: null,
       SelectionMode: null,
       ColorMode: null,
       BgColor: null,
@@ -354,6 +376,7 @@ test('buildPreviewPayload and buildTargetConfigPatch preserve null inheritance a
       title: '  精选片库  ',
       subtitle: '   ',
       template: 'hero_backdrop',
+      fontScale: 'large',
       colorMode: 'custom',
       bgColor: '182235',
       pinnedItemIds: ['1', ' 2 ', '1'],
@@ -370,6 +393,7 @@ test('buildPreviewPayload and buildTargetConfigPatch preserve null inheritance a
     Subtitle: null,
     Font: null,
     EnglishFont: null,
+    FontScale: 'large',
     SelectionMode: null,
     ColorMode: 'custom',
     BgColor: '#182235',
@@ -386,6 +410,7 @@ test('buildPreviewPayload and buildTargetConfigPatch preserve null inheritance a
       Title: '旧标题',
       Font: 'smiley_sans',
       EnglishFont: 'montserrat_bold',
+      FontScale: 'standard',
       SelectionMode: 'top_rated',
       ColorMode: 'auto_palette',
     }),
@@ -403,6 +428,7 @@ test('buildPreviewPayload and buildTargetConfigPatch preserve null inheritance a
     Subtitle: null,
     Font: 'smiley_sans',
     EnglishFont: 'montserrat_bold',
+    FontScale: 'standard',
     SelectionMode: 'top_rated',
     ColorMode: 'auto_palette',
     BgColor: null,
@@ -608,5 +634,75 @@ test('groupCoverTargets, font option helpers, and batch result summary format cl
       Results: [],
     }),
     '已生成 3 · 跳过手动 1 · 跳过排除 2 · 失败 0',
+  )
+})
+
+test('resolveCoverPreviewDebounceMs distinguishes initial load, 120ms discrete changes, 360ms typing, and invalid hex pause', () => {
+  const globalConfig = makeGlobalConfig()
+  const baseTarget = makeTarget()
+  const baseDraft = createCoverDraft(baseTarget, globalConfig)
+  const baseState = { draft: baseDraft, seed: 1 }
+
+  // Initial load fires immediately (0ms)
+  assert.equal(resolveCoverPreviewDebounceMs(null, null, baseState), 0)
+
+  // Identical payload (or toggling non-preview `excluded` flag only) does not schedule a preview
+  assert.equal(resolveCoverPreviewDebounceMs(baseState, baseState, baseState), null)
+  assert.equal(
+    resolveCoverPreviewDebounceMs(baseState, baseState, {
+      draft: { ...baseDraft, excluded: true },
+      seed: 1,
+    }),
+    null,
+  )
+
+  // Discrete option changes use 120ms debounce
+  assert.equal(
+    resolveCoverPreviewDebounceMs(baseState, baseState, {
+      draft: { ...baseDraft, template: 'layered_fan' },
+      seed: 1,
+    }),
+    DISCRETE_PREVIEW_DEBOUNCE_MS,
+  )
+  assert.equal(
+    resolveCoverPreviewDebounceMs(baseState, baseState, {
+      draft: { ...baseDraft, fontScale: 'large' },
+      seed: 1,
+    }),
+    DISCRETE_PREVIEW_DEBOUNCE_MS,
+  )
+  assert.equal(
+    resolveCoverPreviewDebounceMs(baseState, baseState, {
+      draft: baseDraft,
+      seed: 2,
+    }),
+    DISCRETE_PREVIEW_DEBOUNCE_MS,
+  )
+
+  // Title, subtitle, and valid custom hex edits use 360ms debounce
+  const typedTitle = { draft: { ...baseDraft, title: '年度十佳' }, seed: 1 }
+  assert.equal(resolveCoverPreviewDebounceMs(baseState, baseState, typedTitle), TYPING_PREVIEW_DEBOUNCE_MS)
+
+  const customColorState = {
+    draft: { ...baseDraft, colorMode: 'custom' as const, bgColor: '#182235' },
+    seed: 1,
+  }
+  assert.equal(
+    resolveCoverPreviewDebounceMs(baseState, baseState, customColorState),
+    DISCRETE_PREVIEW_DEBOUNCE_MS,
+  )
+  assert.equal(
+    resolveCoverPreviewDebounceMs(customColorState, customColorState, {
+      draft: { ...customColorState.draft, bgColor: '#18' },
+      seed: 1,
+    }),
+    null,
+  )
+  assert.equal(
+    resolveCoverPreviewDebounceMs(customColorState, customColorState, {
+      draft: { ...customColorState.draft, bgColor: '#2b1420' },
+      seed: 1,
+    }),
+    TYPING_PREVIEW_DEBOUNCE_MS,
   )
 })

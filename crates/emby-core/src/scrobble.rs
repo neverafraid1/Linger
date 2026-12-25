@@ -6,6 +6,7 @@ use uuid::Uuid;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ScrobblePlaybackKind {
     Start,
+    Progress,
     Pause,
     Unpause,
     Stop,
@@ -37,14 +38,19 @@ pub enum ScrobbleEvent {
         library_id: Option<i64>,
         is_favorite: bool,
     },
+    LibraryItemsIdentified {
+        library_id: i64,
+        item_ids: Vec<i64>,
+    },
 }
 
 impl ScrobbleEvent {
-    pub fn user_id(&self) -> Uuid {
+    pub fn user_id(&self) -> Option<Uuid> {
         match self {
             Self::Playback { user_id, .. }
             | Self::PlaystateChanged { user_id, .. }
-            | Self::FavoriteChanged { user_id, .. } => *user_id,
+            | Self::FavoriteChanged { user_id, .. } => Some(*user_id),
+            Self::LibraryItemsIdentified { .. } => None,
         }
     }
 
@@ -54,6 +60,10 @@ impl ScrobbleEvent {
                 kind: ScrobblePlaybackKind::Start,
                 ..
             } => "scrobble.start",
+            Self::Playback {
+                kind: ScrobblePlaybackKind::Progress,
+                ..
+            } => "scrobble.progress",
             Self::Playback {
                 kind: ScrobblePlaybackKind::Pause,
                 ..
@@ -74,6 +84,7 @@ impl ScrobbleEvent {
             Self::FavoriteChanged {
                 is_favorite: false, ..
             } => "favorite.remove",
+            Self::LibraryItemsIdentified { .. } => "sync.library_scan",
         }
     }
 }

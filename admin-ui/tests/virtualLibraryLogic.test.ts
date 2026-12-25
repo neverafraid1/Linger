@@ -1,15 +1,18 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import {
+  applyVirtualOutputModeConstraints,
   buildVirtualLibraryConfig,
   createVirtualLibraryDraft,
   DEFAULT_VIRTUAL_LIBRARY_CONFIG,
   formatVirtualLibrarySummary,
+  normalizeVirtualOutputMode,
   parseCsvTokens,
   parseIdTokens,
   parseOptionalFloat,
   parseOptionalInt,
   virtualCollectionTypeLabel,
+  virtualOutputModeLabel,
 } from '../src/pages/virtualLibraryLogic.js'
 
 test('parseCsvTokens splits ASCII and Chinese delimiters, trims, and deduplicates case-insensitively', () => {
@@ -188,4 +191,60 @@ test('createVirtualLibraryDraft and buildVirtualLibraryConfig round-trip and val
   assert.ok(buildVirtualLibraryConfig({ ...draft, minRuntimeMinutes: '0' }).error)
   assert.ok(buildVirtualLibraryConfig({ ...draft, maxRuntimeMinutes: '1441' }).error)
   assert.ok(buildVirtualLibraryConfig({ ...draft, minRuntimeMinutes: '90', maxRuntimeMinutes: '60' }).error)
+})
+
+test('OutputMode normalization enforces global BoxSet constraints for smart collections', () => {
+  assert.equal(normalizeVirtualOutputMode(undefined), 'virtual_library')
+  assert.equal(normalizeVirtualOutputMode('virtual_library'), 'virtual_library')
+  assert.equal(normalizeVirtualOutputMode('collection'), 'collection')
+  assert.equal(virtualOutputModeLabel('virtual_library'), '虚拟媒体库')
+  assert.equal(virtualOutputModeLabel('collection'), '智能合集 (BoxSet)')
+
+  // Creating a virtual_library draft preserves taste_recommend and per-user watchedFilter
+  const virtualDraft = createVirtualLibraryDraft({
+    Name: '猜你喜欢',
+    OutputMode: 'virtual_library',
+    Config: {
+      ...DEFAULT_VIRTUAL_LIBRARY_CONFIG,
+      Mode: 'taste_recommend',
+      WatchedFilter: 'unplayed',
+    },
+  })
+  assert.equal(virtualDraft.outputMode, 'virtual_library')
+  assert.equal(virtualDraft.mode, 'taste_recommend')
+  assert.equal(virtualDraft.watchedFilter, 'unplayed')
+
+  // Switching OutputMode to collection resets taste_recommend -> rules and watchedFilter -> any
+  const switchedToCollection = applyVirtualOutputModeConstraints(virtualDraft, 'collection')
+  assert.equal(switchedToCollection.outputMode, 'collection')
+  assert.equal(switchedToCollection.mode, 'rules')
+  assert.equal(switchedToCollection.watchedFilter, 'any')
+
+  // Creating a collection draft directly from a template with WatchedFilter/taste_recommend normalizes both
+  const collectionDraft = createVirtualLibraryDraft({
+    Name: '高分科幻合集',
+    CollectionType: 'movies',
+    OutputMode: 'collection',
+    Config: {
+      ...DEFAULT_VIRTUAL_LIBRARY_CONFIG,
+      Mode: 'taste_recommend',
+      WatchedFilter: 'favorite',
+      Genres: ['科幻'],
+      MinCommunityRating: 8.2,
+    },
+  })
+  assert.equal(collectionDraft.outputMode, 'collection')
+  assert.equal(collectionDraft.mode, 'rules')
+  assert.equal(collectionDraft.watchedFilter, 'any')
+
+  const built = buildVirtualLibraryConfig({
+    ...collectionDraft,
+    mode: 'taste_recommend',
+    watchedFilter: 'unplayed',
+  })
+  assert.equal(built.error, undefined)
+  assert.equal(built.config?.Mode, 'rules')
+  assert.equal(built.config?.WatchedFilter, 'any')
+  assert.deepEqual(built.config?.Genres, ['科幻'])
+  assert.equal(built.config?.MinCommunityRating, 8.2)
 })

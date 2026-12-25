@@ -18,15 +18,16 @@ pub use emby_dto::admin::ScrobbleLogEntry;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex as StdMutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::{RwLock, mpsc, watch};
 use tokio::task::{JoinHandle, JoinSet};
 use tracing::{debug, info, warn};
 use uuid::Uuid;
 
-use crate::scrobble::client::{ScrobbleClient, ScrobbleRequestContext};
+use crate::scrobble::client::{ScrobbleClient, ScrobbleClientError, ScrobbleRequestContext};
 use crate::scrobble::provider::{
-    ExternalMediaIds, ScrobbleProvider, ScrobbleRuntimeOverrides, resolve_episode_series_ids,
+    ExternalMediaIds, ScrobbleProvider, ScrobbleRuntimeOverrides, extract_episode_own_ids,
+    resolve_episode_range_end, resolve_episode_series_ids,
 };
 
 const MAX_LOG_ENTRIES_PER_ACCOUNT: usize = 50;
@@ -35,6 +36,17 @@ const MAX_CONCURRENT_ACCOUNTS: usize = 4;
 const REALTIME_RATE_WAIT_BUDGET: Duration = Duration::from_secs(30);
 const SHUTDOWN_RATE_WAIT_BUDGET: Duration = Duration::from_secs(2);
 const SYNC_BATCH_CHUNK_SIZE: usize = 100;
+const MAX_PENDING_LIBRARY_SYNC_ITEMS: usize = 50_000;
+pub const PROGRESS_RATE_LIMIT_BACKOFF: Duration = Duration::from_secs(10 * 60);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EpisodeHistoryEntry {
+    pub show_ids: ExternalMediaIds,
+    pub season: i32,
+    pub number: i32,
+    pub episode_ids: Option<ExternalMediaIds>,
+    pub watched_at: DateTime<Utc>,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CachedAccountPolicy {
@@ -90,6 +102,7 @@ pub struct ScrobbleState {
     pub client: ScrobbleClient,
     accounts: RwLock<CachedAccountsSnapshot>,
     logs: DashMap<(Uuid, ScrobbleProvider), StdMutex<VecDeque<ScrobbleLogEntry>>>,
+    progress_backoff_until: DashMap<AccountKey, Instant>,
     pub sync_inflight: InflightClaimSet<(Uuid, ScrobbleProvider)>,
 }
 
@@ -111,8 +124,44 @@ impl ScrobbleState {
             client: ScrobbleClient::new(overrides),
             accounts: RwLock::new(CachedAccountsSnapshot::default()),
             logs: DashMap::new(),
+            progress_backoff_until: DashMap::new(),
             sync_inflight: InflightClaimSet::new(),
         }
+    }
+
+    pub fn is_progress_backed_off(&self, key: AccountKey) -> bool {
+        self.is_progress_backed_off_at(key, Instant::now())
+    }
+
+    pub fn is_progress_backed_off_at(&self, key: AccountKey, now: Instant) -> bool {
+        let Some(entry) = self.progress_backoff_until.get(&key) else {
+            return false;
+        };
+        let until = *entry.value();
+        drop(entry);
+        if until > now {
+            true
+        } else {
+            self.progress_backoff_until
+                .remove_if(&key, |_, ts| *ts == until);
+            false
+        }
+    }
+
+    pub fn backoff_progress(&self, key: AccountKey, duration: Duration) {
+        self.backoff_progress_at(key, Instant::now(), duration);
+    }
+
+    pub fn backoff_progress_at(&self, key: AccountKey, now: Instant, duration: Duration) {
+        let until = now + duration.max(PROGRESS_RATE_LIMIT_BACKOFF);
+        self.progress_backoff_until
+            .entry(key)
+            .and_modify(|existing| {
+                if until > *existing {
+                    *existing = until;
+                }
+            })
+            .or_insert(until);
     }
 
     /// Reloads active scrobble bindings from PostgreSQL, bumping the generation
@@ -258,6 +307,7 @@ impl ScrobbleState {
         self.client.clear_user_memory(user_id);
         for provider in ScrobbleProvider::ALL {
             self.logs.remove(&(user_id, provider));
+            self.progress_backoff_until.remove(&(user_id, provider));
         }
     }
 }
@@ -270,6 +320,16 @@ struct QueuedWork {
 }
 
 impl QueuedWork {
+    fn is_coalescible_progress(&self) -> bool {
+        matches!(
+            self.event,
+            ScrobbleEvent::Playback {
+                kind: ScrobblePlaybackKind::Progress,
+                ..
+            }
+        )
+    }
+
     fn is_coalescible_pause_unpause(&self) -> bool {
         matches!(
             self.event,
@@ -278,6 +338,10 @@ impl QueuedWork {
                 ..
             }
         )
+    }
+
+    fn is_coalescible_transient_playback(&self) -> bool {
+        self.is_coalescible_progress() || self.is_coalescible_pause_unpause()
     }
 
     fn is_non_critical_start(&self) -> bool {
@@ -313,63 +377,50 @@ pub fn start_scrobble_dispatcher(
     mut shutdown_rx: watch::Receiver<bool>,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
+        let debounce_duration = scrobble_state.client.library_sync_debounce();
         let mut queues: HashMap<AccountKey, VecDeque<QueuedWork>> = HashMap::new();
         let mut in_flight_accounts: HashSet<AccountKey> = HashSet::new();
         let mut in_flight_tasks: HashMap<tokio::task::Id, AccountKey> = HashMap::new();
         let mut active_tasks: JoinSet<AccountKey> = JoinSet::new();
+        let mut pending_library_items: HashSet<i64> = HashSet::new();
+        let mut library_sync_deadline: Option<tokio::time::Instant> = None;
+        let mut library_sync_tasks: JoinSet<()> = JoinSet::new();
         let mut shutting_down = false;
 
         loop {
-            while active_tasks.len() < MAX_CONCURRENT_ACCOUNTS {
-                let Some(next_key) =
-                    pick_next_ready_account(&queues, &in_flight_accounts, shutting_down)
-                else {
-                    break;
-                };
-                let Some(batch) = pop_next_batch(&mut queues, next_key, shutting_down) else {
-                    queues.remove(&next_key);
-                    continue;
-                };
-                if queues.get(&next_key).is_some_and(VecDeque::is_empty) {
-                    queues.remove(&next_key);
-                }
-                in_flight_accounts.insert(next_key);
-                let state_clone = app_state.clone();
-                let scrobble_clone = Arc::clone(&scrobble_state);
-                let rate_budget = if shutting_down {
-                    SHUTDOWN_RATE_WAIT_BUDGET
-                } else {
-                    REALTIME_RATE_WAIT_BUDGET
-                };
-                let handle = active_tasks.spawn(async move {
-                    deliver_batch(&state_clone, &scrobble_clone, next_key, batch, rate_budget)
-                        .await;
-                    next_key
-                });
-                in_flight_tasks.insert(handle.id(), next_key);
-            }
+            spawn_ready_account_tasks(
+                &app_state,
+                &scrobble_state,
+                &mut queues,
+                &mut in_flight_accounts,
+                &mut in_flight_tasks,
+                &mut active_tasks,
+                shutting_down,
+            );
 
-            if shutting_down && active_tasks.is_empty() && queues.is_empty() {
+            if shutting_down
+                && active_tasks.is_empty()
+                && queues.is_empty()
+                && library_sync_tasks.is_empty()
+            {
                 info!("Scrobble dispatcher drained cleanly on shutdown");
                 break;
             }
 
             if shutting_down {
-                if let Some(joined) = active_tasks.join_next_with_id().await {
-                    match joined {
-                        Ok((task_id, done_key)) => {
-                            in_flight_tasks.remove(&task_id);
-                            in_flight_accounts.remove(&done_key);
-                        }
-                        Err(error) => {
-                            if let Some(done_key) = in_flight_tasks.remove(&error.id()) {
-                                in_flight_accounts.remove(&done_key);
-                            }
-                            warn!(%error, "Scrobble delivery worker task failed during shutdown");
-                        }
+                pending_library_items.clear();
+                library_sync_deadline = None;
+                if !active_tasks.is_empty() {
+                    if let Some(joined) = active_tasks.join_next_with_id().await {
+                        reap_delivery_task(
+                            joined,
+                            &mut in_flight_tasks,
+                            &mut in_flight_accounts,
+                            true,
+                        );
                     }
-                } else {
-                    break;
+                } else if let Some(Err(error)) = library_sync_tasks.join_next().await {
+                    warn!(%error, "Scrobble library-scan sync task failed during shutdown");
                 }
                 continue;
             }
@@ -378,11 +429,12 @@ pub fn start_scrobble_dispatcher(
                 _ = shutdown_rx.changed() => {
                     if *shutdown_rx.borrow() {
                         shutting_down = true;
-                        // Drain already-buffered channel messages before entering
-                        // best-effort shutdown drain, dropping low-priority pauses
-                        // if we're already shutting down.
+                        pending_library_items.clear();
+                        library_sync_deadline = None;
                         while let Ok(event) = rx.try_recv() {
-                            enqueue_event(&scrobble_state, &mut queues, event).await;
+                            if !matches!(event, ScrobbleEvent::LibraryItemsIdentified { .. }) {
+                                enqueue_event(&scrobble_state, &mut queues, event).await;
+                            }
                         }
                         let remaining: usize = queues.values().map(VecDeque::len).sum();
                         if remaining > 0 {
@@ -392,6 +444,14 @@ pub fn start_scrobble_dispatcher(
                 }
                 maybe_event = rx.recv() => {
                     match maybe_event {
+                        Some(ScrobbleEvent::LibraryItemsIdentified { item_ids, .. }) => {
+                            record_library_items_for_debounce(
+                                &mut pending_library_items,
+                                &mut library_sync_deadline,
+                                item_ids,
+                                debounce_duration,
+                            );
+                        }
                         Some(event) => {
                             enqueue_event(&scrobble_state, &mut queues, event).await;
                         }
@@ -400,18 +460,38 @@ pub fn start_scrobble_dispatcher(
                         }
                     }
                 }
-                Some(joined) = active_tasks.join_next_with_id(), if !active_tasks.is_empty() => {
-                    match joined {
-                        Ok((task_id, done_key)) => {
-                            in_flight_tasks.remove(&task_id);
-                            in_flight_accounts.remove(&done_key);
-                        }
-                        Err(error) => {
-                            if let Some(done_key) = in_flight_tasks.remove(&error.id()) {
-                                in_flight_accounts.remove(&done_key);
+                _ = wait_for_optional_deadline(library_sync_deadline), if library_sync_deadline.is_some() => {
+                    library_sync_deadline = None;
+                    if !pending_library_items.is_empty() {
+                        let item_ids: Vec<i64> = pending_library_items.drain().collect();
+                        let state_clone = app_state.clone();
+                        let scrobble_clone = Arc::clone(&scrobble_state);
+                        let mut task_shutdown_rx = shutdown_rx.clone();
+                        library_sync_tasks.spawn(async move {
+                            if let Err(error) = crate::scrobble::sync::import_newly_identified_items(
+                                &state_clone,
+                                &scrobble_clone,
+                                item_ids,
+                                &mut task_shutdown_rx,
+                            )
+                            .await
+                            {
+                                debug!(%error, "Post-scrape scrobble sync skipped or failed");
                             }
-                            warn!(%error, "Scrobble delivery worker task failed");
-                        }
+                        });
+                    }
+                }
+                Some(joined) = active_tasks.join_next_with_id(), if !active_tasks.is_empty() => {
+                    reap_delivery_task(
+                        joined,
+                        &mut in_flight_tasks,
+                        &mut in_flight_accounts,
+                        false,
+                    );
+                }
+                Some(joined) = library_sync_tasks.join_next(), if !library_sync_tasks.is_empty() => {
+                    if let Err(error) = joined {
+                        warn!(%error, "Scrobble library-scan sync worker task failed");
                     }
                 }
             }
@@ -419,12 +499,108 @@ pub fn start_scrobble_dispatcher(
     })
 }
 
+async fn wait_for_optional_deadline(deadline: Option<tokio::time::Instant>) {
+    match deadline {
+        Some(target) => tokio::time::sleep_until(target).await,
+        None => std::future::pending::<()>().await,
+    }
+}
+
+fn record_library_items_for_debounce(
+    pending: &mut HashSet<i64>,
+    deadline: &mut Option<tokio::time::Instant>,
+    item_ids: Vec<i64>,
+    debounce_duration: Duration,
+) {
+    if item_ids.is_empty() {
+        return;
+    }
+    for id in item_ids {
+        if pending.len() >= MAX_PENDING_LIBRARY_SYNC_ITEMS {
+            break;
+        }
+        pending.insert(id);
+    }
+    if pending.is_empty() {
+        return;
+    }
+    let next = tokio::time::Instant::now() + debounce_duration;
+    if pending.len() >= MAX_PENDING_LIBRARY_SYNC_ITEMS {
+        deadline.get_or_insert(next);
+    } else {
+        *deadline = Some(next);
+    }
+}
+
+fn spawn_ready_account_tasks(
+    app_state: &AppState,
+    scrobble_state: &Arc<ScrobbleState>,
+    queues: &mut HashMap<AccountKey, VecDeque<QueuedWork>>,
+    in_flight_accounts: &mut HashSet<AccountKey>,
+    in_flight_tasks: &mut HashMap<tokio::task::Id, AccountKey>,
+    active_tasks: &mut JoinSet<AccountKey>,
+    shutting_down: bool,
+) {
+    while active_tasks.len() < MAX_CONCURRENT_ACCOUNTS {
+        let Some(next_key) = pick_next_ready_account(queues, in_flight_accounts, shutting_down)
+        else {
+            break;
+        };
+        let Some(batch) = pop_next_batch(queues, next_key, shutting_down) else {
+            queues.remove(&next_key);
+            continue;
+        };
+        if queues.get(&next_key).is_some_and(VecDeque::is_empty) {
+            queues.remove(&next_key);
+        }
+        in_flight_accounts.insert(next_key);
+        let state_clone = app_state.clone();
+        let scrobble_clone = Arc::clone(scrobble_state);
+        let rate_budget = if shutting_down {
+            SHUTDOWN_RATE_WAIT_BUDGET
+        } else {
+            REALTIME_RATE_WAIT_BUDGET
+        };
+        let handle = active_tasks.spawn(async move {
+            deliver_batch(&state_clone, &scrobble_clone, next_key, batch, rate_budget).await;
+            next_key
+        });
+        in_flight_tasks.insert(handle.id(), next_key);
+    }
+}
+
+fn reap_delivery_task(
+    joined: Result<(tokio::task::Id, AccountKey), tokio::task::JoinError>,
+    in_flight_tasks: &mut HashMap<tokio::task::Id, AccountKey>,
+    in_flight_accounts: &mut HashSet<AccountKey>,
+    during_shutdown: bool,
+) {
+    match joined {
+        Ok((task_id, done_key)) => {
+            in_flight_tasks.remove(&task_id);
+            in_flight_accounts.remove(&done_key);
+        }
+        Err(error) => {
+            if let Some(done_key) = in_flight_tasks.remove(&error.id()) {
+                in_flight_accounts.remove(&done_key);
+            }
+            if during_shutdown {
+                warn!(%error, "Scrobble delivery worker task failed during shutdown");
+            } else {
+                warn!(%error, "Scrobble delivery worker task failed");
+            }
+        }
+    }
+}
+
 async fn enqueue_event(
     scrobble_state: &ScrobbleState,
     queues: &mut HashMap<AccountKey, VecDeque<QueuedWork>>,
     event: ScrobbleEvent,
 ) {
-    let user_id = event.user_id();
+    let Some(user_id) = event.user_id() else {
+        return;
+    };
     let policies = scrobble_state.user_policies(user_id).await;
     if policies.is_empty() {
         return;
@@ -473,53 +649,53 @@ fn policy_allows_event(policy: &CachedAccountPolicy, event: &ScrobbleEvent) -> b
             policy.sync_favorites
                 && !library_id.is_some_and(|lid| policy.excluded_library_ids.contains(&lid))
         }
+        ScrobbleEvent::LibraryItemsIdentified { .. } => false,
     }
 }
 
 /// Inserts `incoming` into a bounded per-account FIFO queue with:
-/// 1. Same-session `Pause`/`Unpause` coalescing (replaces existing pending
-///    `Pause`/`Unpause` for the exact `(item_id, session_id, play_session_id)`).
-/// 2. Same-session `Stop` superseding any still-queued `Pause`/`Unpause` for
-///    that exact `(item_id, session_id, play_session_id)` (preserving earlier
-///    events for other items/sessions).
-/// 3. Queue-full protection: evicts the oldest coalescible `Pause`/`Unpause`
-///    first so critical `Stop` / `PlaystateChanged` / `FavoriteChanged` events
-///    are preserved. Returns `Some(dropped)` only if a critical event had to
-///    be dropped.
+/// 1. Same-session `Progress` / `Pause` / `Unpause` coalescing:
+///    - Incoming `Progress` replaces any pending `Progress` for the exact
+///      `(item_id, session_id, play_session_id)`.
+///    - Incoming `Pause`/`Unpause` replaces any pending `Progress`/`Pause`/`Unpause`
+///      for the exact `(item_id, session_id, play_session_id)`.
+/// 2. Same-session `Stop` superseding any still-queued `Progress`/`Pause`/`Unpause`
+///    for that exact `(item_id, session_id, play_session_id)`.
+/// 3. Queue-full protection: evicts oldest `Progress` first, then `Pause`/`Unpause`,
+///    then `Start`, never evicting critical `Stop`/`PlaystateChanged`/`FavoriteChanged`.
 fn enqueue_with_coalescing(
     queue: &mut VecDeque<QueuedWork>,
     incoming: QueuedWork,
     max_len: usize,
 ) -> Option<QueuedWork> {
     if let Some((item_id, sess, play_sess)) = incoming.playback_session_key() {
+        let target_session = (item_id, sess.to_string(), play_sess.map(str::to_string));
+        let same_session = |existing: &QueuedWork| {
+            existing.playback_session_key()
+                == Some((
+                    target_session.0,
+                    target_session.1.as_str(),
+                    target_session.2.as_deref(),
+                ))
+        };
         match &incoming.event {
             ScrobbleEvent::Playback {
-                kind: ScrobblePlaybackKind::Pause | ScrobblePlaybackKind::Unpause,
+                kind: ScrobblePlaybackKind::Progress,
                 ..
             } => {
-                // Remove superseded pause/unpause for this exact session and
-                // append the latest one at the tail so cross-session ordering
-                // is never inverted.
-                if let Some(pos) = queue.iter().rposition(|existing| {
-                    existing.is_coalescible_pause_unpause()
-                        && existing.playback_session_key() == Some((item_id, sess, play_sess))
-                }) {
-                    queue.remove(pos);
-                }
+                queue.retain(|existing| {
+                    !(existing.is_coalescible_progress() && same_session(existing))
+                });
             }
             ScrobbleEvent::Playback {
-                kind: ScrobblePlaybackKind::Stop,
+                kind:
+                    ScrobblePlaybackKind::Pause
+                    | ScrobblePlaybackKind::Unpause
+                    | ScrobblePlaybackKind::Stop,
                 ..
             } => {
-                let target_session = (item_id, sess.to_string(), play_sess.map(str::to_string));
                 queue.retain(|existing| {
-                    !(existing.is_coalescible_pause_unpause()
-                        && existing.playback_session_key()
-                            == Some((
-                                target_session.0,
-                                target_session.1.as_str(),
-                                target_session.2.as_deref(),
-                            )))
+                    !(existing.is_coalescible_transient_playback() && same_session(existing))
                 });
             }
             _ => {}
@@ -527,34 +703,46 @@ fn enqueue_with_coalescing(
     }
 
     if queue.len() >= max_len {
-        if let Some(pause_pos) = queue
-            .iter()
-            .position(QueuedWork::is_coalescible_pause_unpause)
-        {
-            queue.remove(pause_pos);
-            queue.push_back(incoming);
-            return None;
-        }
-        if incoming.is_coalescible_pause_unpause() {
-            return None;
-        }
-        if let Some(start_pos) = queue.iter().position(QueuedWork::is_non_critical_start) {
-            queue.remove(start_pos);
-            queue.push_back(incoming);
-            return None;
-        }
-        if incoming.is_non_critical_start() {
-            // Do not evict a critical Stop / PlaystateChanged / FavoriteChanged
-            // in order to enqueue a lower-priority Start.
-            return Some(incoming);
-        }
-        let dropped = queue.pop_front();
-        queue.push_back(incoming);
-        return dropped;
+        return evict_when_full(queue, incoming);
     }
 
     queue.push_back(incoming);
     None
+}
+
+fn evict_when_full(queue: &mut VecDeque<QueuedWork>, incoming: QueuedWork) -> Option<QueuedWork> {
+    if let Some(progress_pos) = queue.iter().position(QueuedWork::is_coalescible_progress) {
+        queue.remove(progress_pos);
+        queue.push_back(incoming);
+        return None;
+    }
+    if incoming.is_coalescible_progress() {
+        return None;
+    }
+    if let Some(pause_pos) = queue
+        .iter()
+        .position(QueuedWork::is_coalescible_pause_unpause)
+    {
+        queue.remove(pause_pos);
+        queue.push_back(incoming);
+        return None;
+    }
+    if incoming.is_coalescible_pause_unpause() {
+        return None;
+    }
+    if let Some(start_pos) = queue.iter().position(QueuedWork::is_non_critical_start) {
+        queue.remove(start_pos);
+        queue.push_back(incoming);
+        return None;
+    }
+    if incoming.is_non_critical_start() {
+        // Do not evict a critical Stop / PlaystateChanged / FavoriteChanged
+        // in order to enqueue a lower-priority Start.
+        return Some(incoming);
+    }
+    let dropped = queue.pop_front();
+    queue.push_back(incoming);
+    dropped
 }
 
 fn pick_next_ready_account(
@@ -567,7 +755,7 @@ fn pick_next_ready_account(
         if queue.is_empty() || in_flight.contains(&key) {
             continue;
         }
-        let has_critical = queue.iter().any(|w| !w.is_coalescible_pause_unpause());
+        let has_critical = queue.iter().any(|w| !w.is_coalescible_transient_playback());
         if prioritize_critical {
             match best {
                 None => best = Some((has_critical, key)),
@@ -606,8 +794,10 @@ fn pop_next_batch(
 ) -> Option<WorkBatch> {
     let queue = queues.get_mut(&key)?;
     if shutting_down {
-        // During shutdown, prioritize critical events over stale pauses.
-        if let Some(pos) = queue.iter().position(|w| !w.is_coalescible_pause_unpause())
+        // During shutdown, prioritize critical events over stale progress/pauses.
+        if let Some(pos) = queue
+            .iter()
+            .position(|w| !w.is_coalescible_transient_playback())
             && pos > 0
             && let Some(item) = queue.remove(pos)
         {
@@ -694,6 +884,7 @@ fn pop_next_batch(
             })
         }
         ScrobbleEvent::Playback { .. } => Some(WorkBatch::Single(first)),
+        ScrobbleEvent::LibraryItemsIdentified { .. } => None,
     }
 }
 
@@ -790,6 +981,18 @@ async fn deliver_playback(
     played_to_completion: bool,
     rate_budget: Duration,
 ) {
+    let account_key = (policy.user_id, policy.provider);
+    if kind == ScrobblePlaybackKind::Progress && scrobble_state.is_progress_backed_off(account_key)
+    {
+        debug!(
+            user_id = %policy.user_id,
+            provider = %policy.provider,
+            %item_id,
+            "Skipping scrobble progress during active 429 backoff window"
+        );
+        return;
+    }
+
     let targets =
         match emby_db::repo::scrobble::resolve_media_targets(&app_state.db, &[item_id]).await {
             Ok(rows) => rows,
@@ -825,18 +1028,54 @@ async fn deliver_playback(
     };
     payload["progress"] = json!((progress * 100.0).round() / 100.0);
 
-    let action_path = match kind {
-        ScrobblePlaybackKind::Start | ScrobblePlaybackKind::Unpause => "start",
-        ScrobblePlaybackKind::Pause => "pause",
-        ScrobblePlaybackKind::Stop => "stop",
-    };
-
+    let action_path = playback_action_path(kind);
     let ctx = policy.request_context(app_state, rate_budget);
-    match scrobble_state
+    let outcome = scrobble_state
         .client
         .scrobble(ctx, action_path, &payload)
-        .await
-    {
+        .await;
+    handle_playback_scrobble_outcome(
+        app_state,
+        scrobble_state,
+        policy,
+        kind,
+        played_to_completion,
+        &target,
+        &label,
+        progress,
+        action_path,
+        ctx,
+        outcome,
+    )
+    .await;
+}
+
+fn playback_action_path(kind: ScrobblePlaybackKind) -> &'static str {
+    match kind {
+        ScrobblePlaybackKind::Start
+        | ScrobblePlaybackKind::Progress
+        | ScrobblePlaybackKind::Unpause => "start",
+        ScrobblePlaybackKind::Pause => "pause",
+        ScrobblePlaybackKind::Stop => "stop",
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_playback_scrobble_outcome(
+    app_state: &AppState,
+    scrobble_state: &ScrobbleState,
+    policy: &CachedAccountPolicy,
+    kind: ScrobblePlaybackKind,
+    played_to_completion: bool,
+    target: &ScrobbleMediaTarget,
+    label: &str,
+    progress: f64,
+    action_path: &'static str,
+    ctx: ScrobbleRequestContext<'_>,
+    outcome: Result<crate::scrobble::client::ScrobbleActionResult, ScrobbleClientError>,
+) {
+    let account_key = (policy.user_id, policy.provider);
+    match outcome {
         Ok(res) => {
             let detail = if res.duplicate {
                 format!("{label} ({progress:.1}%) — 1 小时内重复上报已幂等跳过")
@@ -851,18 +1090,116 @@ async fn deliver_playback(
                 detail,
             );
             record_delivery_status(app_state, policy, None).await;
+            if kind == ScrobblePlaybackKind::Stop && played_to_completion {
+                deliver_multi_episode_completion_tail(
+                    app_state,
+                    scrobble_state,
+                    policy,
+                    target,
+                    ctx,
+                )
+                .await;
+            }
         }
         Err(err) => {
+            if let ScrobbleClientError::RateLimited { retry_after } = &err {
+                scrobble_state
+                    .backoff_progress(account_key, (*retry_after).max(PROGRESS_RATE_LIMIT_BACKOFF));
+                if kind == ScrobblePlaybackKind::Progress {
+                    info!(
+                        user_id = %policy.user_id,
+                        provider = %policy.provider,
+                        retry_after_secs = retry_after.as_secs(),
+                        "Scrobble progress keepalive rate-limited (429); backing off progress updates"
+                    );
+                    return;
+                }
+            }
             record_delivery_failure(
                 app_state,
                 scrobble_state,
                 policy,
                 &format!("scrobble.{action_path}"),
-                Some(&label),
+                Some(label),
                 "Scrobble delivery failed",
                 err,
             )
             .await;
+        }
+    }
+}
+
+async fn deliver_multi_episode_completion_tail(
+    app_state: &AppState,
+    scrobble_state: &ScrobbleState,
+    policy: &CachedAccountPolicy,
+    target: &ScrobbleMediaTarget,
+    ctx: ScrobbleRequestContext<'_>,
+) {
+    if target.entity_type != "Episode" {
+        return;
+    }
+    let (Some(season), Some(start)) = (target.season_number, target.episode_number) else {
+        return;
+    };
+    let end = resolve_episode_range_end(
+        season,
+        start,
+        target.episode_end_number,
+        target.media_path.as_deref(),
+    );
+    if end <= start {
+        return;
+    }
+    let show_ids =
+        resolve_episode_series_ids(target.series_provider_ids.as_ref(), &target.provider_ids);
+    if show_ids.is_empty() {
+        return;
+    }
+    let watched_at = Utc::now();
+    let extra_entries: Vec<EpisodeHistoryEntry> = ((start + 1)..=end)
+        .map(|num| EpisodeHistoryEntry {
+            show_ids: show_ids.clone(),
+            season,
+            number: num,
+            episode_ids: None,
+            watched_at,
+        })
+        .collect();
+    for extra_payload in
+        build_history_payload_chunks(&[], &extra_entries, true, SYNC_BATCH_CHUNK_SIZE)
+    {
+        match scrobble_state
+            .client
+            .sync_history(ctx, false, &extra_payload, None)
+            .await
+        {
+            Ok(counts) => {
+                scrobble_state.push_log(
+                    policy.user_id,
+                    policy.provider,
+                    "history.add",
+                    true,
+                    format!(
+                        "多集合并文件附加剧集 S{season:02}E{:02}-E{end:02} 已标记已看 ({})",
+                        start + 1,
+                        counts.added_episodes
+                    ),
+                );
+            }
+            Err(err) => {
+                record_delivery_failure(
+                    app_state,
+                    scrobble_state,
+                    policy,
+                    "history.add",
+                    None,
+                    "Multi-episode completion tail sync failed",
+                    err,
+                )
+                .await;
+                break;
+            }
         }
     }
 }
@@ -895,7 +1232,7 @@ async fn deliver_playstate_batch(
     // `user_data_key` so multi-version & tree expansions collapse cleanly.
     let mut seen_keys = HashSet::new();
     let mut movies: Vec<(ExternalMediaIds, String, Option<i32>, DateTime<Utc>)> = Vec::new();
-    let mut episodes: Vec<(ExternalMediaIds, i32, i32, DateTime<Utc>)> = Vec::new();
+    let mut episodes: Vec<EpisodeHistoryEntry> = Vec::new();
 
     for target in targets {
         if policy.excluded_library_ids.contains(&target.library_id) {
@@ -920,10 +1257,27 @@ async fn deliver_playstate_batch(
                     target.series_provider_ids.as_ref(),
                     &target.provider_ids,
                 );
-                if let (Some(season), Some(number)) = (target.season_number, target.episode_number)
+                if let (Some(season), Some(start)) = (target.season_number, target.episode_number)
                     && !show_ids.is_empty()
                 {
-                    episodes.push((show_ids, season, number, at));
+                    let end = resolve_episode_range_end(
+                        season,
+                        start,
+                        target.episode_end_number,
+                        target.media_path.as_deref(),
+                    );
+                    let single_ep_ids = (start == end)
+                        .then(|| extract_episode_own_ids(&target.provider_ids, &show_ids))
+                        .filter(|ids| !ids.is_empty());
+                    for num in start..=end {
+                        episodes.push(EpisodeHistoryEntry {
+                            show_ids: show_ids.clone(),
+                            season,
+                            number: num,
+                            episode_ids: single_ep_ids.clone(),
+                            watched_at: at,
+                        });
+                    }
                 }
             }
             _ => {}
@@ -1150,7 +1504,9 @@ pub fn compute_scrobble_progress(
         }
         None => match kind {
             ScrobblePlaybackKind::Start | ScrobblePlaybackKind::Unpause => Some(0.0),
-            ScrobblePlaybackKind::Pause | ScrobblePlaybackKind::Stop => None,
+            ScrobblePlaybackKind::Progress
+            | ScrobblePlaybackKind::Pause
+            | ScrobblePlaybackKind::Stop => None,
         },
     }
 }
@@ -1181,6 +1537,14 @@ fn build_scrobble_media_payload(target: &ScrobbleMediaTarget) -> Option<(Value, 
             if let Some(year) = target.series_year {
                 show["year"] = json!(year);
             }
+            let mut episode = json!({
+                "season": season,
+                "number": number,
+            });
+            let ep_ids = extract_episode_own_ids(&target.provider_ids, &show_ids);
+            if let Some(ep_ids_json) = ep_ids.to_trakt_ids_json() {
+                episode["ids"] = ep_ids_json;
+            }
             let label = format!(
                 "{} S{:02}E{:02}",
                 target.series_name.as_deref().unwrap_or(&target.name),
@@ -1190,10 +1554,7 @@ fn build_scrobble_media_payload(target: &ScrobbleMediaTarget) -> Option<(Value, 
             Some((
                 json!({
                     "show": show,
-                    "episode": {
-                        "season": season,
-                        "number": number,
-                    }
+                    "episode": episode,
                 }),
                 label,
             ))
@@ -1206,7 +1567,7 @@ fn build_scrobble_media_payload(target: &ScrobbleMediaTarget) -> Option<(Value, 
 /// payload chunks of at most `chunk_size` logical items per request.
 pub fn build_history_payload_chunks(
     movies: &[(ExternalMediaIds, String, Option<i32>, DateTime<Utc>)],
-    episodes: &[(ExternalMediaIds, i32, i32, DateTime<Utc>)],
+    episodes: &[EpisodeHistoryEntry],
     include_watched_at: bool,
     chunk_size: usize,
 ) -> Vec<Value> {
@@ -1245,23 +1606,30 @@ pub fn build_history_payload_chunks(
 }
 
 pub fn group_episodes_for_trakt(
-    episodes: &[(ExternalMediaIds, i32, i32, DateTime<Utc>)],
+    episodes: &[EpisodeHistoryEntry],
     include_watched_at: bool,
 ) -> Vec<Value> {
     // Group by canonical show key -> season -> episode list.
     #[allow(clippy::type_complexity)]
     let mut grouped: BTreeMap<
         String,
-        (ExternalMediaIds, BTreeMap<i32, Vec<(i32, DateTime<Utc>)>>),
+        (
+            ExternalMediaIds,
+            BTreeMap<i32, Vec<(i32, Option<ExternalMediaIds>, DateTime<Utc>)>>,
+        ),
     > = BTreeMap::new();
-    for (ids, season, number, at) in episodes {
-        let Some(key) = canonical_ids_group_key(ids) else {
+    for entry in episodes {
+        let Some(key) = canonical_ids_group_key(&entry.show_ids) else {
             continue;
         };
-        let entry = grouped
+        let show_entry = grouped
             .entry(key)
-            .or_insert_with(|| (ids.clone(), BTreeMap::new()));
-        entry.1.entry(*season).or_default().push((*number, *at));
+            .or_insert_with(|| (entry.show_ids.clone(), BTreeMap::new()));
+        show_entry.1.entry(entry.season).or_default().push((
+            entry.number,
+            entry.episode_ids.clone(),
+            entry.watched_at,
+        ));
     }
 
     let mut shows = Vec::with_capacity(grouped.len());
@@ -1273,15 +1641,19 @@ pub fn group_episodes_for_trakt(
         for (season_num, eps) in seasons_map {
             let eps_arr: Vec<Value> = eps
                 .into_iter()
-                .map(|(num, at)| {
-                    if include_watched_at {
-                        json!({
-                            "number": num,
-                            "watched_at": at.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
-                        })
-                    } else {
-                        json!({ "number": num })
+                .map(|(num, ep_ids, at)| {
+                    let mut ep_obj = json!({ "number": num });
+                    if let Some(ep_ids_json) = ep_ids
+                        .as_ref()
+                        .and_then(ExternalMediaIds::to_trakt_ids_json)
+                    {
+                        ep_obj["ids"] = ep_ids_json;
                     }
+                    if include_watched_at {
+                        ep_obj["watched_at"] =
+                            json!(at.to_rfc3339_opts(chrono::SecondsFormat::Millis, true));
+                    }
+                    ep_obj
                 })
                 .collect();
             seasons_arr.push(json!({
@@ -1526,5 +1898,190 @@ mod tests {
             compute_scrobble_progress(ScrobblePlaybackKind::Pause, Some(250), Some(1000), false),
             Some(25.0)
         );
+        assert_eq!(
+            compute_scrobble_progress(ScrobblePlaybackKind::Progress, Some(250), None, false),
+            None,
+            "Progress with unknown runtime must return None rather than sending bogus 0%"
+        );
+        assert_eq!(
+            compute_scrobble_progress(ScrobblePlaybackKind::Progress, Some(500), Some(1000), false),
+            Some(50.0)
+        );
+    }
+
+    #[test]
+    fn progress_coalesces_within_session_and_is_superseded_by_pause_or_stop() {
+        let user = Uuid::new_v4();
+        let item = 77_i64;
+        let mut q = VecDeque::new();
+
+        enqueue_with_coalescing(
+            &mut q,
+            playback_work(user, item, "s1", ScrobblePlaybackKind::Progress, 200),
+            64,
+        );
+        enqueue_with_coalescing(
+            &mut q,
+            playback_work(user, item, "s2", ScrobblePlaybackKind::Progress, 300),
+            64,
+        );
+        enqueue_with_coalescing(
+            &mut q,
+            playback_work(user, item, "s1", ScrobblePlaybackKind::Progress, 450),
+            64,
+        );
+        assert_eq!(q.len(), 2);
+        assert!(matches!(
+            q[1].event,
+            ScrobbleEvent::Playback {
+                kind: ScrobblePlaybackKind::Progress,
+                position_ticks: Some(450),
+                ..
+            }
+        ));
+
+        // Pause on s1 supersedes pending Progress on s1 while preserving s2's Progress.
+        enqueue_with_coalescing(
+            &mut q,
+            playback_work(user, item, "s1", ScrobblePlaybackKind::Pause, 460),
+            64,
+        );
+        assert_eq!(q.len(), 2);
+        assert!(matches!(
+            q[1].event,
+            ScrobbleEvent::Playback {
+                kind: ScrobblePlaybackKind::Pause,
+                position_ticks: Some(460),
+                ..
+            }
+        ));
+
+        // Stop on s2 supersedes pending Progress on s2.
+        enqueue_with_coalescing(
+            &mut q,
+            playback_work(user, item, "s2", ScrobblePlaybackKind::Stop, 950),
+            64,
+        );
+        assert_eq!(q.len(), 2);
+        assert!(matches!(
+            q[0].event,
+            ScrobbleEvent::Playback {
+                kind: ScrobblePlaybackKind::Pause,
+                ..
+            }
+        ));
+        assert!(matches!(
+            q[1].event,
+            ScrobbleEvent::Playback {
+                kind: ScrobblePlaybackKind::Stop,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn full_queue_evicts_progress_first_before_pause_start_or_stop() {
+        let user = Uuid::new_v4();
+        let mut q = VecDeque::new();
+        enqueue_with_coalescing(
+            &mut q,
+            playback_work(user, 1, "s1", ScrobblePlaybackKind::Pause, 100),
+            2,
+        );
+        enqueue_with_coalescing(
+            &mut q,
+            playback_work(user, 2, "s2", ScrobblePlaybackKind::Progress, 200),
+            2,
+        );
+        let dropped = enqueue_with_coalescing(
+            &mut q,
+            playback_work(user, 3, "s3", ScrobblePlaybackKind::Stop, 900),
+            2,
+        );
+        assert!(dropped.is_none());
+        assert_eq!(q.len(), 2);
+        assert!(q.iter().all(|w| !w.is_coalescible_progress()));
+    }
+
+    #[test]
+    fn progress_rate_limit_backoff_enforces_minimum_10_minute_window() {
+        let state = ScrobbleState::new();
+        let key = (Uuid::new_v4(), ScrobbleProvider::Trakt);
+        let t0 = Instant::now();
+
+        assert!(!state.is_progress_backed_off_at(key, t0));
+        // Even a 5-second Retry-After enforces at least PROGRESS_RATE_LIMIT_BACKOFF (10m).
+        state.backoff_progress_at(key, t0, Duration::from_secs(5));
+        assert!(state.is_progress_backed_off_at(key, t0 + Duration::from_secs(599)));
+        assert!(!state.is_progress_backed_off_at(key, t0 + Duration::from_secs(600)));
+
+        // Larger server Retry-After (e.g. 20m) is preserved in full.
+        state.backoff_progress_at(key, t0, Duration::from_secs(20 * 60));
+        assert!(state.is_progress_backed_off_at(key, t0 + Duration::from_secs(19 * 60)));
+        assert!(!state.is_progress_backed_off_at(key, t0 + Duration::from_secs(20 * 60 + 1)));
+    }
+
+    #[test]
+    fn outbound_scrobble_and_history_attach_episode_ids_only_when_unambiguous() {
+        let target = ScrobbleMediaTarget {
+            version_id: 500,
+            entity_type: "Episode".into(),
+            library_id: 1,
+            data_key: "ep:1".into(),
+            name: "Pilot".into(),
+            production_year: Some(2008),
+            provider_ids: json!({ "Tmdb": "62085", "Tvdb": "349232", "Imdb": "tt0959621" }),
+            season_number: Some(1),
+            episode_number: Some(1),
+            episode_end_number: None,
+            media_path: Some("/tv/Breaking.Bad.S01E01.mkv".into()),
+            series_name: Some("Breaking Bad".into()),
+            series_year: Some(2008),
+            series_provider_ids: Some(json!({ "Tmdb": "1396" })),
+            run_time_ticks: Some(30_000_000_000),
+        };
+        let (scrobble_payload, _) = build_scrobble_media_payload(&target).unwrap();
+        assert_eq!(scrobble_payload["episode"]["ids"]["tmdb"], 62085);
+        assert_eq!(scrobble_payload["episode"]["ids"]["tvdb"], 349232);
+        assert_eq!(scrobble_payload["episode"]["ids"]["imdb"], "tt0959621");
+
+        let show_ids = ExternalMediaIds {
+            tmdb: Some(1396),
+            imdb: None,
+            tvdb: None,
+        };
+        let ep_ids = extract_episode_own_ids(&target.provider_ids, &show_ids);
+        let now = Utc::now();
+        let entries = vec![
+            // Single episode -> includes episode.ids
+            EpisodeHistoryEntry {
+                show_ids: show_ids.clone(),
+                season: 1,
+                number: 1,
+                episode_ids: Some(ep_ids),
+                watched_at: now,
+            },
+            // Multi-episode E02-E03 -> omits episode.ids
+            EpisodeHistoryEntry {
+                show_ids: show_ids.clone(),
+                season: 1,
+                number: 2,
+                episode_ids: None,
+                watched_at: now,
+            },
+            EpisodeHistoryEntry {
+                show_ids,
+                season: 1,
+                number: 3,
+                episode_ids: None,
+                watched_at: now,
+            },
+        ];
+        let grouped = group_episodes_for_trakt(&entries, true);
+        let eps_json = grouped[0]["seasons"][0]["episodes"].as_array().unwrap();
+        assert_eq!(eps_json.len(), 3);
+        assert_eq!(eps_json[0]["ids"]["tmdb"], 62085);
+        assert!(eps_json[1].get("ids").is_none());
+        assert!(eps_json[2].get("ids").is_none());
     }
 }

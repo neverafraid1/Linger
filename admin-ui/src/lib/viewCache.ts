@@ -39,6 +39,7 @@ export function invalidateLibraryRelatedCaches(): void {
   invalidateViewCache([
     'page:collections',
     'page:enhancements',
+    'page:smart-curation',
     'page:media:',
     'page:home',
     'page:metadata:',
@@ -50,6 +51,7 @@ export function invalidateCoverTargetCaches(): void {
   invalidateViewCache([
     'page:collections',
     'page:libraries',
+    'page:smart-curation',
     'page:media:',
     'page:home',
   ])
@@ -59,6 +61,7 @@ export function invalidateMigrationCaches(): void {
   invalidateViewCache([
     'page:libraries',
     'page:external-lists',
+    'page:smart-curation',
     'page:collections',
     'page:playlists',
     'page:users',

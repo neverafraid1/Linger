@@ -23,7 +23,7 @@ pub const LINLANG_FONTS_DIR_ENV: &str = "LINLANG_FONTS_DIR";
 pub const MAX_FONT_FILE_BYTES: usize = 25 * 1024 * 1024;
 
 /// Bound parsed font cache entries so multiple CJK fonts cannot accumulate unbounded RSS.
-const MAX_CACHED_FONTS: usize = 6;
+const MAX_CACHED_FONTS: usize = 8;
 
 const COVER_FONT_SETTINGS: FontSettings = FontSettings {
     collection_index: 0,
@@ -47,6 +47,30 @@ const BUILTIN_FONTS: &[BuiltinFontSpec] = &[
         supports_cjk: true,
     },
     BuiltinFontSpec {
+        id: "noto-sans-black",
+        name: "思源黑体极粗 · Noto Sans SC Black",
+        file_name: "NotoSansCJKsc-Black.otf",
+        supports_cjk: true,
+    },
+    BuiltinFontSpec {
+        id: "wdxl-lubrifont",
+        name: "滑油海报体 · WD-XL Lubrifont",
+        file_name: "WD-XLLubrifontSC-Regular.otf",
+        supports_cjk: true,
+    },
+    BuiltinFontSpec {
+        id: "zcool-xiaowei",
+        name: "站酷小薇体 · ZCOOL XiaoWei",
+        file_name: "ZCOOLXiaoWei-Regular.ttf",
+        supports_cjk: true,
+    },
+    BuiltinFontSpec {
+        id: "zcool-kuaile",
+        name: "站酷快乐体 · ZCOOL KuaiLe",
+        file_name: "ZCOOLKuaiLe-Regular.ttf",
+        supports_cjk: true,
+    },
+    BuiltinFontSpec {
         id: "lxgw-wenkai",
         name: "霞鹜文楷粗体 · LXGW WenKai Bold",
         file_name: "LXGWWenKai-Bold.ttf",
@@ -60,8 +84,26 @@ const BUILTIN_FONTS: &[BuiltinFontSpec] = &[
     },
     BuiltinFontSpec {
         id: "montserrat",
-        name: "Montserrat Bold（英文副标题）",
+        name: "Montserrat Bold（现代几何大写）",
         file_name: "Montserrat-Bold.ttf",
+        supports_cjk: false,
+    },
+    BuiltinFontSpec {
+        id: "bebas-neue",
+        name: "Bebas Neue（高挑大片标题）",
+        file_name: "BebasNeue-Regular.ttf",
+        supports_cjk: false,
+    },
+    BuiltinFontSpec {
+        id: "montserrat-black-italic",
+        name: "Montserrat Black Italic（极粗动感斜体）",
+        file_name: "Montserrat-BlackItalic.ttf",
+        supports_cjk: false,
+    },
+    BuiltinFontSpec {
+        id: "cinzel-decorative",
+        name: "Cinzel Decorative Bold（古典史诗衬线）",
+        file_name: "CinzelDecorative-Bold.ttf",
         supports_cjk: false,
     },
 ];
@@ -302,9 +344,12 @@ pub fn load_cover_fonts_for_text(
         let builtin_latin_backup = if need_subtitle_fallback {
             BUILTIN_FONTS
                 .iter()
-                .find(|spec| spec.id == "montserrat")
-                .and_then(|spec| resolve_builtin_font_path(spec.file_name))
-                .and_then(|p| load_cached_font(&p))
+                .filter(|spec| {
+                    !spec.supports_cjk && !spec.id.eq_ignore_ascii_case(subtitle_font_id)
+                })
+                .find_map(|spec| {
+                    resolve_builtin_font_path(spec.file_name).and_then(|p| load_cached_font(&p))
+                })
         } else {
             None
         };
@@ -553,12 +598,28 @@ mod tests {
         std::fs::write(fonts_dir.join(".hidden.ttf"), b"stub").unwrap();
 
         let listed = list_available_fonts(&temp_dir);
+        let builtins: Vec<&CoverFontInfo> = listed.iter().filter(|f| f.builtin).collect();
+        assert_eq!(builtins.len(), 11);
+        assert_eq!(builtins.iter().filter(|f| f.supports_cjk).count(), 7);
+        assert_eq!(builtins.iter().filter(|f| !f.supports_cjk).count(), 4);
+
         let ids: Vec<&str> = listed.iter().map(|f| f.id.as_str()).collect();
-        assert!(ids.contains(&"smiley-sans"));
-        assert!(ids.contains(&"lxgw-wenkai"));
-        assert!(ids.contains(&"noto-serif"));
-        assert!(ids.contains(&"montserrat"));
-        assert!(ids.contains(&"custom:CustomDisplay.ttf"));
+        for expected_id in [
+            "smiley-sans",
+            "noto-sans-black",
+            "wdxl-lubrifont",
+            "zcool-xiaowei",
+            "zcool-kuaile",
+            "lxgw-wenkai",
+            "noto-serif",
+            "montserrat",
+            "bebas-neue",
+            "montserrat-black-italic",
+            "cinzel-decorative",
+            "custom:CustomDisplay.ttf",
+        ] {
+            assert!(ids.contains(&expected_id), "missing font id: {expected_id}");
+        }
         assert!(!ids.iter().any(|id| id.contains("ignored.txt")));
         assert!(!ids.iter().any(|id| id.contains(".hidden.ttf")));
 

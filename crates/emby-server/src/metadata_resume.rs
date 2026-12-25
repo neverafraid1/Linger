@@ -377,8 +377,14 @@ async fn resume_library(
             options: &opts,
         };
         match request.run(state, ScrapeMode::Queued, Some(cancel)).await {
-            Ok(Some(ScrapeOutcome::Updated { .. } | ScrapeOutcome::ReusedExisting)) => {
+            Ok(Some(outcome @ (ScrapeOutcome::Updated { .. } | ScrapeOutcome::ReusedExisting))) => {
                 changed = true;
+                if matches!(outcome, ScrapeOutcome::Updated { .. })
+                    && matches!(item.item_type.as_str(), "Movie" | "Episode")
+                    && !state.is_library_import_active(ctx.lib.id)
+                {
+                    state.emit_scrobble_library_items(ctx.lib.id, vec![item.item_id]);
+                }
             }
             Ok(_) => {}
             Err(error) => {

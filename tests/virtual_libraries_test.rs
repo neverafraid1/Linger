@@ -220,6 +220,17 @@ async fn virtual_library_admin_crud_templates_preview_and_guards() {
             .status(),
         403
     );
+    assert_eq!(
+        app.post_auth(
+            &format!("/Linlang/VirtualLibraries/{vlib_id}/Sync"),
+            &member_token
+        )
+        .send()
+        .await
+        .unwrap()
+        .status(),
+        403
+    );
 
     // 4. List virtual libraries contains created item
     let list_body: Value = app
@@ -1434,4 +1445,341 @@ async fn virtual_library_people_filter_scoped_discovery_and_next_up() {
         let _ = emby_db::repo::libraries::delete(&pool, lib).await;
     }
     let _ = emby_db::repo::users::delete(&pool, admin_id).await;
+}
+
+/// Rule-based Smart Collection (`OutputMode: "collection"`) end-to-end CRUD,
+/// BoxSet visibility & ordered child membership, manual `POST .../Sync` refresh
+/// after new movies arrive, global-rule validation guards (`WatchedFilter` /
+/// `TasteRecommend` -> 400), live `OutputMode` switching (`collection <-> virtual_library`),
+/// and `DELETE` BoxSet cleanup.
+#[tokio::test]
+#[ignore = "需要 PostgreSQL（运行时加 --include-ignored）"]
+async fn smart_rule_collection_crud_sync_boxset_visibility_and_mode_switch() {
+    let app = TestApp::spawn().await;
+    let pool = test_pool().await;
+    let suffix = &Uuid::new_v4().simple().to_string()[..8];
+
+    let (admin_id, admin_token, _) = app
+        .create_and_login_user(&pool, &format!("sc_admin_{suffix}"), true)
+        .await;
+    let (member_id, member_token, _) = app
+        .create_and_login_user(&pool, &format!("sc_member_{suffix}"), false)
+        .await;
+
+    let phys_lib = insert_test_library(&pool, &format!("ScMovies_{suffix}"), "movies").await;
+
+    let mut m_4k_a = empty_media_insert(format!("4K_High_A_{suffix}"), "Movie", phys_lib);
+    m_4k_a.path = Some(format!("/media/sc_{suffix}/a_4k.mkv"));
+    m_4k_a.width = Some(3840);
+    m_4k_a.height = Some(2160);
+    m_4k_a.community_rating = Some(8.4);
+    let movie_a_id = emby_db::repo::items::insert(&pool, &m_4k_a).await.unwrap();
+
+    let mut m_4k_b = empty_media_insert(format!("4K_Higher_B_{suffix}"), "Movie", phys_lib);
+    m_4k_b.path = Some(format!("/media/sc_{suffix}/b_4k.mkv"));
+    m_4k_b.width = Some(3840);
+    m_4k_b.height = Some(2160);
+    m_4k_b.community_rating = Some(9.1);
+    let movie_b_id = emby_db::repo::items::insert(&pool, &m_4k_b).await.unwrap();
+
+    let mut m_1080p_c = empty_media_insert(format!("1080p_High_C_{suffix}"), "Movie", phys_lib);
+    m_1080p_c.path = Some(format!("/media/sc_{suffix}/c_1080p.mkv"));
+    m_1080p_c.width = Some(1920);
+    m_1080p_c.height = Some(1080);
+    m_1080p_c.community_rating = Some(9.5);
+    let _movie_c_id = emby_db::repo::items::insert(&pool, &m_1080p_c)
+        .await
+        .unwrap();
+
+    // 1. Reject WatchedFilter != "any" and Mode == "taste_recommend" on OutputMode: "collection"
+    let bad_watched_resp = app
+        .post_auth("/Linlang/VirtualLibraries", &admin_token)
+        .json(&json!({
+            "Name": format!("BadWatched_{suffix}"),
+            "CollectionType": "movies",
+            "OutputMode": "collection",
+            "Config": {
+                "SourceLibraryIds": [phys_lib.to_string()],
+                "WatchedFilter": "unplayed"
+            }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_watched_resp.status(), 400);
+
+    let bad_taste_resp = app
+        .post_auth("/Linlang/VirtualLibraries", &admin_token)
+        .json(&json!({
+            "Name": format!("BadTaste_{suffix}"),
+            "CollectionType": "movies",
+            "OutputMode": "collection",
+            "Config": {
+                "Mode": "taste_recommend",
+                "SourceLibraryIds": [phys_lib.to_string()]
+            }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_taste_resp.status(), 400);
+
+    // 2. Create 4K + rating >= 8.0 Smart Collection (BoxSet)
+    let sc_name = format!("4K高分精选_{suffix}");
+    let create_resp = app
+        .post_auth("/Linlang/VirtualLibraries", &admin_token)
+        .json(&json!({
+            "Name": sc_name,
+            "CollectionType": "movies",
+            "OutputMode": "collection",
+            "Config": {
+                "SourceLibraryIds": [phys_lib.to_string()],
+                "Resolution": "4k",
+                "MinCommunityRating": 8.0,
+                "DefaultSortBy": "CommunityRating",
+                "DefaultSortOrder": "Descending"
+            }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(create_resp.status(), 201);
+    let created: Value = create_resp.json().await.unwrap();
+    let col_id_str = created["Id"].as_str().unwrap().to_owned();
+    let col_id: i64 = col_id_str.parse().unwrap();
+    assert_eq!(created["Name"], sc_name);
+    assert_eq!(created["OutputMode"], "collection");
+    assert_eq!(created["MatchedCount"], 2);
+    assert!(
+        created["LastSyncedAt"]
+            .as_str()
+            .is_some_and(|ts| !ts.is_empty())
+    );
+
+    // Visible in GET /Linlang/VirtualLibraries
+    let admin_list: Value = app
+        .get_auth("/Linlang/VirtualLibraries", &admin_token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let listed_sc = admin_list["Items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|it| it["Id"].as_str() == Some(col_id_str.as_str()))
+        .expect("smart collection should appear in /Linlang/VirtualLibraries");
+    assert_eq!(listed_sc["OutputMode"], "collection");
+    assert_eq!(listed_sc["MatchedCount"], 2);
+
+    // Visible as a real BoxSet in /Items?Recursive=true&IncludeItemTypes=BoxSet and /Users/{uid}/Items?ParentId={col_id}
+    let boxsets: Value = app
+        .get_auth(
+            "/Items?Recursive=true&IncludeItemTypes=BoxSet",
+            &member_token,
+        )
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let found_boxset = boxsets["Items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|it| it["Id"].as_str() == Some(col_id_str.as_str()))
+        .expect(
+            "smart collection BoxSet must appear in /Items?Recursive=true&IncludeItemTypes=BoxSet",
+        );
+    assert_eq!(found_boxset["Type"], "BoxSet");
+    assert_eq!(found_boxset["Name"], sc_name);
+
+    let children_before: Value = app
+        .get_auth(
+            &format!("/Users/{member_id}/Items?ParentId={col_id}"),
+            &member_token,
+        )
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(children_before["TotalRecordCount"], 2);
+    assert_eq!(
+        item_ids_from_envelope(&children_before),
+        vec![movie_b_id, movie_a_id]
+    );
+
+    // 3. Insert a new matching 4K movie and trigger POST /Linlang/VirtualLibraries/{id}/Sync
+    let mut m_4k_d = empty_media_insert(format!("4K_Top_D_{suffix}"), "Movie", phys_lib);
+    m_4k_d.path = Some(format!("/media/sc_{suffix}/d_4k.mkv"));
+    m_4k_d.width = Some(3840);
+    m_4k_d.height = Some(2160);
+    m_4k_d.community_rating = Some(9.6);
+    let movie_d_id = emby_db::repo::items::insert(&pool, &m_4k_d).await.unwrap();
+
+    let sync_resp = app
+        .post_auth(
+            &format!("/Linlang/VirtualLibraries/{col_id}/Sync"),
+            &admin_token,
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(sync_resp.status(), 200);
+    let sync_body: Value = sync_resp.json().await.unwrap();
+    assert_eq!(sync_body["SyncedItems"], 3);
+    assert_eq!(sync_body["Item"]["MatchedCount"], 3);
+
+    let children_after_sync: Value = app
+        .get_auth(
+            &format!("/Users/{member_id}/Items?ParentId={col_id}"),
+            &member_token,
+        )
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(children_after_sync["TotalRecordCount"], 3);
+    assert_eq!(
+        item_ids_from_envelope(&children_after_sync),
+        vec![movie_d_id, movie_b_id, movie_a_id]
+    );
+
+    // 4. Switch OutputMode: Collection -> VirtualLibrary, then VirtualLibrary -> Collection
+    let switch_to_vlib_resp = put_auth(
+        &app,
+        &format!("/Linlang/VirtualLibraries/{col_id}"),
+        &admin_token,
+    )
+    .json(&json!({
+        "Name": format!("4K高分虚拟库_{suffix}"),
+        "CollectionType": "movies",
+        "OutputMode": "virtual_library",
+        "Config": {
+            "SourceLibraryIds": [phys_lib.to_string()],
+            "Resolution": "4k",
+            "MinCommunityRating": 8.0,
+            "DefaultSortBy": "CommunityRating",
+            "DefaultSortOrder": "Descending"
+        }
+    }))
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(switch_to_vlib_resp.status(), 200);
+    let switched_vlib: Value = switch_to_vlib_resp.json().await.unwrap();
+    let switched_vlib_id: i64 = switched_vlib["Id"].as_str().unwrap().parse().unwrap();
+    assert_ne!(switched_vlib_id, col_id);
+    assert_eq!(switched_vlib["OutputMode"], "virtual_library");
+    assert!(
+        emby_db::repo::collections::get_by_id(&pool, col_id)
+            .await
+            .unwrap()
+            .is_none(),
+        "old BoxSet should be removed when switching Collection -> VirtualLibrary"
+    );
+
+    // Calling /Sync on a virtual_library returns 400
+    assert_eq!(
+        app.post_auth(
+            &format!("/Linlang/VirtualLibraries/{switched_vlib_id}/Sync"),
+            &admin_token,
+        )
+        .send()
+        .await
+        .unwrap()
+        .status(),
+        400
+    );
+
+    // Switch back: VirtualLibrary -> Collection
+    let renamed_sc = format!("4K高分合集V2_{suffix}");
+    let switch_to_col_resp = put_auth(
+        &app,
+        &format!("/Linlang/VirtualLibraries/{switched_vlib_id}"),
+        &admin_token,
+    )
+    .json(&json!({
+        "Name": renamed_sc,
+        "CollectionType": "movies",
+        "OutputMode": "collection",
+        "Config": {
+            "SourceLibraryIds": [phys_lib.to_string()],
+            "Resolution": "4k",
+            "MinCommunityRating": 8.0,
+            "DefaultSortBy": "CommunityRating",
+            "DefaultSortOrder": "Descending"
+        }
+    }))
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(switch_to_col_resp.status(), 200);
+    let switched_col: Value = switch_to_col_resp.json().await.unwrap();
+    let col2_id_str = switched_col["Id"].as_str().unwrap().to_owned();
+    let col2_id: i64 = col2_id_str.parse().unwrap();
+    assert_ne!(col2_id, switched_vlib_id);
+    assert_eq!(switched_col["OutputMode"], "collection");
+    assert_eq!(switched_col["MatchedCount"], 3);
+    assert!(
+        emby_db::repo::libraries::get_by_id(&pool, switched_vlib_id)
+            .await
+            .unwrap()
+            .is_none(),
+        "old virtual library should be removed when switching VirtualLibrary -> Collection"
+    );
+
+    // 5. Delete via DELETE /Linlang/VirtualLibraries/{id} removes the BoxSet
+    let del_resp = app
+        .delete_auth(
+            &format!("/Linlang/VirtualLibraries/{col2_id}"),
+            &admin_token,
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(del_resp.status(), 204);
+
+    let boxsets_after_del: Value = app
+        .get_auth(
+            "/Items?Recursive=true&IncludeItemTypes=BoxSet",
+            &member_token,
+        )
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        !boxsets_after_del["Items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|it| it["Id"].as_str() == Some(col2_id_str.as_str())),
+        "deleted smart collection BoxSet must disappear from /Items?Recursive=true&IncludeItemTypes=BoxSet"
+    );
+    assert!(
+        emby_db::repo::collections::get_by_id(&pool, col2_id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        emby_db::repo::smart_collections::get_by_collection_id(&pool, col2_id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    let _ = emby_db::repo::libraries::delete(&pool, phys_lib).await;
+    let _ = emby_db::repo::users::delete(&pool, admin_id).await;
+    let _ = emby_db::repo::users::delete(&pool, member_id).await;
 }

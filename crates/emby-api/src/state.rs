@@ -1023,6 +1023,7 @@ pub(crate) struct PlaybackRuntimeSnapshot {
     pub(crate) media_source_id: Option<String>,
     pub(crate) play_session_id: Option<String>,
     pub(crate) last_position: Option<(i64, DateTime<Utc>)>,
+    pub(crate) last_scrobble_report: Option<(i64, DateTime<Utc>, bool)>,
     pub(crate) last_audio_stream_index: Option<i32>,
     pub(crate) last_subtitle_stream_index: Option<i32>,
     pub(crate) run_time_ticks: Option<i64>,

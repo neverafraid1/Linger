@@ -10,6 +10,7 @@ import type {
   CoverBatchGenerateRequest,
   CoverBatchGenerateResponse,
   CoverFontInfoDto,
+  CoverFontScaleDto,
   CoverFontUploadResponse,
   CoverGenerateRequest,
   CoverGenerateResponse,
@@ -61,6 +62,7 @@ import type {
   ScrobbleOptionsPayload,
   ScrobbleProviderId,
   ScrobbleStatus,
+  SmartCollectionSyncResponse,
   UpdateCloudDriveConfigPayload,
   UpdateCoverGeneratorConfigRequest,
   UpdateDirectLinkConfigPayload,
@@ -80,6 +82,7 @@ import type {
   VirtualLibraryPreviewResponse,
   VirtualLibraryTemplateDto,
   VirtualLibraryTemplatesResponse,
+  VirtualOutputModeDto,
   VirtualRandomPickEveryDto,
   VirtualResolutionFilterDto,
   VirtualWatchedFilterDto,
@@ -316,6 +319,7 @@ interface InitialSetupStatus {
 }
 
 export type VirtualLibraryMode = VirtualLibraryModeDto
+export type VirtualOutputMode = VirtualOutputModeDto
 export type VirtualResolutionFilter = VirtualResolutionFilterDto
 export type VirtualHdrFilter = VirtualHdrFilterDto
 export type VirtualWatchedFilter = VirtualWatchedFilterDto
@@ -327,6 +331,7 @@ export type ExternalListProvider = ExternalListProviderDto
 export type ExternalListOutputMode = ExternalListOutputModeDto
 export type ExternalList = ExternalListDto
 export type ExternalListPreset = ExternalListPresetDto
+export type CoverFontScale = CoverFontScaleDto
 
 export interface Library {
   Id: string
@@ -1064,6 +1069,10 @@ export const api = {
 
   async deleteVirtualLibrary(id: string): Promise<void> {
     return request('DELETE', `/Linlang/VirtualLibraries/${encodeURIComponent(id)}`)
+  },
+
+  async syncSmartCollection(id: string): Promise<SmartCollectionSyncResponse> {
+    return request('POST', `/Linlang/VirtualLibraries/${encodeURIComponent(id)}/Sync`)
   },
 
   previewVirtualLibrary: postBody<VirtualLibraryPreviewRequest, VirtualLibraryPreviewResponse>('/Linlang/VirtualLibraries/Preview'),

@@ -35,6 +35,8 @@ pub struct ScrobbleMediaTarget {
     pub provider_ids: JsonValue,
     pub season_number: Option<i32>,
     pub episode_number: Option<i32>,
+    pub episode_end_number: Option<i32>,
+    pub media_path: Option<String>,
     pub series_name: Option<String>,
     pub series_year: Option<i32>,
     pub series_provider_ids: Option<JsonValue>,
@@ -50,6 +52,9 @@ pub struct SyncableMovieRow {
     pub name: String,
     pub production_year: Option<i32>,
     pub provider_ids: JsonValue,
+    pub width: Option<i32>,
+    pub height: Option<i32>,
+    pub media_streams: JsonValue,
     pub run_time_ticks: Option<i64>,
     pub played: bool,
     pub play_count: i32,
@@ -67,6 +72,8 @@ pub struct SyncableEpisodeRow {
     pub name: String,
     pub season_number: Option<i32>,
     pub episode_number: Option<i32>,
+    pub episode_end_number: Option<i32>,
+    pub media_path: Option<String>,
     pub series_name: Option<String>,
     pub series_year: Option<i32>,
     pub series_provider_ids: Option<JsonValue>,
@@ -490,6 +497,13 @@ pub async fn resolve_media_targets(
                   e.provider_ids,
                   e.parent_index_number AS season_number,
                   e.index_number AS episode_number,
+                  CASE
+                      WHEN length(e.extra_data->>'IndexNumberEnd') BETWEEN 1 AND 6
+                       AND (e.extra_data->>'IndexNumberEnd') ~ '^[0-9]+$'
+                      THEN (e.extra_data->>'IndexNumberEnd')::int4
+                      ELSE NULL
+                  END AS episode_end_number,
+                  v.path AS media_path,
                   se.name AS series_name,
                   se.production_year AS series_year,
                   se.provider_ids AS series_provider_ids,
@@ -527,6 +541,32 @@ pub async fn list_syncable_movies(
         parental_rating_limit,
         policy_tags,
         policy_inclusive,
+        None,
+        SyncableVideo::Movie,
+    )
+    .await
+}
+
+/// Lists deduplicated local movies matching any entity owning `version_ids`
+/// (even if a non-primary sibling version ID was supplied).
+#[allow(clippy::too_many_arguments)]
+pub async fn list_syncable_movies_by_versions(
+    pool: &PgPool,
+    user_id: Uuid,
+    effective_library_ids: &[i64],
+    parental_rating_limit: Option<i32>,
+    policy_tags: Option<&[String]>,
+    policy_inclusive: bool,
+    version_ids: &[i64],
+) -> AppResult<Vec<SyncableMovieRow>> {
+    list_syncable_videos(
+        pool,
+        user_id,
+        effective_library_ids,
+        parental_rating_limit,
+        policy_tags,
+        policy_inclusive,
+        Some(version_ids),
         SyncableVideo::Movie,
     )
     .await
@@ -550,6 +590,32 @@ pub async fn list_syncable_episodes(
         parental_rating_limit,
         policy_tags,
         policy_inclusive,
+        None,
+        SyncableVideo::Episode,
+    )
+    .await
+}
+
+/// Lists deduplicated local episodes matching any entity owning `version_ids`
+/// (even if a non-primary sibling version ID was supplied).
+#[allow(clippy::too_many_arguments)]
+pub async fn list_syncable_episodes_by_versions(
+    pool: &PgPool,
+    user_id: Uuid,
+    effective_library_ids: &[i64],
+    parental_rating_limit: Option<i32>,
+    policy_tags: Option<&[String]>,
+    policy_inclusive: bool,
+    version_ids: &[i64],
+) -> AppResult<Vec<SyncableEpisodeRow>> {
+    list_syncable_videos(
+        pool,
+        user_id,
+        effective_library_ids,
+        parental_rating_limit,
+        policy_tags,
+        policy_inclusive,
+        Some(version_ids),
         SyncableVideo::Episode,
     )
     .await
@@ -560,6 +626,7 @@ enum SyncableVideo {
     Episode,
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn list_syncable_videos<T>(
     pool: &PgPool,
     user_id: Uuid,
@@ -567,6 +634,7 @@ async fn list_syncable_videos<T>(
     parental_rating_limit: Option<i32>,
     policy_tags: Option<&[String]>,
     policy_inclusive: bool,
+    version_ids: Option<&[i64]>,
     kind: SyncableVideo,
 ) -> AppResult<Vec<T>>
 where
@@ -575,14 +643,28 @@ where
     if effective_library_ids.is_empty() {
         return Ok(Vec::new());
     }
+    if version_ids.is_some_and(<[i64]>::is_empty) {
+        return Ok(Vec::new());
+    }
     let (normalized_tags, policy_sql) =
         positional_policy_filter("e", 3, policy_tags, policy_inclusive);
     let (item_type, fields, series_joins) = match kind {
-        SyncableVideo::Movie => ("Movie", "e.production_year, e.provider_ids", ""),
+        SyncableVideo::Movie => (
+            "Movie",
+            "e.production_year, e.provider_ids, v.width, v.height, v.media_streams",
+            "",
+        ),
         SyncableVideo::Episode => (
             "Episode",
             "e.parent_index_number AS season_number,
              e.index_number AS episode_number,
+             CASE
+                 WHEN length(e.extra_data->>'IndexNumberEnd') BETWEEN 1 AND 6
+                  AND (e.extra_data->>'IndexNumberEnd') ~ '^[0-9]+$'
+                 THEN (e.extra_data->>'IndexNumberEnd')::int4
+                 ELSE NULL
+             END AS episode_end_number,
+             v.path AS media_path,
              se.name AS series_name,
              se.production_year AS series_year,
              se.provider_ids AS series_provider_ids,
@@ -590,6 +672,11 @@ where
             "LEFT JOIN media_versions sv ON sv.id = e.series_id
              LEFT JOIN media_entities se ON se.id = sv.entity_id",
         ),
+    };
+    let version_filter = if version_ids.is_some() {
+        "AND e.id IN (SELECT entity_id FROM media_versions WHERE id = ANY($6))"
+    } else {
+        ""
     };
     let sql = trusted_sql!(
         "SELECT DISTINCT ON (e.user_data_key)
@@ -613,16 +700,19 @@ where
             AND e.primary_version_id IS NOT NULL
             AND e.library_id = ANY($2)
             AND {policy_sql}
+            {version_filter}
           ORDER BY e.user_data_key, e.date_created ASC, e.id ASC"
     );
-    let rows = sqlx::query_as(sql)
+    let mut query = sqlx::query_as(sql)
         .bind(user_id)
         .bind(effective_library_ids)
         .bind(parental_rating_limit)
         .bind(normalized_tags)
-        .bind(policy_inclusive)
-        .fetch_all(pool)
-        .await?;
+        .bind(policy_inclusive);
+    if let Some(vids) = version_ids {
+        query = query.bind(vids);
+    }
+    let rows = query.fetch_all(pool).await?;
     Ok(rows)
 }
 

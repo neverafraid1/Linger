@@ -26,6 +26,7 @@ import {
   Search,
   Settings,
   Smartphone,
+  Sparkles,
   Sun,
   Users,
   Webhook,
@@ -100,6 +101,7 @@ const navGroups: NavGroup[] = [
     label: '扩展',
     items: [
       { to: '/enhancements', label: '媒体增强', icon: Zap, adminOnly: true },
+      { to: '/smart-curation', label: '智能编排', icon: Sparkles, adminOnly: true },
       { to: '/clouddrive', label: 'CloudDrive2', icon: Cloud, adminOnly: true },
       { to: '/direct-link', label: '302 直链', icon: Link2, adminOnly: true },
       { to: '/posterizarr', label: 'Posterizarr', icon: ImagePlus, adminOnly: true },

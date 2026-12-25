@@ -243,9 +243,14 @@ impl LibraryScan {
         changes: ScanChanges,
         work: Option<MetadataWork>,
     ) -> anyhow::Result<()> {
+        let had_catalog_changes =
+            changes.inserted > 0 || changes.removed_count > 0 || changes.updated_count > 0;
         let Some(work) = work else {
             if !self.is_incremental_scan || !changes.touched_series_ids.is_empty() {
                 self.detect_markers(&changes.touched_series_ids).await;
+            }
+            if had_catalog_changes {
+                self.refresh_smart_collections().await;
             }
             return Ok(());
         };
@@ -263,9 +268,21 @@ impl LibraryScan {
         });
         post.process_work(work).await?;
         post.scan.detect_markers(&changes.touched_series_ids).await;
+        post.scan.refresh_smart_collections().await;
         // Make the results of all post-scan work visible to clients at once.
         post.scan.state.invalidate_media_read_cache().await;
         Ok(())
+    }
+
+    async fn refresh_smart_collections(&self) {
+        if scan_is_cancelled(&self.cancel_rx) {
+            return;
+        }
+        if let Err(error) =
+            emby_api::routes::virtual_libraries::refresh_all_smart_collections(&self.state).await
+        {
+            warn!(%error, "Failed to refresh smart collections after library scan");
+        }
     }
 
     async fn detect_markers(&self, touched_series_ids: &HashSet<i64>) {
@@ -682,8 +699,10 @@ impl PostScan {
     async fn notify_new_item(&self, item_id: i64, item_type: &str) {
         let state = &self.scan.state;
         let library_id = self.scan.lib.id;
+        let want_webhook = state.webhook_tx.is_some();
+        let want_scrobble = state.has_any_active_scrobble_users();
         if !matches!(item_type, "Movie" | "Episode")
-            || state.webhook_tx.is_none()
+            || (!want_webhook && !want_scrobble)
             || state.is_library_import_active(library_id)
         {
             return;
@@ -705,10 +724,15 @@ impl PostScan {
             &self.notified_new_entities,
             final_entity_id,
         ) {
-            state.emit_webhook(emby_core::webhook::WebhookEvent::LibraryNew {
-                library_id,
-                item_ids: vec![item_id],
-            });
+            if want_webhook {
+                state.emit_webhook(emby_core::webhook::WebhookEvent::LibraryNew {
+                    library_id,
+                    item_ids: vec![item_id],
+                });
+            }
+            if want_scrobble {
+                state.emit_scrobble_library_items(library_id, vec![item_id]);
+            }
         }
     }
 

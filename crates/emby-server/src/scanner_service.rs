@@ -490,6 +490,18 @@ async fn run_refresh_external_lists_task(state: AppState, task_key: String) -> R
     if *cancel_rx.borrow() {
         return Ok(());
     }
+    match emby_api::routes::virtual_libraries::refresh_all_smart_collections(&state).await {
+        Ok(refreshed) if refreshed > 0 => {
+            info!(
+                refreshed,
+                "Finished scheduled rule-based smart collection refresh"
+            );
+        }
+        Ok(_) => {}
+        Err(error) => {
+            warn!(%error, "Failed to refresh rule-based smart collections during scheduled task");
+        }
+    }
     if succeeded > 0 || failed > 0 {
         info!(succeeded, failed, "Finished scheduled external list sync");
     }
@@ -4116,6 +4128,7 @@ impl LibraryScan {
             );
         }
         if !skip_enrichment_new_ids.is_empty() && !state.is_library_import_active(lib.id) {
+            state.emit_scrobble_library_items(lib.id, skip_enrichment_new_ids.clone());
             state.emit_webhook(emby_core::webhook::WebhookEvent::LibraryNew {
                 library_id: lib.id,
                 item_ids: skip_enrichment_new_ids,

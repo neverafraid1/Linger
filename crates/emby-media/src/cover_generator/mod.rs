@@ -9,8 +9,8 @@ use std::io::Cursor;
 use std::path::PathBuf;
 
 use emby_core::cover_generator::{
-    CoverAspectRatio, CoverColorMode, CoverImageFormat, CoverTemplate, DEFAULT_COVER_BG_COLOR,
-    DEFAULT_COVER_ENGLISH_FONT, DEFAULT_COVER_FONT,
+    CoverAspectRatio, CoverColorMode, CoverFontScale, CoverImageFormat, CoverTemplate,
+    DEFAULT_COVER_BG_COLOR, DEFAULT_COVER_ENGLISH_FONT, DEFAULT_COVER_FONT,
 };
 use image::{DynamicImage, ImageFormat, RgbImage, codecs::jpeg::JpegEncoder};
 use thiserror::Error;
@@ -57,6 +57,7 @@ pub struct CoverRenderInput {
     pub subtitle: String,
     pub font: String,
     pub english_font: String,
+    pub font_scale: CoverFontScale,
     pub color_mode: CoverColorMode,
     pub bg_color: String,
     pub output_format: CoverImageFormat,
@@ -73,6 +74,7 @@ impl Default for CoverRenderInput {
             subtitle: String::new(),
             font: DEFAULT_COVER_FONT.to_string(),
             english_font: DEFAULT_COVER_ENGLISH_FONT.to_string(),
+            font_scale: CoverFontScale::default(),
             color_mode: CoverColorMode::default(),
             bg_color: DEFAULT_COVER_BG_COLOR.to_string(),
             output_format: CoverImageFormat::default(),
@@ -122,6 +124,7 @@ pub fn render_cover(input: &CoverRenderInput) -> Result<RenderedCover, CoverRend
     let ctx = templates::TemplateRenderContext {
         title,
         subtitle,
+        font_scale: input.font_scale,
         palette: &palette,
         fonts: &loaded_fonts,
         posters: &decoded_posters,
@@ -151,7 +154,8 @@ fn decode_poster_inputs(
             );
             continue;
         }
-        let max_edge = if template == CoverTemplate::HeroBackdrop && idx == 0 {
+        let max_edge = if template == CoverTemplate::HeroBackdrop && (item.is_backdrop || idx == 0)
+        {
             MAX_HERO_POSTER_EDGE
         } else {
             MAX_CARD_POSTER_EDGE
@@ -308,6 +312,7 @@ mod tests {
                         subtitle: "CHINESE MOVIES".to_string(),
                         font: DEFAULT_COVER_FONT.to_string(),
                         english_font: DEFAULT_COVER_ENGLISH_FONT.to_string(),
+                        font_scale: CoverFontScale::Standard,
                         color_mode: CoverColorMode::AutoPalette,
                         bg_color: DEFAULT_COVER_BG_COLOR.to_string(),
                         output_format,
@@ -392,5 +397,37 @@ mod tests {
         let rendered = render_cover(&input).unwrap();
         assert_eq!((rendered.width, rendered.height), (1920, 1080));
         assert_ne!(rendered.palette_hex, DEFAULT_COVER_BG_COLOR);
+    }
+
+    #[test]
+    fn renders_all_font_scales_and_portrait_only_hero_backdrop() {
+        let portrait_only_posters = vec![
+            CoverPosterInput {
+                bytes: make_synthetic_poster(240, 360, [215, 62, 54]),
+                is_backdrop: false,
+            },
+            CoverPosterInput {
+                bytes: make_synthetic_poster(240, 360, [48, 128, 224]),
+                is_backdrop: false,
+            },
+        ];
+
+        for font_scale in CoverFontScale::ALL {
+            for template in CoverTemplate::ALL {
+                let input = CoverRenderInput {
+                    template,
+                    aspect_ratio: CoverAspectRatio::Landscape16x9,
+                    title: "CINEMA SHOWCASE".to_string(),
+                    subtitle: "TOP RATED".to_string(),
+                    font_scale,
+                    posters: portrait_only_posters.clone(),
+                    ..CoverRenderInput::default()
+                };
+                let rendered = render_cover(&input).unwrap();
+                assert_eq!((rendered.width, rendered.height), (1920, 1080));
+                let decoded = image::load_from_memory(&rendered.bytes).unwrap();
+                assert_non_uniform_image(&decoded);
+            }
+        }
     }
 }

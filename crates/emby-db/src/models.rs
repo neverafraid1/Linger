@@ -492,3 +492,19 @@ pub struct ExternalListItemRow {
     pub genres: JsonValue,
     pub updated_at: DateTime<Utc>,
 }
+
+// ============================================================
+// smart_collections
+// ============================================================
+
+#[derive(Debug, Clone, FromRow)]
+pub struct SmartCollectionRow {
+    pub collection_id: i64,
+    pub name: String,
+    pub collection_type: String,
+    pub config: JsonValue,
+    pub matched_count: i32,
+    pub last_synced_at: Option<DateTime<Utc>>,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}

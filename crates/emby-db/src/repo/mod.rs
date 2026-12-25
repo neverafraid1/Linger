@@ -293,6 +293,7 @@ pub mod scrobble;
 pub mod search_index;
 pub mod sessions;
 pub mod settings;
+pub mod smart_collections;
 pub mod tasks;
 pub mod taxonomy;
 pub mod track_selections;

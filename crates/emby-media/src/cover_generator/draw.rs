@@ -134,7 +134,7 @@ pub fn fill_radial_gradient(
     pixmap.fill_rect(rect, &paint, Transform::identity(), None);
 }
 
-/// Paint a layered cinematic gradient backdrop with ambient glow and corner depth.
+/// Paint a layered jewel-tone aurora backdrop with dual ambient light orbs and soft corner depth.
 pub fn fill_cinematic_backdrop(
     pixmap: &mut Pixmap,
     palette: &CoverPalette,
@@ -150,31 +150,213 @@ pub fn fill_cinematic_backdrop(
         (w, h),
         vec![
             GradientStop::new(0.0, rgba(palette.base, 255)),
-            GradientStop::new(0.55, rgba(palette.base, 255)),
+            GradientStop::new(0.52, rgba(palette.base, 255)),
             GradientStop::new(1.0, rgba(palette.deep, 255)),
         ],
     );
 
+    // Primary jewel-tone highlight orb behind the hero artwork focal region.
     fill_radial_gradient(
         pixmap,
         glow_center,
         glow_radius,
         vec![
-            GradientStop::new(0.0, rgba(palette.highlight, 130)),
-            GradientStop::new(0.52, rgba(palette.highlight, 42)),
+            GradientStop::new(0.0, rgba(palette.highlight, 175)),
+            GradientStop::new(0.48, rgba(palette.highlight, 72)),
             GradientStop::new(1.0, rgba(palette.highlight, 0)),
+        ],
+    );
+
+    // Secondary analogous aurora & warm accent orbs for rich multi-hue depth.
+    let (secondary_center, accent_center) = if glow_center.0 > w * 0.55 {
+        (
+            (w * 0.22, h * 0.16),
+            (
+                (glow_center.0 + w * 0.10).min(w * 0.94),
+                (glow_center.1 - h * 0.24).max(h * 0.12),
+            ),
+        )
+    } else {
+        ((w * 0.18, h * 0.74), (w * 0.84, h * 0.20))
+    };
+
+    fill_radial_gradient(
+        pixmap,
+        secondary_center,
+        glow_radius * 0.76,
+        vec![
+            GradientStop::new(0.0, rgba(palette.glow, 86)),
+            GradientStop::new(0.55, rgba(palette.glow, 28)),
+            GradientStop::new(1.0, rgba(palette.glow, 0)),
+        ],
+    );
+
+    fill_radial_gradient(
+        pixmap,
+        accent_center,
+        glow_radius * 0.62,
+        vec![
+            GradientStop::new(0.0, rgba(palette.accent, 54)),
+            GradientStop::new(0.58, rgba(palette.accent, 18)),
+            GradientStop::new(1.0, rgba(palette.accent, 0)),
         ],
     );
 
     fill_radial_gradient(
         pixmap,
         (w * 0.5, h * 0.5),
-        w.max(h) * 0.78,
+        w.max(h) * 0.84,
         vec![
-            GradientStop::new(0.45, rgba(palette.deep, 0)),
-            GradientStop::new(1.0, rgba(palette.deep, 135)),
+            GradientStop::new(0.50, rgba(palette.deep, 0)),
+            GradientStop::new(1.0, rgba(palette.deep, 118)),
         ],
     );
+}
+
+/// Paint a jewel-tone aurora backdrop enriched with a soft heavily-blurred
+/// color aura sampled from the hero poster(s) so real poster colors bleed
+/// organically into the ambient light.
+pub fn fill_poster_aura_backdrop(
+    pixmap: &mut Pixmap,
+    palette: &CoverPalette,
+    posters: &[DynamicImage],
+    glow_center: (f32, f32),
+    glow_radius: f32,
+) {
+    fill_poster_aura_backdrop_refs(pixmap, palette, posters.iter(), glow_center, glow_radius);
+}
+
+pub fn fill_poster_aura_backdrop_refs<'a>(
+    pixmap: &mut Pixmap,
+    palette: &CoverPalette,
+    posters: impl IntoIterator<Item = &'a DynamicImage>,
+    glow_center: (f32, f32),
+    glow_radius: f32,
+) {
+    fill_cinematic_backdrop(pixmap, palette, glow_center, glow_radius);
+
+    let mut hero_iter = posters.into_iter().take(2);
+    let Some(first) = hero_iter.next() else {
+        return;
+    };
+    let second = hero_iter.next();
+
+    let canvas_w = pixmap.width();
+    let canvas_h = pixmap.height();
+    let is_landscape = canvas_w >= canvas_h;
+    let (aura_w, aura_h) = if is_landscape {
+        (96u32, 54u32)
+    } else {
+        (80u32, 120u32)
+    };
+
+    let Some(mut aura) = resize_cover_pixmap(first, aura_w, aura_h, (0.5, 0.42)) else {
+        return;
+    };
+    if let Some(sec) = second
+        && let Some(sec_pm) = resize_cover_pixmap(sec, aura_w, aura_h, (0.5, 0.42))
+    {
+        let blend_paint = PixmapPaint {
+            opacity: 0.48,
+            blend_mode: BlendMode::SourceOver,
+            quality: FilterQuality::Bilinear,
+        };
+        let offset_x = if is_landscape { (aura_w / 4) as i32 } else { 0 };
+        aura.draw_pixmap(
+            offset_x,
+            0,
+            sec_pm.as_ref(),
+            &blend_paint,
+            Transform::identity(),
+            None,
+        );
+    }
+
+    box_blur_pixmap(&mut aura, 14);
+    apply_aura_directional_feather(&mut aura, is_landscape);
+
+    let scale_transform = Transform::from_scale(
+        canvas_w as f32 / aura_w as f32,
+        canvas_h as f32 / aura_h as f32,
+    );
+    let aura_paint = PixmapPaint {
+        opacity: 0.36,
+        blend_mode: BlendMode::SourceOver,
+        quality: FilterQuality::Bilinear,
+    };
+    pixmap.draw_pixmap(0, 0, aura.as_ref(), &aura_paint, scale_transform, None);
+}
+
+fn apply_aura_directional_feather(aura: &mut Pixmap, is_landscape: bool) {
+    let w = aura.width() as usize;
+    let h = aura.height() as usize;
+    if w == 0 || h == 0 {
+        return;
+    }
+    let pixels = aura.pixels_mut();
+    for y in 0..h {
+        let fy = if is_landscape {
+            1.0_f32
+        } else {
+            let t = y as f32 / h.max(1) as f32;
+            if t <= 0.65 {
+                1.0
+            } else {
+                (1.0 - ((t - 0.65) / 0.35) * 0.78).clamp(0.22, 1.0)
+            }
+        };
+        for x in 0..w {
+            let fx = if is_landscape {
+                let t = x as f32 / w.max(1) as f32;
+                if t >= 0.46 {
+                    1.0
+                } else {
+                    (0.20 + (t / 0.46) * 0.80).clamp(0.20, 1.0)
+                }
+            } else {
+                1.0
+            };
+            let factor = (fx * fy).clamp(0.0, 1.0);
+            if factor < 0.999 {
+                let px = pixels[y * w + x];
+                let a = (f32::from(px.alpha()) * factor).round() as u8;
+                let r = ((f32::from(px.red()) * factor).round() as u8).min(a);
+                let g = ((f32::from(px.green()) * factor).round() as u8).min(a);
+                let b = ((f32::from(px.blue()) * factor).round() as u8).min(a);
+                if let Some(scaled) = PremultipliedColorU8::from_rgba(r, g, b, a) {
+                    pixels[y * w + x] = scaled;
+                }
+            }
+        }
+    }
+}
+
+/// Composite a lush full-bleed blurred color backdrop derived from a portrait poster,
+/// avoiding awkward portrait face/forehead zoom crops on widescreen 16:9 covers.
+pub fn draw_blurred_cover_backdrop(
+    canvas: &mut Pixmap,
+    src: &DynamicImage,
+    blur_radius: usize,
+    opacity: f32,
+) {
+    let cw = canvas.width();
+    let ch = canvas.height();
+    let (small_w, small_h) = if cw >= ch {
+        (240u32, 135u32)
+    } else {
+        (160u32, 240u32)
+    };
+    let Some(mut blurred) = resize_cover_pixmap(src, small_w, small_h, (0.5, 0.40)) else {
+        return;
+    };
+    box_blur_pixmap(&mut blurred, blur_radius);
+    let transform = Transform::from_scale(cw as f32 / small_w as f32, ch as f32 / small_h as f32);
+    let paint = PixmapPaint {
+        opacity: opacity.clamp(0.0, 1.0),
+        blend_mode: BlendMode::SourceOver,
+        quality: FilterQuality::Bilinear,
+    };
+    canvas.draw_pixmap(0, 0, blurred.as_ref(), &paint, transform, None);
 }
 
 /// Fill an anti-aliased rounded rectangle on the canvas.
@@ -193,6 +375,42 @@ pub fn fill_rounded_rect(
     let mut paint = Paint::default();
     paint.set_color(color);
     paint.anti_alias = true;
+    pixmap.fill_path(
+        &path,
+        &paint,
+        FillRule::Winding,
+        Transform::identity(),
+        None,
+    );
+}
+
+/// Fill an anti-aliased rounded rectangle with a linear gradient on the canvas.
+pub fn fill_gradient_rounded_rect(
+    pixmap: &mut Pixmap,
+    rect: (f32, f32, f32, f32),
+    radius: f32,
+    start: (f32, f32),
+    end: (f32, f32),
+    stops: Vec<GradientStop>,
+) {
+    let (x, y, w, h) = rect;
+    let Some(path) = rounded_rect_path(x, y, w, h, radius) else {
+        return;
+    };
+    let Some(shader) = LinearGradient::new(
+        Point::from_xy(start.0, start.1),
+        Point::from_xy(end.0, end.1),
+        stops,
+        SpreadMode::Pad,
+        Transform::identity(),
+    ) else {
+        return;
+    };
+    let paint = Paint {
+        shader,
+        anti_alias: true,
+        ..Paint::default()
+    };
     pixmap.fill_path(
         &path,
         &paint,
@@ -224,6 +442,40 @@ pub fn stroke_rounded_rect(
     pixmap.stroke_path(&path, &paint, &stroke, Transform::identity(), None);
 }
 
+/// Stroke an anti-aliased rounded rectangle with a diagonal linear gradient.
+pub fn stroke_rounded_rect_gradient(
+    pixmap: &mut Pixmap,
+    rect: (f32, f32, f32, f32),
+    radius: f32,
+    stroke_width: f32,
+    stops: Vec<GradientStop>,
+    clip_mask: Option<&Mask>,
+) {
+    let (x, y, w, h) = rect;
+    let Some(path) = rounded_rect_path(x, y, w, h, radius) else {
+        return;
+    };
+    let Some(shader) = LinearGradient::new(
+        Point::from_xy(x, y),
+        Point::from_xy(x + w, y + h),
+        stops,
+        SpreadMode::Pad,
+        Transform::identity(),
+    ) else {
+        return;
+    };
+    let paint = Paint {
+        shader,
+        anti_alias: true,
+        ..Paint::default()
+    };
+    let stroke = Stroke {
+        width: stroke_width,
+        ..Stroke::default()
+    };
+    pixmap.stroke_path(&path, &paint, &stroke, Transform::identity(), clip_mask);
+}
+
 /// Aspect-fill crop and Lanczos3 resize an image into a premultiplied `tiny_skia::Pixmap`.
 pub fn resize_cover_pixmap(
     src: &DynamicImage,
@@ -251,8 +503,8 @@ pub fn resize_cover_pixmap(
     Some(pixmap)
 }
 
-/// Render a poster image into a rounded-corner card pixmap with an optional
-/// translucent specular edge border.
+/// Render a poster image into a rounded-corner card pixmap with a 2-tier
+/// tactile glass specular catch-light rim.
 pub fn build_rounded_card(
     src: &DynamicImage,
     w: u32,
@@ -276,20 +528,57 @@ pub fn build_rounded_card(
     );
 
     if border_alpha > 0 {
-        stroke_rounded_rect(
-            &mut card,
-            (
-                1.0,
-                1.0,
-                (w as f32 - 2.0).max(1.0),
-                (h as f32 - 2.0).max(1.0),
-            ),
-            (radius - 1.0).max(0.0),
-            2.0,
-            Color::from_rgba8(255, 255, 255, border_alpha),
-        );
+        draw_specular_card_rim(&mut card, &mask, w, h, radius, border_alpha);
     }
     Some(card)
+}
+
+fn draw_specular_card_rim(
+    card: &mut Pixmap,
+    mask: &Mask,
+    w: u32,
+    h: u32,
+    radius: f32,
+    border_alpha: u8,
+) {
+    let wf = w as f32;
+    let hf = h as f32;
+
+    // Tier 1: Subtle inner depth hairline separating bright poster edges from the glass rim.
+    if wf > 6.0
+        && hf > 6.0
+        && let Some(inner_path) =
+            rounded_rect_path(2.0, 2.0, wf - 4.0, hf - 4.0, (radius - 2.0).max(0.0))
+    {
+        let mut inner_paint = Paint::default();
+        inner_paint.set_color(Color::from_rgba8(0, 0, 0, (border_alpha / 2).clamp(14, 48)));
+        inner_paint.anti_alias = true;
+        let inner_stroke = Stroke {
+            width: 1.0,
+            ..Stroke::default()
+        };
+        card.stroke_path(
+            &inner_path,
+            &inner_paint,
+            &inner_stroke,
+            Transform::identity(),
+            Some(mask),
+        );
+    }
+
+    // Tier 2: Outer 2.0px top-left-to-bottom-right diagonal glass catch-light stroke.
+    stroke_rounded_rect_gradient(
+        card,
+        (1.0, 1.0, (wf - 2.0).max(1.0), (hf - 2.0).max(1.0)),
+        (radius - 1.0).max(0.0),
+        2.0,
+        vec![
+            GradientStop::new(0.0, rgba([255, 255, 255], border_alpha.saturating_add(55))),
+            GradientStop::new(0.46, rgba([255, 255, 255], border_alpha)),
+            GradientStop::new(1.0, rgba([255, 255, 255], border_alpha / 3)),
+        ],
+        Some(mask),
+    );
 }
 
 /// Precompute a soft blurred drop-shadow pixmap for a rounded card silhouette.
@@ -364,6 +653,40 @@ pub fn draw_transformed_card(
         .pre_rotate(placement.angle_deg)
         .pre_translate(-cw * 0.5, -ch * 0.5);
     canvas.draw_pixmap(0, 0, card.as_ref(), &paint, card_transform, None);
+}
+
+/// Fast 3-pass separable O(W*H) box blur across all 4 premultiplied RGBA planes of a `Pixmap`.
+pub fn box_blur_pixmap(pixmap: &mut Pixmap, radius: usize) {
+    let w = pixmap.width() as usize;
+    let h = pixmap.height() as usize;
+    let len = w.saturating_mul(h);
+    if radius == 0 || w < 2 || h < 2 || len == 0 {
+        return;
+    }
+    let mut r_plane = Vec::with_capacity(len);
+    let mut g_plane = Vec::with_capacity(len);
+    let mut b_plane = Vec::with_capacity(len);
+    let mut a_plane = Vec::with_capacity(len);
+    for px in pixmap.pixels() {
+        r_plane.push(px.red());
+        g_plane.push(px.green());
+        b_plane.push(px.blue());
+        a_plane.push(px.alpha());
+    }
+    box_blur_alpha(&mut r_plane, w, h, radius);
+    box_blur_alpha(&mut g_plane, w, h, radius);
+    box_blur_alpha(&mut b_plane, w, h, radius);
+    box_blur_alpha(&mut a_plane, w, h, radius);
+
+    for (idx, px) in pixmap.pixels_mut().iter_mut().enumerate() {
+        let a = a_plane[idx];
+        let r = r_plane[idx].min(a);
+        let g = g_plane[idx].min(a);
+        let b = b_plane[idx].min(a);
+        if let Some(c) = PremultipliedColorU8::from_rgba(r, g, b, a) {
+            *px = c;
+        }
+    }
 }
 
 /// Fast 3-pass separable O(W*H) box blur on an 8-bit alpha plane (approximates Gaussian).
@@ -466,7 +789,7 @@ pub fn draw_text_block(
 
     let glyphs = rasterize_layout(&layout, fonts, anchor_x, top_y, style);
     if !glyphs.is_empty() && style.shadow_color[3] > 0 {
-        draw_text_shadow(canvas, &glyphs, style);
+        draw_dual_optical_text_shadow(canvas, &glyphs, style, layout.font_size);
     }
     for glyph in &glyphs {
         blend_glyph_bitmap(
@@ -509,6 +832,20 @@ fn prepare_text_layout(
     let max_lines = style.max_lines.max(1);
     let mut font_size = style.font_size.max(8.0);
     let min_size = style.min_font_size.clamp(8.0, font_size);
+
+    // Keep short <=4-char CJK phrases on a single punchy horizontal line when a mild
+    // scale adjustment (>= 0.80x) avoids an awkward 2x2 line split.
+    let single_width = measure_line_width(&cleaned, fonts, font_size, style.tracking);
+    if max_lines >= 2
+        && single_width > style.max_width
+        && !cleaned.contains(' ')
+        && cleaned.chars().count() <= 4
+    {
+        let fit_ratio = style.max_width / single_width;
+        if fit_ratio >= 0.80 {
+            font_size = (font_size * fit_ratio * 0.995).max(min_size);
+        }
+    }
 
     let mut lines = layout_lines(
         &cleaned,
@@ -749,12 +1086,50 @@ fn rasterize_layout(
     glyphs
 }
 
-fn draw_text_shadow(canvas: &mut Pixmap, glyphs: &[PositionedGlyph], style: &TextStyle) {
+fn draw_dual_optical_text_shadow(
+    canvas: &mut Pixmap,
+    glyphs: &[PositionedGlyph],
+    style: &TextStyle,
+    resolved_font_size: f32,
+) {
+    // Pass 1: Wide soft ambient shadow halo separating white glyphs from luminous backgrounds.
+    let ambient_blur = style.shadow_blur.saturating_add(5);
+    let ambient_offset = (style.shadow_offset.0, style.shadow_offset.1 + 3.0);
+    draw_text_shadow_pass(
+        canvas,
+        glyphs,
+        style.shadow_color,
+        ambient_offset,
+        ambient_blur,
+    );
+
+    // Pass 2: Tight crisp contact shadow anchoring glyph edges with 3D optical lift.
+    let (contact_alpha, contact_offset, contact_blur) = if resolved_font_size >= 60.0 {
+        (185u8, (0.0_f32, 4.0_f32), 2u32)
+    } else {
+        (style.shadow_color[3].max(150), (0.0_f32, 2.5_f32), 1u32)
+    };
+    draw_text_shadow_pass(
+        canvas,
+        glyphs,
+        [0, 0, 0, contact_alpha],
+        contact_offset,
+        contact_blur,
+    );
+}
+
+fn draw_text_shadow_pass(
+    canvas: &mut Pixmap,
+    glyphs: &[PositionedGlyph],
+    shadow_color: [u8; 4],
+    shadow_offset: (f32, f32),
+    shadow_blur: u32,
+) {
     let canvas_w = canvas.width() as i32;
     let canvas_h = canvas.height() as i32;
-    let pad = (style.shadow_blur.saturating_mul(2).saturating_add(4)) as i32;
-    let offset_x = style.shadow_offset.0.round() as i32;
-    let offset_y = style.shadow_offset.1.round() as i32;
+    let pad = (shadow_blur.saturating_mul(2).saturating_add(4)) as i32;
+    let offset_x = shadow_offset.0.round() as i32;
+    let offset_y = shadow_offset.1.round() as i32;
     let clip_min_x = -pad.saturating_add(offset_x.abs());
     let clip_min_y = -pad.saturating_add(offset_y.abs());
     let clip_max_x = canvas_w.saturating_add(pad).saturating_add(offset_x.abs());
@@ -824,13 +1199,13 @@ fn draw_text_shadow(canvas: &mut Pixmap, glyphs: &[PositionedGlyph], style: &Tex
         }
     }
 
-    if style.shadow_blur > 0 {
-        box_blur_alpha(&mut mask, buf_w, buf_h, style.shadow_blur as usize);
+    if shadow_blur > 0 {
+        box_blur_alpha(&mut mask, buf_w, buf_h, shadow_blur as usize);
     }
 
     let ox = origin_x.saturating_add(offset_x);
     let oy = origin_y.saturating_add(offset_y);
-    blend_glyph_bitmap(canvas, ox, oy, buf_w, buf_h, &mask, style.shadow_color);
+    blend_glyph_bitmap(canvas, ox, oy, buf_w, buf_h, &mask, shadow_color);
 }
 
 fn blend_glyph_bitmap(
@@ -915,11 +1290,17 @@ mod tests {
     fn rounded_card_and_shadow_composite_cleanly() {
         let mut canvas = Pixmap::new(320, 240).unwrap();
         let palette = derive_palette([24, 34, 53]);
-        fill_cinematic_backdrop(&mut canvas, &palette, (200.0, 120.0), 180.0);
-
         let poster = DynamicImage::ImageRgb8(RgbImage::from_fn(200, 300, |x, y| {
             Rgb([(x % 255) as u8, (y % 255) as u8, 180])
         }));
+        fill_poster_aura_backdrop(
+            &mut canvas,
+            &palette,
+            std::slice::from_ref(&poster),
+            (200.0, 120.0),
+            180.0,
+        );
+
         let card = build_rounded_card(&poster, 100, 150, 14.0, 64).unwrap();
         let (shadow, pad) = build_card_shadow(100, 150, 14.0, 10, 140).unwrap();
         draw_transformed_card(

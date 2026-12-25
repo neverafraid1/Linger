@@ -3,7 +3,6 @@ import {
   Check,
   CheckCircle2,
   Clock,
-  Eye,
   Folder,
   Image as ImageIcon,
   Layers,
@@ -33,6 +32,7 @@ import {
   countEligibleBatchTargets,
   COVER_ASPECT_RATIOS,
   COVER_COLOR_PRESETS,
+  COVER_FONT_SCALES,
   COVER_IMAGE_FORMATS,
   COVER_SELECTION_MODES,
   COVER_TEMPLATES,
@@ -46,6 +46,7 @@ import {
   getTemplateMeta,
   groupCoverTargets,
   normalizeHexColor,
+  resolveCoverPreviewDebounceMs,
   validateFontFile,
   validateHexColor,
   type CoverAspectRatio,
@@ -53,6 +54,7 @@ import {
   type CoverColorMode,
   type CoverDraft,
   type CoverFontInfo,
+  type CoverFontScale,
   type CoverGenerateResponse,
   type CoverGeneratorApiAdapter,
   type CoverGeneratorConfigResponse,
@@ -239,8 +241,10 @@ function FontControls({
   fonts,
   chineseFont,
   englishFont,
+  fontScale,
   onChineseFontChange,
   onEnglishFontChange,
+  onFontScaleChange,
   onUploadFont,
   onDeleteFont,
   disabled,
@@ -251,8 +255,10 @@ function FontControls({
   fonts: CoverFontInfo[]
   chineseFont: string
   englishFont: string
+  fontScale: CoverFontScale
   onChineseFontChange: (next: string) => void
   onEnglishFontChange: (next: string) => void
+  onFontScaleChange: (next: CoverFontScale) => void
   onUploadFont: (file: File) => void
   onDeleteFont: (font: CoverFontInfo) => void
   disabled?: boolean
@@ -316,6 +322,40 @@ function FontControls({
           />
         </Field>
       </div>
+
+      <Field
+        label="字号大小"
+        hint={COVER_FONT_SCALES.find(item => item.value === fontScale)?.hint}
+      >
+        <div className="grid grid-cols-3 gap-2" role="radiogroup" aria-label="字号大小">
+          {COVER_FONT_SCALES.map(scale => {
+            const active = fontScale === scale.value
+            return (
+              <button
+                key={scale.value}
+                type="button"
+                role="radio"
+                aria-checked={active}
+                disabled={disabled}
+                onClick={() => onFontScaleChange(scale.value)}
+                className={cn(
+                  'flex flex-col items-start rounded-lg border px-3 py-2 text-left transition-colors',
+                  active
+                    ? 'border-accent bg-accent-soft/80 text-ink'
+                    : 'border-line bg-surface text-ink-muted hover:border-line-strong hover:text-ink',
+                )}
+              >
+                <span className={cn('text-xs font-semibold', active ? 'text-accent' : 'text-ink')}>
+                  {scale.label}
+                </span>
+                <span className="mt-0.5 text-[11px] leading-snug text-ink-muted line-clamp-1">
+                  {scale.hint}
+                </span>
+              </button>
+            )
+          })}
+        </div>
+      </Field>
 
       <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-dashed border-line-strong bg-surface px-3 py-2.5">
         <div className="min-w-0">
@@ -550,7 +590,6 @@ export function CoverGeneratorModal({
   const [previewUrl, setPreviewUrl] = useState<string | null>(null)
   const [previewing, setPreviewing] = useState(false)
   const [previewError, setPreviewError] = useState('')
-  const [previewDirty, setPreviewDirty] = useState(false)
 
   const [saving, setSaving] = useState(false)
   const [generating, setGenerating] = useState(false)
@@ -564,7 +603,9 @@ export function CoverGeneratorModal({
   const previewSeqRef = useRef(0)
   const previewAbortRef = useRef<AbortController | null>(null)
   const previewUrlRef = useRef<string | null>(null)
-  const autoPreviewTriggeredRef = useRef(false)
+  const lastDispatchedRef = useRef<{ draft: CoverDraft; seed: number } | null>(null)
+  const prevObservedRef = useRef<{ draft: CoverDraft; seed: number } | null>(null)
+  const debounceTimerRef = useRef<number | null>(null)
 
   const replacePreviewUrl = useCallback((nextUrl: string | null) => {
     if (previewUrlRef.current) {
@@ -578,6 +619,10 @@ export function CoverGeneratorModal({
     mountedRef.current = true
     return () => {
       mountedRef.current = false
+      if (debounceTimerRef.current !== null) {
+        window.clearTimeout(debounceTimerRef.current)
+        debounceTimerRef.current = null
+      }
       previewAbortRef.current?.abort()
       previewAbortRef.current = null
       if (previewUrlRef.current) {
@@ -632,7 +677,6 @@ export function CoverGeneratorModal({
       if (nextDraft.colorMode === 'custom') {
         const checked = validateHexColor(nextDraft.bgColor)
         if (!checked.ok) {
-          setPreviewError(checked.error)
           return
         }
       }
@@ -651,7 +695,6 @@ export function CoverGeneratorModal({
         }
         const nextUrl = URL.createObjectURL(blob)
         replacePreviewUrl(nextUrl)
-        setPreviewDirty(false)
       } catch (err) {
         if (!mountedRef.current || seq !== previewSeqRef.current || controller.signal.aborted) {
           return
@@ -667,28 +710,66 @@ export function CoverGeneratorModal({
   )
 
   useEffect(() => {
-    if (!draft || autoPreviewTriggeredRef.current) return
-    autoPreviewTriggeredRef.current = true
-    void runPreview(draft, randomSeed)
+    if (!draft) return
+    const next = { draft, seed: randomSeed }
+    const delayMs = resolveCoverPreviewDebounceMs(
+      lastDispatchedRef.current,
+      prevObservedRef.current,
+      next,
+    )
+    prevObservedRef.current = next
+
+    if (debounceTimerRef.current !== null) {
+      window.clearTimeout(debounceTimerRef.current)
+      debounceTimerRef.current = null
+    }
+
+    if (delayMs === null) {
+      return
+    }
+
+    previewAbortRef.current?.abort()
+
+    if (delayMs === 0) {
+      lastDispatchedRef.current = next
+      void runPreview(draft, randomSeed)
+      return
+    }
+
+    debounceTimerRef.current = window.setTimeout(() => {
+      debounceTimerRef.current = null
+      lastDispatchedRef.current = next
+      void runPreview(draft, randomSeed)
+    }, delayMs)
+
+    return () => {
+      if (debounceTimerRef.current !== null) {
+        window.clearTimeout(debounceTimerRef.current)
+        debounceTimerRef.current = null
+      }
+    }
   }, [draft, randomSeed, runPreview])
 
   function updateDraft(patch: Partial<CoverDraft>) {
-    previewAbortRef.current?.abort()
-    previewSeqRef.current += 1
-    setPreviewing(false)
     setActionError('')
-    setPreviewDirty(true)
     setDraft(current => (current ? { ...current, ...patch } : current))
   }
 
   function handleShufflePosters() {
     if (!draft) return
-    const nextSeed = randomSeed + 1
-    const nextDraft: CoverDraft = { ...draft, selectionMode: 'random' }
-    setRandomSeed(nextSeed)
-    setDraft(nextDraft)
     setActionError('')
-    void runPreview(nextDraft, nextSeed)
+    setRandomSeed(current => current + 1)
+    setDraft(current => (current ? { ...current, selectionMode: 'random' } : current))
+  }
+
+  function handleRetryPreview() {
+    if (!draft) return
+    if (debounceTimerRef.current !== null) {
+      window.clearTimeout(debounceTimerRef.current)
+      debounceTimerRef.current = null
+    }
+    lastDispatchedRef.current = { draft, seed: randomSeed }
+    void runPreview(draft, randomSeed)
   }
 
   async function handleUploadFont(file: File) {
@@ -710,10 +791,6 @@ export function CoverGeneratorModal({
             }
           : current,
       )
-      previewAbortRef.current?.abort()
-      previewSeqRef.current += 1
-      setPreviewing(false)
-      setPreviewDirty(true)
       setDraft(current => {
         if (!current) return current
         return uploaded.IsLatinOnly
@@ -747,12 +824,6 @@ export function CoverGeneratorModal({
       const refreshed = await apiAdapter.getConfig()
       if (!mountedRef.current) return
       setConfig(refreshed)
-      if (draft && (draft.font === font.Id || draft.englishFont === font.Id)) {
-        previewAbortRef.current?.abort()
-        previewSeqRef.current += 1
-        setPreviewing(false)
-        setPreviewDirty(true)
-      }
       setDraft(prevDraft => {
         if (!prevDraft) return prevDraft
         return {
@@ -900,28 +971,28 @@ export function CoverGeneratorModal({
                       <img
                         src={previewUrl}
                         alt={`${target.Name} 封面预览`}
-                        className={cn(
-                          'h-full w-full object-cover transition-opacity duration-200',
-                          previewing && 'opacity-50',
-                        )}
+                        className="h-full w-full object-cover"
                       />
                     ) : (
                       <div className="flex flex-col items-center justify-center gap-2 p-6 text-center text-ink-faint">
-                        <ImageIcon className="h-8 w-8 opacity-60" />
-                        <span className="text-xs">
-                          {previewing ? '正在生成预览画面...' : '点击「实时预览」查看渲染效果'}
-                        </span>
+                        {previewing ? (
+                          <>
+                            <LoaderCircle className="h-6 w-6 animate-spin text-accent" />
+                            <span className="text-xs">正在生成预览画面…</span>
+                          </>
+                        ) : (
+                          <>
+                            <ImageIcon className="h-8 w-8 opacity-60" />
+                            <span className="text-xs">切换任意选项自动生成实时预览</span>
+                          </>
+                        )}
                       </div>
                     )}
 
-                    {previewing && (
-                      <div className="absolute inset-0 flex flex-col items-center justify-center gap-2 bg-surface/55 backdrop-blur-[2px]">
-                        <div className="h-8 w-8 rounded-full bg-surface/90 shadow-sm flex items-center justify-center">
-                          <LoaderCircle className="h-4 w-4 animate-spin text-accent" />
-                        </div>
-                        <span className="rounded-full bg-surface/90 px-2.5 py-0.5 text-[11.5px] font-medium text-ink shadow-2xs">
-                          正在渲染封面预览...
-                        </span>
+                    {previewUrl && previewing && (
+                      <div className="pointer-events-none absolute right-2.5 top-2.5 z-10 inline-flex items-center gap-1.5 rounded-full border border-white/15 bg-slate-950/75 px-2.5 py-1 text-[11px] font-medium text-white shadow-md backdrop-blur-md">
+                        <LoaderCircle className="h-3 w-3 animate-spin text-sky-400" />
+                        <span>实时渲染中…</span>
                       </div>
                     )}
                   </div>
@@ -930,23 +1001,45 @@ export function CoverGeneratorModal({
                     <Button
                       variant="secondary"
                       size="sm"
-                      disabled={previewing || busy}
+                      disabled={busy}
                       onClick={handleShufflePosters}
                     >
-                      <Shuffle className={cn('h-3.5 w-3.5', previewing && 'animate-spin')} />
-                      换一批随机海报
+                      <Shuffle className="h-3.5 w-3.5" />
+                      换一批海报
                     </Button>
 
-                    {previewDirty && !previewing && (
-                      <span className="text-[11.5px] text-warning font-medium">
-                        参数已变更，点击「实时预览」刷新
+                    {previewError ? (
+                      <Button
+                        variant="ghost"
+                        size="sm"
+                        disabled={previewing || busy}
+                        onClick={handleRetryPreview}
+                      >
+                        <RefreshCw className={cn('h-3.5 w-3.5', previewing && 'animate-spin')} />
+                        重试预览
+                      </Button>
+                    ) : draft.colorMode === 'custom' && !validateHexColor(draft.bgColor).ok ? (
+                      <span className="text-[11.5px] text-ink-faint">
+                        输入完整色值后自动预览
+                      </span>
+                    ) : (
+                      <span className="text-[11px] text-ink-faint">
+                        切换选项自动实时更新
                       </span>
                     )}
                   </div>
                 </div>
 
                 {previewError && (
-                  <AlertBanner tone="error" className="mb-0">
+                  <AlertBanner
+                    tone="error"
+                    className="mb-0"
+                    action={
+                      <Button size="sm" variant="secondary" disabled={previewing || busy} onClick={handleRetryPreview}>
+                        重试预览
+                      </Button>
+                    }
+                  >
                     {previewError}
                   </AlertBanner>
                 )}
@@ -1034,8 +1127,10 @@ export function CoverGeneratorModal({
                     fonts={config.Fonts}
                     chineseFont={draft.font}
                     englishFont={draft.englishFont}
+                    fontScale={draft.fontScale}
                     onChineseFontChange={font => updateDraft({ font })}
                     onEnglishFontChange={englishFont => updateDraft({ englishFont })}
+                    onFontScaleChange={fontScale => updateDraft({ fontScale })}
                     onUploadFont={file => void handleUploadFont(file)}
                     onDeleteFont={font => void handleDeleteFont(font)}
                     disabled={busy}
@@ -1179,18 +1274,6 @@ export function CoverGeneratorModal({
               <div className="flex flex-wrap items-center gap-2">
                 <Button
                   variant="secondary"
-                  disabled={previewing || busy}
-                  onClick={() => void runPreview(draft, randomSeed)}
-                >
-                  {previewing ? (
-                    <LoaderCircle className="h-4 w-4 animate-spin" />
-                  ) : (
-                    <Eye className="h-4 w-4" />
-                  )}
-                  实时预览
-                </Button>
-                <Button
-                  variant="secondary"
                   disabled={busy}
                   onClick={() => void handleSaveOnly()}
                 >
@@ -1243,6 +1326,9 @@ export function BatchCoverGeneratorModal({
   const [defaultEnglishFont, setDefaultEnglishFont] = useState(
     initialConfig?.DefaultEnglishFont ?? '',
   )
+  const [defaultFontScale, setDefaultFontScale] = useState<CoverFontScale>(
+    initialConfig?.DefaultFontScale ?? 'standard',
+  )
   const [defaultSelectionMode, setDefaultSelectionMode] = useState<CoverSelectionMode>(
     initialConfig?.DefaultSelectionMode ?? 'top_rated',
   )
@@ -1288,6 +1374,7 @@ export function BatchCoverGeneratorModal({
     setDefaultTemplate(fresh.DefaultTemplate)
     setDefaultFont(fresh.DefaultFont)
     setDefaultEnglishFont(fresh.DefaultEnglishFont)
+    setDefaultFontScale(fresh.DefaultFontScale ?? 'standard')
     setDefaultSelectionMode(fresh.DefaultSelectionMode)
     setDefaultColorMode(fresh.DefaultColorMode)
     setDefaultBgColor(fresh.DefaultBgColor || DEFAULT_COVER_BG_COLOR)
@@ -1347,6 +1434,7 @@ export function BatchCoverGeneratorModal({
       defaultTemplate !== config.DefaultTemplate ||
       defaultFont !== config.DefaultFont ||
       defaultEnglishFont !== config.DefaultEnglishFont ||
+      defaultFontScale !== (config.DefaultFontScale ?? 'standard') ||
       defaultSelectionMode !== config.DefaultSelectionMode ||
       defaultColorMode !== config.DefaultColorMode ||
       (normalizeHexColor(defaultBgColor) ?? defaultBgColor) !==
@@ -1359,6 +1447,7 @@ export function BatchCoverGeneratorModal({
     defaultTemplate,
     defaultFont,
     defaultEnglishFont,
+    defaultFontScale,
     defaultSelectionMode,
     defaultColorMode,
     defaultBgColor,
@@ -1401,6 +1490,7 @@ export function BatchCoverGeneratorModal({
       DefaultTemplate: defaultTemplate,
       DefaultFont: defaultFont,
       DefaultEnglishFont: defaultEnglishFont,
+      DefaultFontScale: defaultFontScale,
       DefaultSelectionMode: defaultSelectionMode,
       DefaultColorMode: defaultColorMode,
       DefaultBgColor: normalizedColor,
@@ -1680,8 +1770,10 @@ export function BatchCoverGeneratorModal({
                   fonts={config.Fonts}
                   chineseFont={defaultFont}
                   englishFont={defaultEnglishFont}
+                  fontScale={defaultFontScale}
                   onChineseFontChange={setDefaultFont}
                   onEnglishFontChange={setDefaultEnglishFont}
+                  onFontScaleChange={setDefaultFontScale}
                   onUploadFont={file => void handleUploadFont(file)}
                   onDeleteFont={font => void handleDeleteFont(font)}
                   disabled={busy}

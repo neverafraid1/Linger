@@ -944,12 +944,18 @@ impl AppState {
         self.scrobble_tx.is_some() && self.scrobble_active_users.contains(&user_id)
     }
 
+    pub fn has_any_active_scrobble_users(&self) -> bool {
+        self.scrobble_tx.is_some() && !self.scrobble_active_users.is_empty()
+    }
+
     pub fn emit_scrobble(&self, event: crate::scrobble::ScrobbleEvent) {
         let Some(tx) = self.scrobble_tx.as_ref() else {
             return;
         };
-        if !self.scrobble_active_users.contains(&event.user_id()) {
-            return;
+        match event.user_id() {
+            Some(uid) if !self.scrobble_active_users.contains(&uid) => return,
+            None if self.scrobble_active_users.is_empty() => return,
+            _ => {}
         }
         let kind = event.kind_label();
         if let Err(error) = tx.try_send(event) {
@@ -965,6 +971,19 @@ impl AppState {
                 }
             }
         }
+    }
+
+    pub fn emit_scrobble_library_items(&self, library_id: i64, item_ids: Vec<i64>) {
+        if item_ids.is_empty()
+            || self.scrobble_tx.is_none()
+            || self.scrobble_active_users.is_empty()
+        {
+            return;
+        }
+        self.emit_scrobble(crate::scrobble::ScrobbleEvent::LibraryItemsIdentified {
+            library_id,
+            item_ids,
+        });
     }
 
     pub fn has_deleted_webhook_subscribers(&self) -> bool {

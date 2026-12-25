@@ -51,6 +51,7 @@ struct MockUpstreamState {
     valid_refresh_token: Mutex<String>,
     refresh_invalid_grant: AtomicBool,
     scrobble_stop_409: AtomicBool,
+    scrobble_start_429: AtomicBool,
     trakt_shows_missing_seasons: AtomicBool,
     trakt_shows_fail_page2: AtomicBool,
     watched_movies: Mutex<Vec<Value>>,
@@ -58,6 +59,7 @@ struct MockUpstreamState {
     watched_shows_page1: Mutex<Vec<Value>>,
     watched_shows_page2: Mutex<Vec<Value>>,
     playback_movies: Mutex<Vec<Value>>,
+    playback_episodes: Mutex<Vec<Value>>,
     last_activities: Mutex<Value>,
     etag_version: AtomicUsize,
 }
@@ -281,6 +283,14 @@ async fn spawn_mock_upstream(
                     st.record(&path, &HashMap::new(), &headers, body);
                     if !st.check_bearer(&headers) {
                         return StatusCode::UNAUTHORIZED.into_response();
+                    }
+                    if action == "start" && st.scrobble_start_429.load(Ordering::SeqCst) {
+                        return (
+                            StatusCode::TOO_MANY_REQUESTS,
+                            [("Retry-After", "60")],
+                            Json(json!({ "error": "rate_limit_exceeded" })),
+                        )
+                            .into_response();
                     }
                     if action == "stop" && st.scrobble_stop_409.load(Ordering::SeqCst) {
                         return (
@@ -584,7 +594,7 @@ async fn spawn_mock_upstream(
                     let items = if kind == "movies" {
                         st.playback_movies.lock().unwrap().clone()
                     } else {
-                        Vec::new()
+                        st.playback_episodes.lock().unwrap().clone()
                     };
                     (
                         StatusCode::OK,
@@ -672,6 +682,17 @@ async fn build_scrobble_test_app() -> (
     Arc<MockUpstreamState>,
     Arc<MockUpstreamState>,
 ) {
+    build_scrobble_test_app_with_debounce(None).await
+}
+
+async fn build_scrobble_test_app_with_debounce(
+    library_sync_debounce: Option<Duration>,
+) -> (
+    TestApp,
+    PgPool,
+    Arc<MockUpstreamState>,
+    Arc<MockUpstreamState>,
+) {
     let trakt_mock = MockUpstreamState::new("trakt-access-1", "trakt-refresh-1");
     let ducklog_mock = MockUpstreamState::new("ducklog-access-1", "ducklog-refresh-1");
     let trakt_url = spawn_mock_upstream("trakt", Arc::clone(&trakt_mock)).await;
@@ -681,6 +702,7 @@ async fn build_scrobble_test_app() -> (
         endpoints: HashMap::new(),
         write_spacing: Some(Duration::from_millis(10)),
         device_code_spacing: Some(Duration::from_millis(10)),
+        library_sync_debounce,
     };
     overrides.endpoints.insert(
         ScrobbleProvider::Trakt,
@@ -2447,4 +2469,685 @@ async fn test_scrobble_mixed_304_restarts_only_once_without_validators() {
         .unwrap();
     assert_eq!(account.last_etags, etags);
     assert_eq!(account.last_activities, json!({}));
+}
+
+#[tokio::test]
+#[ignore = "需要 PostgreSQL（运行时加 --include-ignored）"]
+async fn test_scrobble_playback_progress_seek_dispatches_start_and_backs_off_on_429() {
+    let (app, pool, trakt_mock, _ducklog_mock) = build_scrobble_test_app().await;
+    let suffix = Uuid::new_v4().simple().to_string();
+    let (user_id, token, _) = app
+        .create_and_login_user(&pool, &format!("sc_seek_{suffix}"), false)
+        .await;
+    let lib_id = insert_test_library(&pool, &format!("SeekLib-{suffix}"), "movies").await;
+    let movie_id =
+        insert_test_movie(&pool, lib_id, "Seek Movie", 2024, 889_001, 10_000_000_000).await;
+
+    emby_db::repo::scrobble::upsert_tokens(
+        &pool,
+        user_id,
+        "trakt",
+        Some("seek-trakt-user"),
+        "trakt-access-1",
+        "trakt-refresh-1",
+        Utc::now() + ChronoDuration::hours(24),
+    )
+    .await
+    .unwrap();
+    let opt = app
+        .post("/Linlang/Scrobble/trakt/Options")
+        .header("X-Emby-Authorization", emby_auth_header(&token))
+        .json(&json!({
+            "Enabled": true,
+            "ScrobbleEnabled": true,
+            "SyncManualPlaystate": true,
+            "SyncFavorites": false,
+            "SyncCollection": false,
+            "ImportWatchedEnabled": true,
+            "ImportPlaybackProgress": true,
+            "SkipUnwatchedImport": true,
+            "ExcludedLibraryIds": []
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(opt.status(), StatusCode::NO_CONTENT);
+
+    // 1. Start playback at 0s -> dispatches initial /scrobble/start (0%).
+    let r = app
+        .post("/Sessions/Playing")
+        .header("X-Emby-Authorization", emby_auth_header(&token))
+        .json(&json!({
+            "ItemId": movie_id.to_string(),
+            "PositionTicks": 0,
+            "PlaySessionId": "ps-seek-1"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::NO_CONTENT);
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    // 2. Steady heartbeats (< 30s drift from expected elapsed ticks) -> must NOT spam scrobble.
+    for ticks in [5_000_000_i64, 15_000_000_i64] {
+        let r = app
+            .post("/Sessions/Playing/Progress")
+            .header("X-Emby-Authorization", emby_auth_header(&token))
+            .json(&json!({
+                "ItemId": movie_id.to_string(),
+                "PositionTicks": ticks,
+                "IsPaused": false,
+                "PlaySessionId": "ps-seek-1"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::NO_CONTENT);
+    }
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    let start_calls_before_seek: Vec<RecordedCall> = trakt_mock
+        .calls_snapshot()
+        .into_iter()
+        .filter(|c| c.path == "/scrobble/start")
+        .collect();
+    assert_eq!(
+        start_calls_before_seek.len(),
+        1,
+        "steady <30s heartbeats must not dispatch extra /scrobble/start"
+    );
+
+    // 3. Seek forward > 30s to 600s (60.0% of 1000s runtime) -> dispatches /scrobble/start with 60%.
+    let r = app
+        .post("/Sessions/Playing/Progress")
+        .header("X-Emby-Authorization", emby_auth_header(&token))
+        .json(&json!({
+            "ItemId": movie_id.to_string(),
+            "PositionTicks": 6_000_000_000_i64,
+            "IsPaused": false,
+            "PlaySessionId": "ps-seek-1"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::NO_CONTENT);
+    tokio::time::sleep(Duration::from_millis(120)).await;
+
+    let start_calls_after_seek: Vec<RecordedCall> = trakt_mock
+        .calls_snapshot()
+        .into_iter()
+        .filter(|c| c.path == "/scrobble/start")
+        .collect();
+    assert_eq!(start_calls_after_seek.len(), 2);
+    assert_eq!(start_calls_after_seek[1].body["progress"], 60.0);
+
+    // 4. Steady heartbeat right after seek (601s) -> no spam.
+    let r = app
+        .post("/Sessions/Playing/Progress")
+        .header("X-Emby-Authorization", emby_auth_header(&token))
+        .json(&json!({
+            "ItemId": movie_id.to_string(),
+            "PositionTicks": 6_010_000_000_i64,
+            "IsPaused": false,
+            "PlaySessionId": "ps-seek-1"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::NO_CONTENT);
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert_eq!(
+        trakt_mock
+            .calls_snapshot()
+            .iter()
+            .filter(|c| c.path == "/scrobble/start")
+            .count(),
+        2
+    );
+
+    // 5. Upstream 429 on Progress keepalive/seek backs off subsequent Progress for 10m
+    //    without polluting account.last_error in PostgreSQL.
+    trakt_mock.scrobble_start_429.store(true, Ordering::SeqCst);
+    let r = app
+        .post("/Sessions/Playing/Progress")
+        .header("X-Emby-Authorization", emby_auth_header(&token))
+        .json(&json!({
+            "ItemId": movie_id.to_string(),
+            "PositionTicks": 1_000_000_000_i64,
+            "IsPaused": false,
+            "PlaySessionId": "ps-seek-1"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::NO_CONTENT);
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    assert_eq!(
+        trakt_mock
+            .calls_snapshot()
+            .iter()
+            .filter(|c| c.path == "/scrobble/start")
+            .count(),
+        3
+    );
+    let acct = scrobble::get(&pool, user_id, "trakt")
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        acct.last_error.is_none(),
+        "429 on Progress keepalive must not pollute last_error in DB"
+    );
+
+    // Another seek during the 10-minute backoff window is skipped before hitting upstream.
+    let r = app
+        .post("/Sessions/Playing/Progress")
+        .header("X-Emby-Authorization", emby_auth_header(&token))
+        .json(&json!({
+            "ItemId": movie_id.to_string(),
+            "PositionTicks": 8_000_000_000_i64,
+            "IsPaused": false,
+            "PlaySessionId": "ps-seek-1"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::NO_CONTENT);
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert_eq!(
+        trakt_mock
+            .calls_snapshot()
+            .iter()
+            .filter(|c| c.path == "/scrobble/start")
+            .count(),
+        3,
+        "backed-off Progress must skip upstream HTTP request"
+    );
+}
+
+#[tokio::test]
+#[ignore = "需要 PostgreSQL（运行时加 --include-ignored）"]
+async fn test_scrobble_debounced_library_scan_pulls_old_remote_state_onto_new_items_safely() {
+    let (app, pool, trakt_mock, _ducklog_mock) =
+        build_scrobble_test_app_with_debounce(Some(Duration::from_millis(80))).await;
+    let suffix = Uuid::new_v4().simple().to_string();
+    let (user_id, token, _) = app
+        .create_and_login_user(&pool, &format!("sc_libscan_{suffix}"), false)
+        .await;
+    let lib_id = insert_test_library(&pool, &format!("ScanSyncLib-{suffix}"), "movies").await;
+
+    // Existing local movie watched locally (NOT on Trakt).
+    let existing_local_movie = insert_test_movie(
+        &pool,
+        lib_id,
+        "Local Watched Only",
+        2020,
+        890_001,
+        90_000_000_000,
+    )
+    .await;
+    emby_db::repo::playstate::mark_played(&pool, user_id, existing_local_movie, Utc::now())
+        .await
+        .unwrap();
+
+    // Remote Trakt already has watched movie 890002 (watched 2 years ago) & paused movie 890003 (50%).
+    let two_years_ago = (Utc::now() - ChronoDuration::days(730)).to_rfc3339();
+    let paused_ts = (Utc::now() - ChronoDuration::days(10)).to_rfc3339();
+    *trakt_mock.watched_movies.lock().unwrap() = vec![json!({
+        "plays": 2,
+        "last_watched_at": two_years_ago,
+        "movie": { "ids": { "tmdb": 890_002 } }
+    })];
+    *trakt_mock.playback_movies.lock().unwrap() = vec![json!({
+        "progress": 50.0,
+        "paused_at": paused_ts,
+        "movie": { "ids": { "tmdb": 890_003 } }
+    })];
+
+    let scan_access_token = format!("trakt-scan-access-{suffix}");
+    *trakt_mock.valid_access_token.lock().unwrap() = scan_access_token.clone();
+    let acct = emby_db::repo::scrobble::upsert_tokens(
+        &pool,
+        user_id,
+        "trakt",
+        Some("scan-trakt-user"),
+        &scan_access_token,
+        "trakt-refresh-1",
+        Utc::now() + ChronoDuration::hours(24),
+    )
+    .await
+    .unwrap();
+    // Enable reverse unwatch (`SkipUnwatchedImport: false`) to prove post-scan sync NEVER unmarks!
+    let opt = app
+        .post("/Linlang/Scrobble/trakt/Options")
+        .header("X-Emby-Authorization", emby_auth_header(&token))
+        .json(&json!({
+            "Enabled": true,
+            "ScrobbleEnabled": true,
+            "SyncManualPlaystate": true,
+            "SyncFavorites": false,
+            "SyncCollection": false,
+            "ImportWatchedEnabled": true,
+            "ImportPlaybackProgress": true,
+            "SkipUnwatchedImport": false,
+            "ExcludedLibraryIds": []
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(opt.status(), StatusCode::NO_CONTENT);
+
+    // Pre-populate saved `last_activities` & `last_etags` to match remote so a normal
+    // incremental sync would short-circuit with `SkippedUnchanged: true`!
+    let reloaded = scrobble::get(&pool, user_id, "trakt")
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(reloaded.binding_version >= acct.binding_version);
+    let saved_activities = json!({
+        "movies": {
+            "watched_at": "2026-12-20T08:00:00.000Z",
+            "paused_at": "2026-12-20T08:00:00.000Z"
+        },
+        "episodes": {
+            "watched_at": "2026-12-20T08:00:00.000Z",
+            "paused_at": "2026-12-20T08:00:00.000Z"
+        }
+    });
+    let saved_etags = json!({
+        "/sync/watched/movies?page=1&limit=100": "W/\"movies-v0\""
+    });
+    scrobble::update_sync_state(
+        &pool,
+        user_id,
+        "trakt",
+        reloaded.binding_version,
+        &saved_activities,
+        &saved_etags,
+        Utc::now(),
+        None,
+    )
+    .await
+    .unwrap();
+
+    // Confirm normal Import sees unchanged `last_activities` and skips.
+    let inc_resp: Value = app
+        .post("/Linlang/Scrobble/trakt/Sync/Import")
+        .header("X-Emby-Authorization", emby_auth_header(&token))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(inc_resp["SkippedUnchanged"], true);
+
+    // Newly scrape/add Movie 890002 & Movie 890003 locally, emitting two rapid events within debounce window.
+    let newly_added_watched = insert_test_movie(
+        &pool,
+        lib_id,
+        "Old Classic Newly Added",
+        1995,
+        890_002,
+        100_000_000_000,
+    )
+    .await;
+    let newly_added_paused = insert_test_movie(
+        &pool,
+        lib_id,
+        "Paused Newly Added",
+        2022,
+        890_003,
+        100_000_000_000,
+    )
+    .await;
+
+    let calls_before = trakt_mock.calls_snapshot().len();
+    app.state
+        .inner
+        .emit_scrobble_library_items(lib_id, vec![newly_added_watched]);
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    app.state
+        .inner
+        .emit_scrobble_library_items(lib_id, vec![newly_added_paused]);
+
+    // Wait for 80ms sliding debounce + background targeted pull.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        let w = emby_db::repo::playstate::get(&pool, user_id, newly_added_watched)
+            .await
+            .unwrap();
+        let p = emby_db::repo::playstate::get(&pool, user_id, newly_added_paused)
+            .await
+            .unwrap();
+        if w.as_ref().is_some_and(|r| r.played)
+            && p.as_ref().is_some_and(|r| r.playback_position_ticks > 0)
+        {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for debounced post-scan scrobble pull"
+        );
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+
+    // 1. Newly added movies automatically received watched & resume state without ETag 304 blocking!
+    let watched_ud = emby_db::repo::playstate::get(&pool, user_id, newly_added_watched)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(watched_ud.played);
+    assert_eq!(watched_ud.play_count, 2);
+
+    let paused_ud = emby_db::repo::playstate::get(&pool, user_id, newly_added_paused)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!paused_ud.played);
+    assert_eq!(paused_ud.playback_position_ticks, 50_000_000_000);
+
+    // 2. Existing local watched movie was NOT unmarked!
+    let existing_ud = emby_db::repo::playstate::get(&pool, user_id, existing_local_movie)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        existing_ud.played,
+        "post-scan sync must never unmark unrelated local movies"
+    );
+
+    // 3. Debouncer coalesced both emissions into ONE /sync/watched/movies call (and 0 /sync/watched/shows calls!) for this account.
+    let expected_bearer = format!("Bearer {scan_access_token}");
+    let new_calls = &trakt_mock.calls_snapshot()[calls_before..];
+    assert_eq!(
+        new_calls
+            .iter()
+            .filter(|c| c.auth == expected_bearer && c.path == "/sync/watched/movies")
+            .count(),
+        1,
+        "rapid emissions must debounce into one movie fetch"
+    );
+    assert_eq!(
+        new_calls
+            .iter()
+            .filter(|c| c.auth == expected_bearer && c.path == "/sync/watched/shows")
+            .count(),
+        0,
+        "movie-only ingestion must not fetch /sync/watched/shows"
+    );
+
+    // 4. Incremental cursors (`last_activities` & `last_etags`) remain untouched!
+    let after_acct = scrobble::get(&pool, user_id, "trakt")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(after_acct.last_activities, saved_activities);
+    assert_eq!(after_acct.last_etags, saved_etags);
+
+    let logs: Vec<Value> = app
+        .get_auth("/Linlang/Scrobble/trakt/Logs", &token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        logs.iter()
+            .any(|l| l["Action"] == "sync.library_scan" && l["Success"] == true)
+    );
+}
+
+#[tokio::test]
+#[ignore = "需要 PostgreSQL（运行时加 --include-ignored）"]
+async fn test_scrobble_multi_episode_episode_ids_and_trakt_collection_specs() {
+    let (app, pool, trakt_mock, _ducklog_mock) = build_scrobble_test_app().await;
+    let suffix = Uuid::new_v4().simple().to_string();
+    let (user_id, token, _) = app
+        .create_and_login_user(&pool, &format!("sc_specs_{suffix}"), false)
+        .await;
+    let lib_id = insert_test_library(&pool, &format!("SpecsLib-{suffix}"), "movies").await;
+
+    // 1. Insert 4K Dolby Vision + Dolby Atmos 7.1 movie for Trakt Collection export.
+    let uhd_movie_id = insert_test_movie(
+        &pool,
+        lib_id,
+        "Dune Part Two",
+        2024,
+        693_134,
+        99_600_000_000,
+    )
+    .await;
+    sqlx::query(
+        r#"UPDATE media_versions
+              SET width = 3840,
+                  height = 1600,
+                  media_streams = $2
+            WHERE id = $1"#,
+    )
+    .bind(uhd_movie_id)
+    .bind(json!([
+        {
+            "Index": 0,
+            "Type": "Video",
+            "Codec": "hevc",
+            "Width": 3840,
+            "Height": 1600,
+            "ExtendedVideoType": "DolbyVision",
+            "VideoRangeType": "DOVIWithHDR10",
+            "ColorTransfer": "smpte2084"
+        },
+        {
+            "Index": 1,
+            "Type": "Audio",
+            "Codec": "truehd",
+            "Profile": "Dolby TrueHD + Dolby Atmos",
+            "Channels": 8,
+            "ChannelLayout": "7.1",
+            "IsDefault": true
+        }
+    ]))
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    // 2. Insert Series with:
+    //    - eps[0]: combined multi-episode file `Show.S01E01-E02.mkv`
+    //    - eps[1]: single episode `Show.S02E01.mkv` with episode own IDs (`Tmdb: 62085`, `Tvdb: 349232`)
+    //    - eps[2]: anime episode `Show.S02E02.mkv` with `Tvdb: 1012346` (numbered S01E18 on Trakt!)
+    let (_series_id, eps) = insert_test_series_and_episodes(
+        &pool,
+        lib_id,
+        "Frieren",
+        209_867,
+        24_000_000_000,
+        &[
+            (1, 1, "Journey's End Parts 1 & 2"),
+            (2, 1, "Single Episode With IDs"),
+            (2, 2, "Cour 2 Ep 2"),
+        ],
+    )
+    .await;
+    sqlx::query(
+        "UPDATE media_versions SET path = '/media/Frieren/Frieren.S01E01-E02.mkv' WHERE id = $1",
+    )
+    .bind(eps[0])
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query("UPDATE media_entities SET provider_ids = $2 WHERE primary_version_id = $1")
+        .bind(eps[1])
+        .bind(json!({ "Tmdb": "62085", "Tvdb": "349232" }))
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE media_entities SET provider_ids = $2 WHERE primary_version_id = $1")
+        .bind(eps[2])
+        .bind(json!({ "Tvdb": "1012346" }))
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    emby_db::repo::scrobble::upsert_tokens(
+        &pool,
+        user_id,
+        "trakt",
+        Some("specs-trakt-user"),
+        "trakt-access-1",
+        "trakt-refresh-1",
+        Utc::now() + ChronoDuration::hours(24),
+    )
+    .await
+    .unwrap();
+    let opt = app
+        .post("/Linlang/Scrobble/trakt/Options")
+        .header("X-Emby-Authorization", emby_auth_header(&token))
+        .json(&json!({
+            "Enabled": true,
+            "ScrobbleEnabled": true,
+            "SyncManualPlaystate": true,
+            "SyncFavorites": false,
+            "SyncCollection": true,
+            "ImportWatchedEnabled": true,
+            "ImportPlaybackProgress": true,
+            "SkipUnwatchedImport": true,
+            "ExcludedLibraryIds": []
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(opt.status(), StatusCode::NO_CONTENT);
+
+    // A. Start playing single episode `eps[1]` -> /scrobble/start includes `episode.ids`!
+    let r = app
+        .post("/Sessions/Playing")
+        .header("X-Emby-Authorization", emby_auth_header(&token))
+        .json(&json!({
+            "ItemId": eps[1].to_string(),
+            "PositionTicks": 0,
+            "PlaySessionId": "ps-ep-ids"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::NO_CONTENT);
+
+    // B. Complete playback of combined multi-episode `eps[0]` (`S01E01-E02.mkv`) ->
+    //    must dispatch `/scrobble/stop` for E01 AND `/sync/history` for E02!
+    let r = app
+        .post("/Sessions/Playing")
+        .header("X-Emby-Authorization", emby_auth_header(&token))
+        .json(&json!({
+            "ItemId": eps[0].to_string(),
+            "PositionTicks": 0,
+            "PlaySessionId": "ps-multi-ep"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::NO_CONTENT);
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    let r = app
+        .post("/Sessions/Playing/Stopped")
+        .header("X-Emby-Authorization", emby_auth_header(&token))
+        .json(&json!({
+            "ItemId": eps[0].to_string(),
+            "PositionTicks": 24_000_000_000_i64,
+            "PlayedToCompletion": true,
+            "PlaySessionId": "ps-multi-ep"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::NO_CONTENT);
+    tokio::time::sleep(Duration::from_millis(250)).await;
+
+    let calls = trakt_mock.calls_snapshot();
+    let single_start = calls
+        .iter()
+        .find(|c| {
+            c.path == "/scrobble/start"
+                && c.body["episode"]["season"] == 2
+                && c.body["episode"]["number"] == 1
+        })
+        .expect("single episode /scrobble/start call");
+    assert_eq!(single_start.body["episode"]["ids"]["tmdb"], 62085);
+    assert_eq!(single_start.body["episode"]["ids"]["tvdb"], 349232);
+
+    let multi_stop = calls
+        .iter()
+        .find(|c| {
+            c.path == "/scrobble/stop"
+                && c.body["episode"]["season"] == 1
+                && c.body["episode"]["number"] == 1
+        })
+        .expect("multi-episode /scrobble/stop for E01");
+    assert_eq!(multi_stop.body["progress"], 100.0);
+
+    let tail_history = calls
+        .iter()
+        .find(|c| c.path == "/sync/history")
+        .expect("multi-episode completion tail /sync/history for E02");
+    let tail_eps = tail_history.body["shows"][0]["seasons"][0]["episodes"]
+        .as_array()
+        .unwrap();
+    assert_eq!(tail_eps.len(), 1);
+    assert_eq!(tail_eps[0]["number"], 2);
+
+    // C. Pull Import matches `eps[2]` (local S02E02) against remote S01E18 via `episode.ids.tvdb`!
+    *trakt_mock.playback_episodes.lock().unwrap() = vec![json!({
+        "progress": 50.0,
+        "paused_at": Utc::now().to_rfc3339(),
+        "show": { "ids": { "tmdb": 209_867 } },
+        "episode": {
+            "season": 1,
+            "number": 18,
+            "title": "Continuous Numbering Ep 18",
+            "ids": { "trakt": 99999, "tvdb": 1012346 }
+        }
+    })];
+    let pull_resp: Value = app
+        .post("/Linlang/Scrobble/trakt/Sync/Import?ForceFull=true")
+        .header("X-Emby-Authorization", emby_auth_header(&token))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(pull_resp["ProgressUpdated"], 1);
+    let ep2_ud = emby_db::repo::playstate::get(&pool, user_id, eps[2])
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(ep2_ud.playback_position_ticks, 12_000_000_000);
+
+    // D. Push Export sends Trakt `/sync/collection` with 4K Dolby Vision + Dolby Atmos 7.1 metadata!
+    let export_resp: Value = app
+        .post("/Linlang/Scrobble/trakt/Sync/Export")
+        .header("X-Emby-Authorization", emby_auth_header(&token))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(export_resp["CollectionExported"].as_u64().unwrap() >= 1);
+
+    let col_calls: Vec<RecordedCall> = trakt_mock
+        .calls_snapshot()
+        .into_iter()
+        .filter(|c| c.path == "/sync/collection" && c.body.get("movies").is_some())
+        .collect();
+    assert!(!col_calls.is_empty());
+    let dune_col = col_calls
+        .iter()
+        .flat_map(|c| c.body["movies"].as_array().into_iter().flatten())
+        .find(|m| m["ids"]["tmdb"] == 693_134)
+        .expect("Dune Part Two entry in /sync/collection");
+    assert_eq!(dune_col["media_type"], "digital");
+    assert_eq!(dune_col["resolution"], "uhd_4k");
+    assert_eq!(dune_col["hdr"], "dolby_vision");
+    assert_eq!(dune_col["audio"], "dolby_atmos");
+    assert_eq!(dune_col["audio_channels"], "7.1");
 }

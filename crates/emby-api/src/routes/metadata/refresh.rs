@@ -206,7 +206,8 @@ async fn refresh_one_item_metadata(
         return Ok(());
     }
 
-    ScrapeRequest {
+    let shutdown = state.subscribe_job_shutdown();
+    let outcome = ScrapeRequest {
         item_id,
         name: &name,
         year,
@@ -219,8 +220,24 @@ async fn refresh_one_item_metadata(
         proxy_url: provider_cfg.proxy_url.as_deref(),
         options: &scrape_opts,
     }
-    .manual(state)
-    .await
+    .run(
+        state,
+        emby_app::metadata_scrape::ScrapeMode::Manual,
+        Some(&shutdown),
+    )
+    .await?
+    .ok_or_else(|| AppError::ServiceUnavailable("Metadata refresh cancelled".into()))?;
+    if matches!(
+        outcome,
+        emby_metadata::scraper::ScrapeOutcome::Updated { .. }
+            | emby_metadata::scraper::ScrapeOutcome::ReusedExisting
+    ) && matches!(item_type.as_str(), "Movie" | "Episode")
+    {
+        state
+            .inner
+            .emit_scrobble_library_items(row.library_id, vec![item_id]);
+    }
+    Ok(())
 }
 
 async fn refresh_item_media_info(

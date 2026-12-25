@@ -199,6 +199,18 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && unzip -j -o /tmp/smiley-sans.zip "SmileySans-Oblique.ttf" -d /app/fonts \
     && rm -f /tmp/smiley-sans.zip \
     && curl -fsSL --retry 4 --retry-delay 2 --retry-all-errors --connect-timeout 15 \
+        "https://raw.githubusercontent.com/notofonts/noto-cjk/Sans2.004/Sans/OTF/SimplifiedChinese/NotoSansCJKsc-Black.otf" \
+        -o /app/fonts/NotoSansCJKsc-Black.otf \
+    && curl -fsSL --retry 4 --retry-delay 2 --retry-all-errors --connect-timeout 15 \
+        "https://github.com/NightFurySL2001/WD-XL-font/releases/download/v2.100/WD-XLLubrifontSC-Regular.otf" \
+        -o /app/fonts/WD-XLLubrifontSC-Regular.otf \
+    && curl -fsSL --retry 4 --retry-delay 2 --retry-all-errors --connect-timeout 15 \
+        "https://raw.githubusercontent.com/google/fonts/main/ofl/zcoolxiaowei/ZCOOLXiaoWei-Regular.ttf" \
+        -o /app/fonts/ZCOOLXiaoWei-Regular.ttf \
+    && curl -fsSL --retry 4 --retry-delay 2 --retry-all-errors --connect-timeout 15 \
+        "https://raw.githubusercontent.com/google/fonts/main/ofl/zcoolkuaile/ZCOOLKuaiLe-Regular.ttf" \
+        -o /app/fonts/ZCOOLKuaiLe-Regular.ttf \
+    && curl -fsSL --retry 4 --retry-delay 2 --retry-all-errors --connect-timeout 15 \
         "https://github.com/lxgw/LxgwWenKai/releases/download/v1.330/LXGWWenKai-Bold.ttf" \
         -o /app/fonts/LXGWWenKai-Bold.ttf \
     && curl -fsSL --retry 4 --retry-delay 2 --retry-all-errors --connect-timeout 15 \
@@ -207,15 +219,40 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && curl -fsSL --retry 4 --retry-delay 2 --retry-all-errors --connect-timeout 15 \
         "https://raw.githubusercontent.com/JulietaUla/Montserrat/v7.222/fonts/ttf/Montserrat-Bold.ttf" \
         -o /app/fonts/Montserrat-Bold.ttf \
+    && curl -fsSL --retry 4 --retry-delay 2 --retry-all-errors --connect-timeout 15 \
+        "https://raw.githubusercontent.com/google/fonts/main/ofl/bebasneue/BebasNeue-Regular.ttf" \
+        -o /app/fonts/BebasNeue-Regular.ttf \
+    && curl -fsSL --retry 4 --retry-delay 2 --retry-all-errors --connect-timeout 15 \
+        "https://raw.githubusercontent.com/JulietaUla/Montserrat/v7.222/fonts/ttf/Montserrat-BlackItalic.ttf" \
+        -o /app/fonts/Montserrat-BlackItalic.ttf \
+    && curl -fsSL --retry 4 --retry-delay 2 --retry-all-errors --connect-timeout 15 \
+        "https://raw.githubusercontent.com/google/fonts/main/ofl/cinzeldecorative/CinzelDecorative-Bold.ttf" \
+        -o /app/fonts/CinzelDecorative-Bold.ttf \
     && printf '%s\n' \
         'b447d7e781f08bc95c4c9f23ba71ed2b8ebb639aa7184485c71c4ca5afcd25c4  /app/fonts/SmileySans-Oblique.ttf' \
+        '2267c4a0312d267dff8c0d1609948f7d949a3da8be3e126f5e2690cb9cc883b4  /app/fonts/NotoSansCJKsc-Black.otf' \
+        '47e31f0e30ca527918e18b2e6e80d4bf84aa79880b4d916198da6e80929f65d8  /app/fonts/WD-XLLubrifontSC-Regular.otf' \
+        'a42b620140f493db42f741351dfbf343c0936d58588ee8004b8b2a218d997ff1  /app/fonts/ZCOOLXiaoWei-Regular.ttf' \
+        '812a6fc1fe54b6d73a419245c32dfeba8aa33104d5be90d1cf6af082007cb71d  /app/fonts/ZCOOLKuaiLe-Regular.ttf' \
         '7a356605eb36c92e29cc64090e2856e4675694572a2ae4da84adbadffecae907  /app/fonts/LXGWWenKai-Bold.ttf' \
         '8af07d4b6c2e82bcc72a30e066eaf295f11b9424f4aad2eaa9fe0e9c3b38fc73  /app/fonts/NotoSerifCJKsc-Bold.otf' \
         '4e6d93bc38122c371acb8dc0dbefbf2649c235191e1be136bb5720546d719808  /app/fonts/Montserrat-Bold.ttf' \
+        '08e4623805102d819f58601e46e345648846075e363b2ceb23313c2d1c83ec73  /app/fonts/BebasNeue-Regular.ttf' \
+        'f8d7786409215d1bc854622cd5484210a2d8ea9bbbecb4c6770707dff10bc42a  /app/fonts/Montserrat-BlackItalic.ttf' \
+        'e854e68a388aa50d742a4415c1ae5c17a617ef7956c95a70021d0a4a44f20518  /app/fonts/CinzelDecorative-Bold.ttf' \
         | sha256sum -c - \
     && curl -fsSL --retry 4 --retry-delay 2 --retry-all-errors --connect-timeout 15 \
         "https://raw.githubusercontent.com/atelier-anchor/smiley-sans/v2.0.1/LICENSE" \
         -o /app/fonts/licenses/SmileySans-OFL.txt \
+    && curl -fsSL --retry 4 --retry-delay 2 --retry-all-errors --connect-timeout 15 \
+        "https://raw.githubusercontent.com/google/fonts/main/ofl/wdxllubrifontsc/OFL.txt" \
+        -o /app/fonts/licenses/WDXLLubrifontSC-OFL.txt \
+    && curl -fsSL --retry 4 --retry-delay 2 --retry-all-errors --connect-timeout 15 \
+        "https://raw.githubusercontent.com/google/fonts/main/ofl/zcoolxiaowei/OFL.txt" \
+        -o /app/fonts/licenses/ZCOOLXiaoWei-OFL.txt \
+    && curl -fsSL --retry 4 --retry-delay 2 --retry-all-errors --connect-timeout 15 \
+        "https://raw.githubusercontent.com/google/fonts/main/ofl/zcoolkuaile/OFL.txt" \
+        -o /app/fonts/licenses/ZCOOLKuaiLe-OFL.txt \
     && curl -fsSL --retry 4 --retry-delay 2 --retry-all-errors --connect-timeout 15 \
         "https://raw.githubusercontent.com/lxgw/LxgwWenKai/v1.330/OFL.txt" \
         -o /app/fonts/licenses/LXGWWenKai-OFL.txt \
@@ -224,7 +261,13 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         -o /app/fonts/licenses/NotoSerifCJKsc-OFL.txt \
     && curl -fsSL --retry 4 --retry-delay 2 --retry-all-errors --connect-timeout 15 \
         "https://raw.githubusercontent.com/JulietaUla/Montserrat/v7.222/OFL.txt" \
-        -o /app/fonts/licenses/Montserrat-OFL.txt
+        -o /app/fonts/licenses/Montserrat-OFL.txt \
+    && curl -fsSL --retry 4 --retry-delay 2 --retry-all-errors --connect-timeout 15 \
+        "https://raw.githubusercontent.com/google/fonts/main/ofl/bebasneue/OFL.txt" \
+        -o /app/fonts/licenses/BebasNeue-OFL.txt \
+    && curl -fsSL --retry 4 --retry-delay 2 --retry-all-errors --connect-timeout 15 \
+        "https://raw.githubusercontent.com/google/fonts/main/ofl/cinzeldecorative/OFL.txt" \
+        -o /app/fonts/licenses/CinzelDecorative-OFL.txt
 
 
 # ============================================================

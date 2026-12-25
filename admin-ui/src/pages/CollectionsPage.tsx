@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from 'react'
-import { Film, Layers, Plus, WandSparkles, X } from 'lucide-react'
+import { useNavigate } from 'react-router-dom'
+import { Film, Layers, Plus, Sparkles, WandSparkles, X } from 'lucide-react'
 import { api, type BaseItem } from '../api'
 import CoverGeneratorModal, { BatchCoverGeneratorModal } from '../components/CoverGeneratorModal'
 import MediaPickerModal from '../components/MediaPickerModal'
@@ -17,6 +18,7 @@ import { cn } from '../lib/utils'
 const COLLECTIONS_CACHE_KEY = 'page:collections'
 
 export default function CollectionsPage() {
+  const navigate = useNavigate()
   const { confirmDelete, prompt, toast } = useFeedback()
   const [selected, setSelected] = useState<BaseItem | null>(null)
   const canManageItems = selected?.CanDelete === true
@@ -126,10 +128,16 @@ export default function CollectionsPage() {
           <>
             <RefreshButton onClick={() => load(collectionPage)} spinning={loading} disabled={loading} />
             {isAdmin && (
-              <Button variant="secondary" onClick={() => setShowBatchCovers(true)}>
-                <WandSparkles className="h-4 w-4" />
-                批量生成封面
-              </Button>
+              <>
+                <Button variant="secondary" onClick={() => navigate('/smart-curation?create=collection')}>
+                  <Sparkles className="h-4 w-4" />
+                  按条件生成合集
+                </Button>
+                <Button variant="secondary" onClick={() => setShowBatchCovers(true)}>
+                  <WandSparkles className="h-4 w-4" />
+                  批量生成封面
+                </Button>
+              </>
             )}
             <Button variant="primary" onClick={() => void startCreateCollection()}>
               <Plus className="h-4 w-4" />

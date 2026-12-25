@@ -49,6 +49,16 @@ pub enum CoverColorModeDto {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts-bindings", derive(ts_rs::TS))]
 #[serde(rename_all = "snake_case")]
+pub enum CoverFontScaleDto {
+    Compact,
+    #[default]
+    Standard,
+    Large,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts-bindings", derive(ts_rs::TS))]
+#[serde(rename_all = "snake_case")]
 pub enum CoverImageFormatDto {
     #[default]
     Jpeg,
@@ -95,6 +105,7 @@ pub struct CoverTargetConfigDto {
     pub subtitle: Option<String>,
     pub font: Option<String>,
     pub english_font: Option<String>,
+    pub font_scale: Option<CoverFontScaleDto>,
     pub selection_mode: Option<CoverSelectionModeDto>,
     pub color_mode: Option<CoverColorModeDto>,
     pub bg_color: Option<String>,
@@ -133,6 +144,8 @@ pub struct CoverGeneratorConfigResponse {
     pub default_template: CoverTemplateDto,
     pub default_font: String,
     pub default_english_font: String,
+    #[serde(default)]
+    pub default_font_scale: CoverFontScaleDto,
     pub default_selection_mode: CoverSelectionModeDto,
     pub default_color_mode: CoverColorModeDto,
     pub default_bg_color: String,
@@ -204,6 +217,16 @@ pub struct CoverTargetConfigPatchDto {
     )]
     #[cfg_attr(
         feature = "ts-bindings",
+        ts(optional = nullable, as = "Option<CoverFontScaleDto>")
+    )]
+    pub font_scale: Option<Option<CoverFontScaleDto>>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "serde_with::rust::double_option"
+    )]
+    #[cfg_attr(
+        feature = "ts-bindings",
         ts(optional = nullable, as = "Option<CoverSelectionModeDto>")
     )]
     pub selection_mode: Option<Option<CoverSelectionModeDto>>,
@@ -255,6 +278,8 @@ pub struct UpdateCoverGeneratorConfigRequest {
     #[cfg_attr(feature = "ts-bindings", ts(optional = nullable))]
     pub default_english_font: Option<String>,
     #[cfg_attr(feature = "ts-bindings", ts(optional = nullable))]
+    pub default_font_scale: Option<CoverFontScaleDto>,
+    #[cfg_attr(feature = "ts-bindings", ts(optional = nullable))]
     pub default_selection_mode: Option<CoverSelectionModeDto>,
     #[cfg_attr(feature = "ts-bindings", ts(optional = nullable))]
     pub default_color_mode: Option<CoverColorModeDto>,
@@ -288,6 +313,8 @@ pub struct CoverPreviewRequest {
     pub font: Option<String>,
     #[cfg_attr(feature = "ts-bindings", ts(optional = nullable))]
     pub english_font: Option<String>,
+    #[cfg_attr(feature = "ts-bindings", ts(optional = nullable))]
+    pub font_scale: Option<CoverFontScaleDto>,
     #[cfg_attr(feature = "ts-bindings", ts(optional = nullable))]
     pub selection_mode: Option<CoverSelectionModeDto>,
     #[cfg_attr(feature = "ts-bindings", ts(optional = nullable))]
@@ -325,6 +352,8 @@ pub struct CoverGenerateRequest {
     #[cfg_attr(feature = "ts-bindings", ts(optional = nullable))]
     pub english_font: Option<String>,
     #[cfg_attr(feature = "ts-bindings", ts(optional = nullable))]
+    pub font_scale: Option<CoverFontScaleDto>,
+    #[cfg_attr(feature = "ts-bindings", ts(optional = nullable))]
     pub selection_mode: Option<CoverSelectionModeDto>,
     #[cfg_attr(feature = "ts-bindings", ts(optional = nullable))]
     pub color_mode: Option<CoverColorModeDto>,
@@ -355,6 +384,7 @@ impl Default for CoverGenerateRequest {
             subtitle: None,
             font: None,
             english_font: None,
+            font_scale: None,
             selection_mode: None,
             color_mode: None,
             bg_color: None,
@@ -439,6 +469,7 @@ mod tests {
             "DefaultTemplate": "diagonal_collage",
             "DefaultFont": "smiley-sans",
             "DefaultEnglishFont": "montserrat",
+            "DefaultFontScale": "standard",
             "DefaultSelectionMode": "top_rated",
             "DefaultColorMode": "auto_palette",
             "DefaultBgColor": "#182235",
@@ -473,6 +504,7 @@ mod tests {
                     "Subtitle": "NOLAN",
                     "Font": "smiley-sans",
                     "EnglishFont": "montserrat",
+                    "FontScale": "large",
                     "SelectionMode": "top_rated",
                     "ColorMode": "custom",
                     "BgColor": "#182235",

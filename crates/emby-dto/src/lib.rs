@@ -1,3 +1,5 @@
+#![recursion_limit = "256"]
+
 pub mod admin;
 pub mod base_item;
 pub mod enums;

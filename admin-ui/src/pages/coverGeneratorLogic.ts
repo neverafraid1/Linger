@@ -5,6 +5,7 @@ import type {
   CoverBatchItemResultDto,
   CoverColorModeDto,
   CoverFontInfoDto,
+  CoverFontScaleDto,
   CoverGenerateRequest,
   CoverGenerateResponse,
   CoverGeneratorConfigResponse,
@@ -22,6 +23,7 @@ import type {
 export type {
   CoverBatchGenerateRequest,
   CoverBatchGenerateResponse,
+  CoverFontScaleDto,
   CoverGenerateRequest,
   CoverGenerateResponse,
   CoverGeneratorConfigResponse,
@@ -31,6 +33,7 @@ export type {
 
 export type CoverTemplate = CoverTemplateDto
 export type CoverAspectRatio = CoverAspectRatioDto
+export type CoverFontScale = CoverFontScaleDto
 export type CoverSelectionMode = CoverSelectionModeDto
 export type CoverColorMode = CoverColorModeDto
 export type CoverImageFormat = CoverImageFormatDto
@@ -83,6 +86,12 @@ export interface CoverImageFormatMeta {
   description: string
 }
 
+export interface CoverFontScaleMeta {
+  value: CoverFontScale
+  label: string
+  hint: string
+}
+
 export interface CoverDraft {
   targetKey: string
   kind: CoverTargetKind
@@ -92,6 +101,7 @@ export interface CoverDraft {
   subtitle: string
   font: string
   englishFont: string
+  fontScale: CoverFontScale
   selectionMode: CoverSelectionMode
   colorMode: CoverColorMode
   bgColor: string
@@ -129,31 +139,49 @@ export const ALLOWED_FONT_EXTENSIONS = ['.ttf', '.otf', '.ttc'] as const
 export const COVER_TEMPLATES: readonly CoverTemplateMeta[] = [
   {
     id: 'diagonal_collage',
-    name: '斜向海报墙',
-    description: '倾斜多图海报矩阵铺满画面，左侧渐变聚焦中英标题',
+    name: '流光斜拼',
+    description: '多图流光斜向海报阵列辅以立体光影边框，左侧柔光暗场醒目聚焦中英标题',
     recommendedAspectRatio: 'landscape_16x9',
     recommendedAspectLabel: '推荐 16:9',
   },
   {
     id: 'layered_fan',
-    name: '扇形叠卡',
-    description: '精选多张海报呈立体扇形错落叠放，层次感突出',
+    name: '立体叠扇',
+    description: '精选代表作海报呈立体折扇错落层叠，景深阴影突出主体质感',
     recommendedAspectRatio: 'landscape_16x9',
     recommendedAspectLabel: '推荐 16:9',
   },
   {
     id: 'hero_backdrop',
-    name: '电影感大片',
-    description: '单张代表作剧照或海报做氛围底图，暗角衬托醒目标题',
+    name: '巨幕焦点',
+    description: '电影级宽幅氛围剧照铺底，搭配精致高光辅卡与巨幕质感大字标题',
     recommendedAspectRatio: 'landscape_16x9',
     recommendedAspectLabel: '推荐 16:9',
   },
   {
     id: 'grid_collage',
-    name: '经典网格拼图',
-    description: '规整多格海报拼贴，清晰展示作品阵容，适配竖版合集',
+    name: '精选画廊',
+    description: '画廊级留白边框与高质感多格阵列，清晰呈现作品阵容，尤适竖版合集',
     recommendedAspectRatio: 'portrait_2x3',
     recommendedAspectLabel: '推荐 2:3',
+  },
+] as const
+
+export const COVER_FONT_SCALES: readonly CoverFontScaleMeta[] = [
+  {
+    value: 'compact',
+    label: '紧凑',
+    hint: '适合长标题（5 字以上）',
+  },
+  {
+    value: 'standard',
+    label: '标准醒目',
+    hint: '默认大字，首页小卡片清晰醒目',
+  },
+  {
+    value: 'large',
+    label: '超大巨幕',
+    hint: '2–4 字标题极具视觉冲击力',
   },
 ] as const
 
@@ -303,6 +331,7 @@ export function createCoverDraft(
     subtitle: cfg.Subtitle ?? '',
     font: cfg.Font ?? globalConfig.DefaultFont,
     englishFont: cfg.EnglishFont ?? globalConfig.DefaultEnglishFont,
+    fontScale: cfg.FontScale ?? globalConfig.DefaultFontScale ?? 'standard',
     selectionMode: cfg.SelectionMode ?? globalConfig.DefaultSelectionMode,
     colorMode: cfg.ColorMode ?? globalConfig.DefaultColorMode,
     bgColor: resolvedBg,
@@ -323,6 +352,7 @@ export function buildPreviewPayload(
     AspectRatio: draft.aspectRatio,
     Title: draft.title.trim(),
     Subtitle: draft.subtitle.trim(),
+    FontScale: draft.fontScale,
     SelectionMode: draft.selectionMode,
     ColorMode: draft.colorMode,
     OutputFormat: draft.outputFormat,
@@ -363,6 +393,7 @@ export function buildTargetConfigPatch(
   const fallbackAspect = target.DefaultAspectRatio || defaultAspectRatioForKind(target.Kind)
   const trimmedFont = draft.font.trim()
   const trimmedEnglishFont = draft.englishFont.trim()
+  const defaultFontScale = globalConfig.DefaultFontScale ?? 'standard'
   const defaultBg =
     normalizeHexColor(globalConfig.DefaultBgColor) ?? DEFAULT_COVER_BG_COLOR
   const rawCustomColor = draft.colorMode === 'custom' ? normalizeHexColor(draft.bgColor) : null
@@ -398,6 +429,10 @@ export function buildTargetConfigPatch(
       (cfg.EnglishFont === null && trimmedEnglishFont === globalConfig.DefaultEnglishFont)
         ? null
         : trimmedEnglishFont,
+    FontScale:
+      cfg.FontScale == null && draft.fontScale === defaultFontScale
+        ? null
+        : draft.fontScale,
     SelectionMode:
       cfg.SelectionMode === null && draft.selectionMode === globalConfig.DefaultSelectionMode
         ? null
@@ -510,4 +545,63 @@ export function formatBatchResultSummary(result: CoverBatchGenerateResponse): st
   }
   parts.push(`失败 ${result.Failed}`)
   return parts.join(' · ')
+}
+
+export const DISCRETE_PREVIEW_DEBOUNCE_MS = 120
+export const TYPING_PREVIEW_DEBOUNCE_MS = 360
+
+function sameIdList(a: readonly string[], b: readonly string[]): boolean {
+  const da = dedupeIds(a)
+  const db = dedupeIds(b)
+  if (da.length !== db.length) return false
+  return da.every((item, idx) => item === db[idx])
+}
+
+export function hasDiscretePreviewOptionChange(
+  prev: { draft: CoverDraft; seed: number },
+  next: { draft: CoverDraft; seed: number },
+): boolean {
+  if (prev.seed !== next.seed) return true
+  const a = prev.draft
+  const b = next.draft
+  return (
+    a.targetKey !== b.targetKey ||
+    a.template !== b.template ||
+    a.aspectRatio !== b.aspectRatio ||
+    a.font.trim() !== b.font.trim() ||
+    a.englishFont.trim() !== b.englishFont.trim() ||
+    a.fontScale !== b.fontScale ||
+    a.selectionMode !== b.selectionMode ||
+    a.colorMode !== b.colorMode ||
+    a.outputFormat !== b.outputFormat ||
+    !sameIdList(a.pinnedItemIds, b.pinnedItemIds) ||
+    !sameIdList(a.excludedItemIds, b.excludedItemIds)
+  )
+}
+
+/**
+ * Resolves the auto-preview debounce delay in milliseconds, or `null` when
+ * auto-preview should pause (invalid custom hex mid-keystroke or no preview-affecting diff).
+ */
+export function resolveCoverPreviewDebounceMs(
+  lastDispatched: { draft: CoverDraft; seed: number } | null,
+  prevObserved: { draft: CoverDraft; seed: number } | null,
+  next: { draft: CoverDraft; seed: number },
+): number | null {
+  if (next.draft.colorMode === 'custom' && !validateHexColor(next.draft.bgColor).ok) {
+    return null
+  }
+  if (!lastDispatched) {
+    return 0
+  }
+  const lastPayloadKey = JSON.stringify(buildPreviewPayload(lastDispatched.draft, lastDispatched.seed))
+  const nextPayloadKey = JSON.stringify(buildPreviewPayload(next.draft, next.seed))
+  if (lastPayloadKey === nextPayloadKey) {
+    return null
+  }
+  const compareBase = prevObserved ?? lastDispatched
+  if (hasDiscretePreviewOptionChange(compareBase, next)) {
+    return DISCRETE_PREVIEW_DEBOUNCE_MS
+  }
+  return TYPING_PREVIEW_DEBOUNCE_MS
 }

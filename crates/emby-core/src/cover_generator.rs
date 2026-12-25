@@ -79,6 +79,27 @@ pub enum CoverColorMode {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+pub enum CoverFontScale {
+    Compact,
+    #[default]
+    Standard,
+    Large,
+}
+
+impl CoverFontScale {
+    pub const ALL: [Self; 3] = [Self::Compact, Self::Standard, Self::Large];
+
+    pub const fn multiplier(self) -> f32 {
+        match self {
+            Self::Compact => 0.84,
+            Self::Standard => 1.0,
+            Self::Large => 1.18,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum CoverImageFormat {
     #[default]
     Jpeg,
@@ -135,6 +156,7 @@ pub struct CoverTargetConfig {
     pub subtitle: Option<String>,
     pub font: Option<String>,
     pub english_font: Option<String>,
+    pub font_scale: Option<CoverFontScale>,
     pub selection_mode: Option<CoverSelectionMode>,
     pub color_mode: Option<CoverColorMode>,
     pub bg_color: Option<String>,
@@ -170,6 +192,7 @@ pub struct CoverGeneratorConfig {
     pub default_template: CoverTemplate,
     pub default_font: String,
     pub default_english_font: String,
+    pub default_font_scale: CoverFontScale,
     pub default_selection_mode: CoverSelectionMode,
     pub default_color_mode: CoverColorMode,
     pub default_bg_color: String,
@@ -185,6 +208,7 @@ impl Default for CoverGeneratorConfig {
             default_template: CoverTemplate::default(),
             default_font: DEFAULT_COVER_FONT.to_string(),
             default_english_font: DEFAULT_COVER_ENGLISH_FONT.to_string(),
+            default_font_scale: CoverFontScale::default(),
             default_selection_mode: CoverSelectionMode::default(),
             default_color_mode: CoverColorMode::default(),
             default_bg_color: DEFAULT_COVER_BG_COLOR.to_string(),
@@ -208,6 +232,7 @@ pub struct ResolvedCoverTargetConfig {
     pub subtitle: String,
     pub font: String,
     pub english_font: String,
+    pub font_scale: CoverFontScale,
     pub selection_mode: CoverSelectionMode,
     pub color_mode: CoverColorMode,
     pub bg_color: String,
@@ -301,6 +326,9 @@ impl CoverGeneratorConfig {
             subtitle,
             font,
             english_font,
+            font_scale: override_cfg
+                .and_then(|cfg| cfg.font_scale)
+                .unwrap_or(self.default_font_scale),
             selection_mode: override_cfg
                 .and_then(|cfg| cfg.selection_mode)
                 .unwrap_or(self.default_selection_mode),
@@ -636,6 +664,7 @@ mod tests {
                 subtitle: Some("INTERSTELLAR".to_string()),
                 font: Some("noto-serif".to_string()),
                 english_font: Some("montserrat".to_string()),
+                font_scale: Some(CoverFontScale::Large),
                 selection_mode: Some(CoverSelectionMode::RecentlyAdded),
                 color_mode: Some(CoverColorMode::Custom),
                 bg_color: Some("#2A1B3D".to_string()),

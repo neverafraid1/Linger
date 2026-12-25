@@ -3,12 +3,19 @@ import type {
   VirtualLibraryConfig,
   VirtualLibraryMode,
   VirtualLibraryTemplate,
+  VirtualOutputMode,
   VirtualRandomPickEvery,
   VirtualResolutionFilter,
   VirtualWatchedFilter,
 } from '../api'
 
 export type VirtualCollectionType = 'movies' | 'tvshows' | 'mixed'
+
+export const SMART_COLLECTION_TASTE_DISABLED_HINT =
+  '智能合集为全局共享 BoxSet，猜你喜欢请选用「虚拟媒体库」'
+
+export const SMART_COLLECTION_WATCHED_DISABLED_HINT =
+  '智能合集面向所有用户共享成员，不支持单用户已看/未看过滤'
 
 export const DEFAULT_VIRTUAL_LIBRARY_CONFIG: VirtualLibraryConfig = {
   Mode: 'rules',
@@ -182,6 +189,16 @@ export function normalizeVirtualCollectionType(collectionType?: string | null): 
     return collectionType
   }
   return 'mixed'
+}
+
+export function normalizeVirtualOutputMode(outputMode?: string | null): VirtualOutputMode {
+  return outputMode === 'collection' ? 'collection' : 'virtual_library'
+}
+
+export function virtualOutputModeLabel(outputMode?: VirtualOutputMode | string | null): string {
+  return normalizeVirtualOutputMode(outputMode) === 'collection'
+    ? '智能合集 (BoxSet)'
+    : '虚拟媒体库'
 }
 
 export function parseCsvTokens(raw: string): string[] {
@@ -364,6 +381,7 @@ export function formatVirtualLibrarySummary(
 export interface VirtualLibraryFormDraft {
   name: string
   collectionType: VirtualCollectionType
+  outputMode: VirtualOutputMode
   mode: VirtualLibraryMode
   sourceLibraryIds: string[]
   genresText: string
@@ -395,15 +413,37 @@ function optionalNumberToText(value: number | null | undefined): string {
   return value == null ? '' : String(value)
 }
 
+export function applyVirtualOutputModeConstraints(
+  draft: VirtualLibraryFormDraft,
+  nextOutputMode?: VirtualOutputMode,
+): VirtualLibraryFormDraft {
+  const outputMode = nextOutputMode ?? draft.outputMode
+  if (outputMode === 'collection') {
+    return {
+      ...draft,
+      outputMode: 'collection',
+      mode: draft.mode === 'taste_recommend' ? 'rules' : draft.mode,
+      watchedFilter: 'any',
+    }
+  }
+  return {
+    ...draft,
+    outputMode: 'virtual_library',
+  }
+}
+
 export function createVirtualLibraryDraft(initial?: {
   Name?: string
   CollectionType?: string
+  OutputMode?: VirtualOutputMode | string | null
   Config?: Partial<VirtualLibraryConfig> | null
 }): VirtualLibraryFormDraft {
   const config = normalizeVirtualLibraryConfig(initial?.Config)
-  return {
+  const outputMode = normalizeVirtualOutputMode(initial?.OutputMode)
+  const baseDraft: VirtualLibraryFormDraft = {
     name: initial?.Name ?? '',
     collectionType: normalizeVirtualCollectionType(initial?.CollectionType),
+    outputMode,
     mode: config.Mode,
     sourceLibraryIds: [...config.SourceLibraryIds],
     genresText: config.Genres.join(', '),
@@ -430,11 +470,13 @@ export function createVirtualLibraryDraft(initial?: {
     maxItems: optionalNumberToText(config.MaxItems),
     pinnedItemIdsText: config.PinnedItemIds.join(', '),
   }
+  return applyVirtualOutputModeConstraints(baseDraft, outputMode)
 }
 
 export function buildVirtualLibraryConfig(
-  draft: VirtualLibraryFormDraft,
+  rawDraft: VirtualLibraryFormDraft,
 ): { config?: VirtualLibraryConfig; error?: string } {
+  const draft = applyVirtualOutputModeConstraints(rawDraft)
   const minYear = draft.minYear.trim() ? parseOptionalInt(draft.minYear) : null
   if (draft.minYear.trim() && (minYear === null || minYear < 1870 || minYear > 2150)) {
     return { error: '起始年份须为 1870 至 2150 的整数' }

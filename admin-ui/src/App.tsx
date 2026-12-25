@@ -23,6 +23,7 @@ import SearchPage from './pages/SearchPage'
 import MetadataManagerPage from './pages/MetadataManagerPage'
 import CollectionsPage from './pages/CollectionsPage'
 import EnhancementsPage from './pages/EnhancementsPage'
+import SmartCurationPage from './pages/SmartCurationPage'
 import CloudDrivePage from './pages/CloudDrivePage'
 import DirectLinkPage from './pages/DirectLinkPage'
 import PosterizarrPage from './pages/PosterizarrPage'
@@ -100,6 +101,7 @@ export default function App() {
         <Route path="libraries" element={<RequireAdmin><LibrariesPage /></RequireAdmin>} />
         <Route path="library-display" element={<LibraryDisplayPage />} />
         <Route path="enhancements" element={<RequireAdmin><EnhancementsPage /></RequireAdmin>} />
+        <Route path="smart-curation" element={<RequireAdmin><SmartCurationPage /></RequireAdmin>} />
         <Route path="clouddrive" element={<RequireAdmin><CloudDrivePage /></RequireAdmin>} />
         <Route path="direct-link" element={<RequireAdmin><DirectLinkPage /></RequireAdmin>} />
         <Route path="posterizarr" element={<RequireAdmin><PosterizarrPage /></RequireAdmin>} />
