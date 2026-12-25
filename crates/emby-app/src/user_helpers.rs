@@ -35,8 +35,10 @@ pub fn verify_password(password: &str, hash: &str) -> bool {
 pub fn dummy_password_hash() -> &'static str {
     static DUMMY: OnceLock<String> = OnceLock::new();
     DUMMY.get_or_init(|| {
-        hash_password("linlang-dummy-timing-sentinel")
-            .expect("dummy Argon2 hash initialization must succeed")
+        hash_password("linlang-dummy-timing-sentinel").unwrap_or_else(|_| {
+            // Static valid Argon2id PHC string with default parameters as a panic-free fallback.
+            "$argon2id$v=19$m=19456,t=2,p=1$AAAAAAAAAAAAAAAAAAAAAA$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".to_string()
+        })
     })
 }
 

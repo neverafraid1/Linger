@@ -807,13 +807,10 @@ pub(crate) async fn start_fs_watcher(
     });
 
     // ── 注册实际的文件系统监听（事件驱动，库配置变更时立即刷新）──
-    let watcher_config = emby_scanner::watcher::WatcherConfig {
-        poll_interval_secs: emby_core::config::DEFAULT_FS_WATCHER_POLL_INTERVAL_SECS,
-    };
     let watcher_state = app_state.clone();
     let mut watcher_shutdown_rx = shutdown_rx;
     tokio::spawn(async move {
-        let mut manager = emby_scanner::watcher::FsWatcherManager::new(watcher_config, watcher_tx);
+        let mut manager = emby_scanner::watcher::FsWatcherManager::new(watcher_tx);
         let mut registered = std::collections::HashMap::<i64, Vec<PathBuf>>::new();
         let mut scheduled_refreshes = std::collections::HashMap::new();
         let mut initial_reconciliation = true;
@@ -2770,6 +2767,7 @@ struct ScanChanges {
 }
 
 /// 扫描媒体库，把发现的文件写入数据库，并触发后续自动处理。
+#[cfg(test)]
 pub(crate) async fn run_library_scan(
     state: &emby_core::state::AppState,
     library_id: Option<i64>,

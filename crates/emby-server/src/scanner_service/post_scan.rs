@@ -95,6 +95,7 @@ impl PostScan {
                 cancel_rx.as_ref(),
             )
             .await?;
+            state.notify_scrape_queue();
             Some(guard)
         } else {
             None
@@ -250,80 +251,89 @@ impl PostScan {
     async fn probe_item(&self, queued: &QueuedMetadataItem, stored_row: &MediaItemRow) {
         let state = &self.scan.state;
         let enhancements = &self.scan.enhancements;
-        let item_id = queued.id;
-        let name = &queued.name;
         let central_mediainfo_dir_exists = self.scan.central_mediainfo_dir_exists;
         // 媒体探测（统一走 resolve_media_probe，复用目录枚举到的 sidecar 提示避免网盘多余 stat）
-        if stored_row.is_playable()
-            && let Some(path) = stored_row.play_path()
-        {
-            let has_sidecar_candidate = !queued.force_live_probe
-                && enhancements.prefer_strm_mediainfo_sidecar
-                && (queued.mediainfo_sidecar_path.is_some() || central_mediainfo_dir_exists);
-            let needs_media_info = queued.force_live_probe
-                || media_info_requires_background_probe(
-                    &stored_row.media_streams,
-                    stored_row.strm_target(),
-                    enhancements.extract_remote_strm_media_info,
-                    has_sidecar_candidate,
-                );
-            if needs_media_info {
-                let source =
-                    emby_media::strm::MediaSource::from_resolved_strm_target(path.to_owned());
-                if !source.is_remote()
-                    && super::path_backed_off(&self.scan.protection, Path::new(path))
-                {
-                    debug!("Skipping media probe for '{name}' during mount probe backoff");
-                    return;
-                }
-                let known_sibling_sidecar = queued
-                    .sibling_sidecar_checked
-                    .then_some(queued.mediainfo_sidecar_path.as_deref());
-                match emby_media::probe::resolve_media_probe(emby_media::probe::MediaProbeRequest {
-                    intent: emby_media::probe::ProbeIntent::Scan,
-                    source: &source,
-                    media_path: stored_row.path.as_deref().map(Path::new),
-                    data_dir: &state.config.data_dir,
-                    prefer_sidecar: !queued.force_live_probe
-                        && enhancements.prefer_strm_mediainfo_sidecar,
-                    persist_mode: enhancements.persist_media_info_mode,
-                    allow_live_probe: self.scan.extract_media_info,
-                    allow_remote_strm_probe: enhancements.extract_remote_strm_media_info,
-                    remote_strm_interval_ms: enhancements.remote_strm_probe_interval_ms,
-                    probe_semaphore: &state.probe_semaphore,
-                    background_probe_gate: Some(&state.background_probe_gate),
-                    remote_strm_throttle: Some(&state.remote_strm_throttle),
-                    known_sibling_sidecar,
-                    check_central_sidecar: central_mediainfo_dir_exists,
-                    known_local_file_size: stored_row.size,
-                })
+        let Some(path) = stored_row.play_path().filter(|_| stored_row.is_playable()) else {
+            return;
+        };
+        let has_sidecar_candidate = !queued.force_live_probe
+            && enhancements.prefer_strm_mediainfo_sidecar
+            && (queued.mediainfo_sidecar_path.is_some() || central_mediainfo_dir_exists);
+        let needs_media_info = queued.force_live_probe
+            || media_info_requires_background_probe(
+                &stored_row.media_streams,
+                stored_row.strm_target(),
+                enhancements.extract_remote_strm_media_info,
+                has_sidecar_candidate,
+            );
+        if !needs_media_info {
+            return;
+        }
+        let source = emby_media::strm::MediaSource::from_resolved_strm_target(path.to_owned());
+        if !source.is_remote() && super::path_backed_off(&self.scan.protection, Path::new(path)) {
+            debug!(
+                "Skipping media probe for '{}' during mount probe backoff",
+                queued.name
+            );
+            return;
+        }
+        let known_sibling_sidecar = queued
+            .sibling_sidecar_checked
+            .then_some(queued.mediainfo_sidecar_path.as_deref());
+        let outcome =
+            emby_media::probe::resolve_media_probe(emby_media::probe::MediaProbeRequest {
+                intent: emby_media::probe::ProbeIntent::Scan,
+                source: &source,
+                media_path: stored_row.path.as_deref().map(Path::new),
+                data_dir: &state.config.data_dir,
+                prefer_sidecar: !queued.force_live_probe
+                    && enhancements.prefer_strm_mediainfo_sidecar,
+                persist_mode: enhancements.persist_media_info_mode,
+                allow_live_probe: self.scan.extract_media_info,
+                allow_remote_strm_probe: enhancements.extract_remote_strm_media_info,
+                remote_strm_interval_ms: enhancements.remote_strm_probe_interval_ms,
+                probe_semaphore: &state.probe_semaphore,
+                background_cpu_budget: Some(&state.background_cpu_budget),
+                background_probe_gate: Some(&state.background_probe_gate),
+                remote_strm_throttle: Some(&state.remote_strm_throttle),
+                known_sibling_sidecar,
+                check_central_sidecar: central_mediainfo_dir_exists,
+                known_local_file_size: stored_row.size,
+            })
+            .await;
+        self.record_probe_outcome(queued.id, &queued.name, path, source.is_remote(), outcome)
+            .await;
+    }
+
+    async fn record_probe_outcome(
+        &self,
+        item_id: i64,
+        name: &str,
+        path: &str,
+        is_remote: bool,
+        outcome: emby_core::error::AppResult<Option<emby_media::probe::ResolvedProbe>>,
+    ) {
+        match outcome {
+            Ok(Some(resolved)) => {
+                if let Err(e) = items::persist_probed_media(
+                    &self.scan.state.db,
+                    item_id,
+                    &resolved.result.to_db_fields(),
+                )
                 .await
                 {
-                    Ok(Some(resolved)) => {
-                        if let Err(e) = items::persist_probed_media(
-                            &state.db,
-                            item_id,
-                            &resolved.result.to_db_fields(),
-                        )
-                        .await
-                        {
-                            warn!("Failed to update media info for {item_id}: {e}");
-                        } else {
-                            info!("Probed media info for '{name}'");
-                        }
-                    }
-                    Ok(None) => {}
-                    Err(e) => {
-                        if !source.is_remote() && emby_media::probe::is_probe_timeout_error(&e) {
-                            let root = super::scan_root_for_path(
-                                &self.scan.library_paths,
-                                Path::new(path),
-                            );
-                            super::record_mount_failure(&self.scan.protection, root);
-                        }
-                        warn!("Probe failed for '{name}': {e}");
-                    }
+                    warn!("Failed to update media info for {item_id}: {e}");
+                } else {
+                    info!("Probed media info for '{name}'");
                 }
+            }
+            Ok(None) => {}
+            Err(e) => {
+                if !is_remote && emby_media::probe::is_probe_timeout_error(&e) {
+                    let root = super::scan_root_for_path(&self.scan.library_paths, Path::new(path));
+                    super::record_mount_failure(&self.scan.protection, root);
+                }
+                warn!("Probe failed for '{name}': {e}");
             }
         }
     }

@@ -2183,16 +2183,11 @@ async fn rescan_preserves_uploaded_managed_subtitles_while_syncing_sibling_subti
 }
 
 async fn watch_movie_rename(movie: &SubtitleTestMovie, to: &Path) -> anyhow::Result<FsEvent> {
-    use emby_scanner::watcher::{FsWatcherManager, WatcherConfig, run_debounce_loop};
+    use emby_scanner::watcher::{FsWatcherManager, run_debounce_loop};
 
     let (watcher_tx, watcher_rx) = mpsc::channel(32);
     let (tx, mut rx) = mpsc::channel(32);
-    let mut watcher = FsWatcherManager::new(
-        WatcherConfig {
-            poll_interval_secs: 0,
-        },
-        watcher_tx,
-    );
+    let mut watcher = FsWatcherManager::new(watcher_tx);
     let root = movie.path.parent().unwrap().to_owned();
     watcher
         .watch_library_async(movie.library_id, vec![root])

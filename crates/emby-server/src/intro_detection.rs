@@ -15,7 +15,7 @@ use butu_markers::{
     CmdOutput, EpisodeInput, MarkerType as DetectedMarkerType, MediaKind, MediaRunner, NullSink,
     SeasonInput, ShowInput, analyze_fast,
 };
-use emby_core::concurrency::{DynamicGate, RemoteStrmThrottle};
+use emby_core::concurrency::{DynamicGate, RemoteStrmThrottle, until_cancelled};
 use emby_core::state::AppState;
 use emby_db::repo::{items, libraries, tasks};
 use emby_media::process::media_command;
@@ -153,6 +153,7 @@ pub async fn detect_intro_markers_scoped(
     let runner: Arc<dyn MediaRunner> = Arc::new(LinlangMediaRunner {
         ffmpeg_path: state.config.ffmpeg_path.clone(),
         io_semaphore: Arc::clone(&state.io_semaphore),
+        background_cpu_budget: Arc::clone(&state.background_cpu_budget),
         analysis_gate: Arc::clone(&state.analysis_gate),
         remote_strm_throttle: Arc::clone(&state.remote_strm_throttle),
         remote_strm_interval_ms,
@@ -339,6 +340,7 @@ fn ms_to_ticks(ms: u64) -> i64 {
 struct LinlangMediaRunner {
     ffmpeg_path: PathBuf,
     io_semaphore: Arc<tokio::sync::Semaphore>,
+    background_cpu_budget: Arc<tokio::sync::Semaphore>,
     analysis_gate: Arc<DynamicGate>,
     remote_strm_throttle: Arc<RemoteStrmThrottle>,
     remote_strm_interval_ms: u64,
@@ -379,6 +381,15 @@ impl MediaRunner for LinlangMediaRunner {
                 .pace(self.remote_strm_interval_ms)
                 .await;
         }
+        if *cancel_rx.borrow() {
+            return Err("intro detection cancelled".into());
+        }
+        let Some(cpu_permit) =
+            until_cancelled(Some(&cancel_rx), self.background_cpu_budget.acquire()).await
+        else {
+            return Err("intro detection cancelled".into());
+        };
+        let _cpu_permit = cpu_permit.map_err(|_| "background CPU budget closed".to_string())?;
         if *cancel_rx.borrow() {
             return Err("intro detection cancelled".into());
         }
@@ -443,11 +454,30 @@ impl MediaRunner for LinlangMediaRunner {
     }
 
     async fn fpcalc(&self, args: &[String]) -> std::result::Result<CmdOutput, String> {
+        if *self.cancel_rx.borrow() {
+            return Err("intro detection cancelled".into());
+        }
         let _analysis_permit = self.analysis_gate.acquire().await;
+        let Some(cpu_permit) = until_cancelled(
+            Some(&self.cancel_rx),
+            Arc::clone(&self.background_cpu_budget).acquire_owned(),
+        )
+        .await
+        else {
+            return Err("intro detection cancelled".into());
+        };
+        let cpu_permit = cpu_permit.map_err(|_| "background CPU budget closed".to_string())?;
+        if *self.cancel_rx.borrow() {
+            return Err("intro detection cancelled".into());
+        }
         let args = args.to_vec();
-        tokio::task::spawn_blocking(move || fingerprint_pcm(&args))
-            .await
-            .map_err(|error| format!("fingerprint worker panicked: {error}"))?
+        tokio::task::spawn_blocking(move || {
+            let result = fingerprint_pcm(&args);
+            drop(cpu_permit);
+            result
+        })
+        .await
+        .map_err(|error| format!("fingerprint worker panicked: {error}"))?
     }
 }
 

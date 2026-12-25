@@ -5,6 +5,7 @@ use crate::{
         AppConfig, DEFAULT_IO_SEMAPHORE_LIMIT, DEFAULT_ITEM_DETAIL_CACHE_LIMIT,
         DEFAULT_SCAN_DELETE_PROTECT_MAX_RATIO_PERCENT, DEFAULT_SCAN_DELETE_PROTECT_MIN_ITEMS,
         MAX_ITEM_DETAIL_CACHE_LIMIT, MIN_ITEM_DETAIL_CACHE_LIMIT, auto_probe_concurrency,
+        available_logical_cpus,
     },
     jobs::{
         ActiveJobGuard, ActiveJobTracker, CancelReason, JobCancelGuard, JobCancellationRegistry,
@@ -440,8 +441,13 @@ pub struct AppState {
     /// 文件 I/O 并发信号量（扫描时限流）
     pub io_semaphore: Arc<Semaphore>,
 
-    /// 媒体探测底层并发信号量（保护进程最大 FFmpeg 探测槽位，下限 16 以允许 WebUI 完整调节后台探测并发）
+    /// 媒体探测底层并发信号量（按可用逻辑核数自适应收敛为 2..=16，避免小核容器创建过多并发探测线程）
     pub probe_semaphore: Arc<Semaphore>,
+
+    /// 进程级后台重任务共享 CPU 预算信号量（可用逻辑核数一半、至少 1）：
+    /// 统一约束后台扫描探测、BIF/章节抽帧 FFmpeg 与片头指纹 FFmpeg，
+    /// 不约束前台 PlaybackInfo、转码、海报渲染及网盘限速睡眠。
+    pub background_cpu_budget: Arc<Semaphore>,
 
     /// 进程级全局后台媒体信息探测并发门控（由「媒体增强」热更新，扫描/手动刷新共享）
     pub background_probe_gate: Arc<DynamicGate>,
@@ -482,6 +488,10 @@ pub struct AppState {
     /// Wakes the scheduled-task runner immediately when triggers change or a
     /// scheduled task finishes and computes a new `next_run_at`.
     pub scheduled_tasks_notify: Arc<Notify>,
+
+    /// Wakes the metadata scrape resume worker when new durable scrape rows
+    /// are enqueued or deferred so an empty queue incurs zero idle wakeups.
+    pub scrape_queue_notify: Arc<Notify>,
 
     job_cancellations: JobCancellationRegistry,
     active_jobs: ActiveJobTracker,
@@ -563,7 +573,8 @@ impl AppState {
         let state = Self {
             db,
             io_semaphore: Arc::new(Semaphore::new(DEFAULT_IO_SEMAPHORE_LIMIT)),
-            probe_semaphore: Arc::new(Semaphore::new(auto_probe_concurrency().max(16))),
+            probe_semaphore: Arc::new(Semaphore::new(available_logical_cpus().clamp(2, 16))),
+            background_cpu_budget: Arc::new(Semaphore::new(auto_probe_concurrency())),
             background_probe_gate: Arc::new(DynamicGate::new(defaults.media_info_concurrency)),
             metadata_scrape_gate: Arc::new(DynamicGate::new(defaults.metadata_scrape_concurrency)),
             analysis_gate: Arc::new(DynamicGate::new(defaults.marker_detection_concurrency)),
@@ -594,6 +605,7 @@ impl AppState {
             fs_event_tx,
             library_watchers_notify: Arc::new(Notify::new()),
             scheduled_tasks_notify: Arc::new(Notify::new()),
+            scrape_queue_notify: Arc::new(Notify::new()),
             job_cancellations: JobCancellationRegistry::new(),
             active_jobs: ActiveJobTracker::new(),
             claimed_tasks: Arc::new(DashMap::new()),
@@ -820,6 +832,10 @@ impl AppState {
 
     pub fn notify_scheduled_tasks(&self) {
         self.scheduled_tasks_notify.notify_one();
+    }
+
+    pub fn notify_scrape_queue(&self) {
+        self.scrape_queue_notify.notify_one();
     }
 
     /// Apply runtime [`EnhancementConfig`] concurrency limits live to all

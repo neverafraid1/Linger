@@ -1,10 +1,11 @@
 //! Filesystem watcher — detects media library changes in real time.
 //!
 //! Strategy:
-//! 1. Primary: use `notify` crate (inotify on Linux, FSEvents on macOS)
-//!    for kernel-level filesystem events.
-//! 2. Fallback: periodic polling with inode+mtime comparison for
-//!    network filesystems (NFS, SMB) where inotify doesn't work.
+//! - Uses the `notify` crate (inotify on Linux, FSEvents on macOS) for
+//!   kernel-level native filesystem events.
+//! - Network/remote filesystems without kernel event support rely on
+//!   scheduled library scans or external push notifications (e.g., CloudDrive2
+//!   or Webhook API) rather than full-tree directory polling.
 //!
 //! Events are debounced to avoid triggering multiple scans during
 //! batch file operations (e.g., copying a large library).
@@ -14,7 +15,6 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use emby_core::error::AppResult;
 use emby_core::state::{FsEvent, FsEventKind};
 use notify::{
     Event as NotifyEvent, EventKind, RecommendedWatcher, RecursiveMode, Watcher,
@@ -23,29 +23,6 @@ use notify::{
 use tokio::sync::mpsc;
 use tokio::time::Instant;
 use tracing::{debug, error, info, warn};
-
-const MAX_POLL_CHANGE_EVENTS: usize = 4096;
-/// Guard against a detached or partially degraded FUSE/CD2 mount that appears
-/// empty or drops a large fraction of entries without returning an I/O error.
-/// Only partial losses use the size threshold. A completely empty snapshot
-/// is suspect even when the previous snapshot held a single file.
-const POLL_EMPTY_PROTECT_MIN_ITEMS: usize = 50;
-const POLL_MASS_DELETE_MAX_RATIO_PERCENT: usize = 20;
-
-/// Configuration for the filesystem watcher.
-#[derive(Debug, Clone)]
-pub struct WatcherConfig {
-    /// Polling interval for network filesystems (seconds)
-    pub poll_interval_secs: u64,
-}
-
-impl Default for WatcherConfig {
-    fn default() -> Self {
-        Self {
-            poll_interval_secs: 300,
-        }
-    }
-}
 
 /// Keep native rename cookies private to the watcher and its debounce queue.
 /// Other producers (CloudDrive2, API, scheduled tasks) already send FsEvents.
@@ -64,15 +41,12 @@ impl From<FsEvent> for WatcherEvent {
     }
 }
 
-/// Manages filesystem watchers for all registered library paths.
+/// Manages native filesystem watchers for all registered library paths.
 pub struct FsWatcherManager {
-    config: WatcherConfig,
     /// Sender for scan trigger events (consumed by the scanner)
     event_tx: mpsc::Sender<WatcherEvent>,
     /// Active native watchers: library_id → watcher
     watchers: HashMap<i64, RecommendedWatcher>,
-    /// Polling fallbacks must be aborted when a library is removed or reconfigured.
-    polling_tasks: HashMap<i64, Vec<tokio::task::JoinHandle<()>>>,
     /// A full refresh marker is queued once per library if the bounded raw
     /// event channel overflows. This preserves correctness without retaining
     /// a task or an event for every changed path.
@@ -80,29 +54,29 @@ pub struct FsWatcherManager {
 }
 
 impl FsWatcherManager {
-    pub fn new(config: WatcherConfig, event_tx: mpsc::Sender<WatcherEvent>) -> Self {
+    pub fn new(event_tx: mpsc::Sender<WatcherEvent>) -> Self {
         Self {
-            config,
             event_tx,
             watchers: HashMap::new(),
-            polling_tasks: HashMap::new(),
             overflowed_libraries: Arc::new(Mutex::new(HashSet::new())),
         }
     }
 
-    /// Register a library path for watching, offloading recursive OS watch
-    /// registration (which walks every subdirectory synchronously under Linux
-    /// inotify) onto Tokio's blocking thread pool. Falls back to polling if
-    /// native watching fails (e.g., NFS mount).
+    /// Register a library's paths for native watching, offloading recursive OS
+    /// watch registration (which walks every subdirectory synchronously under
+    /// Linux inotify) onto Tokio's blocking thread pool. Paths that do not
+    /// exist or cannot be watched natively are skipped with a warning.
     pub async fn watch_library_async(&mut self, library_id: i64, paths: Vec<PathBuf>) {
         self.stop_library_watchers(library_id);
+        if paths.is_empty() {
+            return;
+        }
         let tx = self.event_tx.clone();
         let overflowed_libraries = Arc::clone(&self.overflowed_libraries);
         let runtime = tokio::runtime::Handle::current();
-        let watch_paths = paths.clone();
 
         let registration = tokio::task::spawn_blocking(move || {
-            let roots = watch_paths.clone();
+            let roots = paths.clone();
             let mut watcher = match notify::recommended_watcher(
                 move |res: notify::Result<NotifyEvent>| match res {
                     Ok(event) => {
@@ -125,19 +99,22 @@ impl FsWatcherManager {
                 Err(e) => {
                     warn!(
                         "Cannot create native watcher for library {library_id}: {e}. \
-                         Falling back to polling."
+                         Check fs.inotify.max_user_watches (and max_user_instances) on Linux, \
+                         or use scheduled library scans / external push (CloudDrive2 or Webhook)."
                     );
-                    return (None, watch_paths);
+                    return None;
                 }
             };
 
             let mut registered = false;
-            let mut fallback_paths = Vec::new();
-            for path in watch_paths {
+            for path in paths {
                 // runtime-guard: allow-blocking(spawn_blocking-watcher-registration)
                 if !path.exists() {
-                    warn!("Library path does not exist: {}", path.display());
-                    fallback_paths.push(path);
+                    warn!(
+                        "Library path does not exist: {}; skipping realtime monitoring until \
+                         the path is available and the library is reconfigured or restarted.",
+                        path.display()
+                    );
                     continue;
                 }
                 match watcher.watch(&path, RecursiveMode::Recursive) {
@@ -147,31 +124,28 @@ impl FsWatcherManager {
                     }
                     Err(e) => {
                         warn!(
-                            "Cannot watch {} for library {library_id}: {e}. Falling back to polling.",
+                            "Cannot watch {} for library {library_id}: {e}. \
+                             If this is an inotify limit error, increase fs.inotify.max_user_watches, \
+                             or use scheduled library scans / external push (CloudDrive2 or Webhook).",
                             path.display()
                         );
-                        fallback_paths.push(path);
                     }
                 }
             }
-            (registered.then_some(watcher), fallback_paths)
+            registered.then_some(watcher)
         })
         .await;
 
         match registration {
-            Ok((watcher, fallback_paths)) => {
-                if let Some(watcher) = watcher {
-                    self.watchers.insert(library_id, watcher);
-                }
-                for path in fallback_paths {
-                    self.start_polling_path(library_id, &path);
-                }
+            Ok(Some(watcher)) => {
+                self.watchers.insert(library_id, watcher);
             }
+            Ok(None) => {}
             Err(error) => {
                 warn!(
-                    "Blocking watcher setup panicked for library {library_id}: {error}; falling back to polling"
+                    "Blocking native watcher setup panicked for library {library_id}: {error}; \
+                     skipping realtime monitoring"
                 );
-                self.start_polling(library_id, &paths);
             }
         }
     }
@@ -186,11 +160,6 @@ impl FsWatcherManager {
         self.watchers.remove(&library_id);
         if let Ok(mut overflowed_libraries) = self.overflowed_libraries.lock() {
             overflowed_libraries.remove(&library_id);
-        }
-        if let Some(tasks) = self.polling_tasks.remove(&library_id) {
-            for task in tasks {
-                task.abort();
-            }
         }
     }
 
@@ -207,72 +176,6 @@ impl FsWatcherManager {
             kind: FsEventKind::ManualRefresh,
         };
         self.event_tx.send(event.into()).await
-    }
-
-    /// Start polling mode for a library (all paths).
-    fn start_polling(&mut self, library_id: i64, paths: &[PathBuf]) {
-        for path in paths {
-            self.start_polling_path(library_id, path);
-        }
-    }
-
-    /// Start polling mode for a single path.
-    fn start_polling_path(&mut self, library_id: i64, path: &Path) {
-        if self.config.poll_interval_secs == 0 {
-            info!(
-                "Polling fallback disabled (FS_WATCHER_POLL_INTERVAL_SECS=0); skipping poll for library {library_id} path {}",
-                path.display()
-            );
-            return;
-        }
-        let path = path.to_path_buf();
-        let tx = self.event_tx.clone();
-        let overflowed_libraries = Arc::clone(&self.overflowed_libraries);
-        let runtime = tokio::runtime::Handle::current();
-        let interval = Duration::from_secs(self.config.poll_interval_secs);
-
-        let task = tokio::spawn(async move {
-            info!(
-                "Polling library {library_id} path {} every {}s",
-                path.display(),
-                interval.as_secs()
-            );
-
-            let mut known_state: HashMap<PathBuf, FileFingerprint> = HashMap::new();
-
-            // Establish a baseline immediately. Otherwise the first poll reports
-            // every existing file as newly created and floods the scan queue.
-            if let Err(error) = establish_poll_baseline(&path, &mut known_state).await {
-                warn!("Initial poll error for {}: {error}", path.display());
-            }
-
-            loop {
-                tokio::time::sleep(interval).await;
-
-                match poll_directory(&path, &mut known_state).await {
-                    Ok(changes) => {
-                        for (changed_path, kind) in changes {
-                            let event = FsEvent {
-                                library_id: Some(library_id),
-                                path: changed_path,
-                                kind,
-                            };
-                            enqueue_event_with_overflow_refresh(
-                                &tx,
-                                &overflowed_libraries,
-                                &runtime,
-                                library_id,
-                                event.into(),
-                            );
-                        }
-                    }
-                    Err(e) => {
-                        warn!("Poll error for {}: {e}", path.display());
-                    }
-                }
-            }
-        });
-        self.polling_tasks.entry(library_id).or_default().push(task);
     }
 }
 
@@ -300,8 +203,8 @@ fn enqueue_event_with_overflow_refresh(
             let overflowed_libraries = Arc::clone(overflowed_libraries);
             runtime.spawn(async move {
                 // This waits behind the existing bounded queue rather than
-                // blocking a notify callback or polling loop. Once accepted,
-                // the full scan subsumes every event dropped during overflow.
+                // blocking a notify callback. Once accepted, the full scan
+                // subsumes every event dropped during overflow.
                 if tx
                     .send(full_refresh_event(Some(library_id)).into())
                     .await
@@ -313,210 +216,6 @@ fn enqueue_event_with_overflow_refresh(
                     libraries.remove(&library_id);
                 }
             });
-        }
-    }
-}
-
-impl Drop for FsWatcherManager {
-    fn drop(&mut self) {
-        for tasks in self.polling_tasks.values_mut() {
-            for task in tasks.drain(..) {
-                task.abort();
-            }
-        }
-    }
-}
-
-/// Poll a directory for changes using inode + mtime comparison.
-async fn poll_directory(
-    dir: &Path,
-    known: &mut HashMap<PathBuf, FileFingerprint>,
-) -> AppResult<Vec<(PathBuf, FsEventKind)>> {
-    poll_directory_with_changes(dir, known, true).await
-}
-
-async fn establish_poll_baseline(
-    dir: &Path,
-    known: &mut HashMap<PathBuf, FileFingerprint>,
-) -> AppResult<()> {
-    poll_directory_with_changes(dir, known, false)
-        .await
-        .map(drop)
-}
-
-async fn poll_io<T>(operation: impl Future<Output = std::io::Result<T>>) -> std::io::Result<T> {
-    crate::scanner::traversal_io(Duration::from_secs(10), operation).await
-}
-
-async fn poll_file_metadata(path: &Path, symlink: bool) -> std::io::Result<std::fs::Metadata> {
-    if !symlink {
-        return poll_io(tokio::fs::metadata(path)).await;
-    }
-    // Track a directory link itself without traversing its target. A timeout
-    // invalidates the snapshot even if statting the link itself would work.
-    match poll_io(tokio::fs::metadata(path)).await {
-        Ok(meta) if !meta.is_dir() => Ok(meta),
-        Err(error) if error.kind() == std::io::ErrorKind::TimedOut => Err(error),
-        _ => poll_io(tokio::fs::symlink_metadata(path)).await,
-    }
-}
-
-async fn poll_snapshot(dir: &Path) -> AppResult<HashMap<PathBuf, FileFingerprint>> {
-    use std::os::unix::fs::MetadataExt;
-
-    let mut current: HashMap<PathBuf, FileFingerprint> = HashMap::new();
-    let mut visited_directories: HashSet<(u64, u64)> = HashSet::new();
-
-    // Build the new snapshot completely before comparing it with the previous
-    // one. A transient mount/read error must not look like mass deletion.
-    let mut stack = vec![dir.to_path_buf()];
-    while let Some(d) = stack.pop() {
-        let directory_metadata = match poll_io(tokio::fs::metadata(&d)).await {
-            Ok(meta) => meta,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound && d != dir => {
-                // A subdirectory disappeared mid-sweep; ignore it so one
-                // transient removal does not abort polling of the whole root.
-                continue;
-            }
-            Err(error) => return Err(error.into()),
-        };
-        if !visited_directories.insert((directory_metadata.dev(), directory_metadata.ino())) {
-            continue;
-        }
-        let mut rd = match poll_io(tokio::fs::read_dir(&d)).await {
-            Ok(rd) => rd,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound && d != dir => {
-                continue;
-            }
-            Err(error) => return Err(error.into()),
-        };
-        loop {
-            let Some(entry) = poll_io(rd.next_entry()).await? else {
-                break;
-            };
-            let path = entry.path();
-            let file_type = match poll_io(entry.file_type()).await {
-                Ok(file_type) => file_type,
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-                Err(error) => return Err(error.into()),
-            };
-            if file_type.is_dir() {
-                stack.push(path);
-                continue;
-            }
-
-            // Match the scanner's symlink semantics: a link may be a media
-            // file, but it must never turn a library poll into a traversal of
-            // a linked directory outside the configured root.
-            let meta = match poll_file_metadata(&path, file_type.is_symlink()).await {
-                Ok(meta) => meta,
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-                Err(error) => return Err(error.into()),
-            };
-            current.insert(path, FileFingerprint::from_metadata(&meta));
-        }
-    }
-
-    Ok(current)
-}
-
-async fn poll_directory_with_changes(
-    dir: &Path,
-    known: &mut HashMap<PathBuf, FileFingerprint>,
-    emit_changes: bool,
-) -> AppResult<Vec<(PathBuf, FsEventKind)>> {
-    let current = poll_snapshot(dir).await?;
-    if !known.is_empty() && current.is_empty() {
-        warn!(
-            path = %dir.display(),
-            previous_items = known.len(),
-            "Polling saw an empty directory for a previously populated library root; preserving snapshot to protect against detached mount"
-        );
-        return Err(emby_core::error::AppError::IoError(std::io::Error::other(
-            format!(
-                "Library root {} unexpectedly became empty (had {} tracked files); refusing mass delete",
-                dir.display(),
-                known.len()
-            ),
-        )));
-    }
-    let changes = if emit_changes {
-        let missing_count = known
-            .keys()
-            .filter(|path| !current.contains_key(*path))
-            .count();
-        if known.len() >= POLL_EMPTY_PROTECT_MIN_ITEMS
-            && missing_count.saturating_mul(100)
-                > known
-                    .len()
-                    .saturating_mul(POLL_MASS_DELETE_MAX_RATIO_PERCENT)
-        {
-            warn!(
-                path = %dir.display(),
-                previous_items = known.len(),
-                missing_items = missing_count,
-                "Polling detected abnormal mass missing ratio; preserving snapshot and deferring to protected full reconciliation"
-            );
-            return Ok(vec![(dir.to_path_buf(), FsEventKind::ManualRefresh)]);
-        }
-        collect_poll_changes(dir, known, &current)
-    } else {
-        Vec::new()
-    };
-
-    *known = current;
-    Ok(changes)
-}
-
-fn collect_poll_changes(
-    root: &Path,
-    known: &HashMap<PathBuf, FileFingerprint>,
-    current: &HashMap<PathBuf, FileFingerprint>,
-) -> Vec<(PathBuf, FsEventKind)> {
-    let updated = current.iter().filter_map(|(path, fingerprint)| {
-        let kind = match known.get(path) {
-            None => FsEventKind::Created,
-            Some(previous) if previous != fingerprint => FsEventKind::Modified,
-            _ => return None,
-        };
-        Some((path, kind))
-    });
-    let deleted = known
-        .keys()
-        .filter(|path| !current.contains_key(*path))
-        .map(|path| (path, FsEventKind::Deleted));
-
-    let mut changes = Vec::new();
-    for (path, kind) in updated.chain(deleted) {
-        if changes.len() == MAX_POLL_CHANGE_EVENTS {
-            changes.clear();
-            changes.push((root.to_path_buf(), FsEventKind::ManualRefresh));
-            break;
-        }
-        changes.push((path.clone(), kind));
-    }
-    changes
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct FileFingerprint {
-    device: u64,
-    inode: u64,
-    modified_seconds: i64,
-    modified_nanoseconds: i64,
-    size: u64,
-}
-
-impl FileFingerprint {
-    #[cfg(unix)]
-    fn from_metadata(metadata: &std::fs::Metadata) -> Self {
-        use std::os::unix::fs::MetadataExt;
-        Self {
-            device: metadata.dev(),
-            inode: metadata.ino(),
-            modified_seconds: metadata.mtime(),
-            modified_nanoseconds: metadata.mtime_nsec(),
-            size: metadata.len(),
         }
     }
 }
@@ -1200,191 +899,30 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn failed_poll_preserves_previous_snapshot() {
+    async fn watch_library_skips_missing_paths_and_manages_existing_native_watcher() {
+        let (event_tx, _event_rx) = mpsc::channel(2);
+        let mut manager = FsWatcherManager::new(event_tx);
+        let library_id = 10_i64;
+
         let missing =
             std::env::temp_dir().join(format!("linlang-watcher-missing-{}", Uuid::new_v4()));
-        let previous_path = PathBuf::from("/media/previous.mkv");
-        let fingerprint = FileFingerprint {
-            device: 1,
-            inode: 2,
-            modified_seconds: 3,
-            modified_nanoseconds: 4,
-            size: 5,
-        };
-        let mut known = HashMap::from([(previous_path.clone(), fingerprint)]);
+        manager
+            .watch_library_async(library_id, vec![missing.clone()])
+            .await;
+        assert!(!manager.watchers.contains_key(&library_id));
 
-        assert!(poll_directory(&missing, &mut known).await.is_err());
-        assert_eq!(known.get(&previous_path), Some(&fingerprint));
-    }
+        let existing =
+            std::env::temp_dir().join(format!("linlang-watcher-existing-{}", Uuid::new_v4()));
+        tokio::fs::create_dir_all(&existing).await.unwrap();
+        manager
+            .watch_library_async(library_id, vec![missing, existing.clone()])
+            .await;
+        assert!(manager.watchers.contains_key(&library_id));
 
-    #[tokio::test]
-    async fn initial_poll_builds_a_baseline_without_item_events() {
-        let root =
-            std::env::temp_dir().join(format!("linlang-watcher-baseline-{}", Uuid::new_v4()));
-        tokio::fs::create_dir_all(&root).await.unwrap();
-        tokio::fs::write(root.join("existing.mkv"), b"media")
-            .await
-            .unwrap();
-        let mut known = HashMap::new();
-
-        establish_poll_baseline(&root, &mut known).await.unwrap();
-
-        assert_eq!(known.len(), 1);
-        assert!(poll_directory(&root, &mut known).await.unwrap().is_empty());
-        tokio::fs::remove_dir_all(root).await.unwrap();
-    }
-
-    #[test]
-    fn large_poll_bursts_collapse_to_one_full_refresh() {
-        let root = Path::new("/media/library");
-        let fingerprint = FileFingerprint {
-            device: 1,
-            inode: 2,
-            modified_seconds: 3,
-            modified_nanoseconds: 4,
-            size: 5,
-        };
-        let current = (0..MAX_POLL_CHANGE_EVENTS)
-            .map(|index| (root.join(format!("movie-{index}.mkv")), fingerprint))
-            .collect::<HashMap<_, _>>();
-        let mut known = HashMap::from([(
-            root.join("movie-0.mkv"),
-            FileFingerprint {
-                size: 6,
-                ..fingerprint
-            },
-        )]);
-        let changes = collect_poll_changes(root, &known, &current);
-        assert_eq!(changes.len(), MAX_POLL_CHANGE_EVENTS);
-        assert!(
-            changes
-                .iter()
-                .any(|(_, kind)| matches!(kind, FsEventKind::Modified))
-        );
-
-        known.insert(root.join("deleted.mkv"), fingerprint);
-        let changes = collect_poll_changes(root, &known, &current);
-        assert_eq!(changes.len(), 1);
-        assert_eq!(changes[0].0, root);
-        assert!(matches!(changes[0].1, FsEventKind::ManualRefresh));
-    }
-
-    #[test]
-    fn polling_fingerprint_detects_same_second_rewrites() {
-        let original = FileFingerprint {
-            device: 1,
-            inode: 2,
-            modified_seconds: 3,
-            modified_nanoseconds: 4,
-            size: 5,
-        };
-        assert_ne!(
-            original,
-            FileFingerprint {
-                modified_nanoseconds: 6,
-                ..original
-            }
-        );
-        assert_ne!(
-            original,
-            FileFingerprint {
-                size: 7,
-                ..original
-            }
-        );
-    }
-
-    #[tokio::test]
-    async fn poll_does_not_follow_directory_symlinks_outside_library_root() {
-        use std::os::unix::fs::symlink;
-
-        let base = std::env::temp_dir().join(format!("linlang-watcher-symlink-{}", Uuid::new_v4()));
-        let root = base.join("library");
-        let external = base.join("external");
-        tokio::fs::create_dir_all(&root).await.unwrap();
-        tokio::fs::create_dir_all(&external).await.unwrap();
-        tokio::fs::write(external.join("outside.mkv"), b"media")
-            .await
-            .unwrap();
-        symlink(&external, root.join("linked-directory")).unwrap();
-
-        let mut known = HashMap::new();
-        let changes = poll_directory(&root, &mut known).await.unwrap();
-
-        assert!(
-            changes
-                .iter()
-                .any(|(path, _)| path == &root.join("linked-directory"))
-        );
-        assert!(
-            changes
-                .iter()
-                .all(|(path, _)| path != &root.join("linked-directory/outside.mkv"))
-        );
-
-        tokio::fs::remove_dir_all(base).await.unwrap();
-    }
-
-    #[tokio::test]
-    async fn missing_library_path_uses_polling_until_it_appears() {
-        let (event_tx, _event_rx) = mpsc::channel(2);
-        let mut manager = FsWatcherManager::new(
-            WatcherConfig {
-                poll_interval_secs: 60,
-            },
-            event_tx,
-        );
-        let library_id = 10_i64;
-        let missing = std::env::temp_dir().join(format!("linlang-watcher-late-{library_id}"));
-
-        manager.watch_library_async(library_id, vec![missing]).await;
-
-        assert_eq!(
-            manager.polling_tasks.get(&library_id).map(Vec::len),
-            Some(1)
-        );
         manager.unwatch_library(library_id);
-    }
+        assert!(!manager.watchers.contains_key(&library_id));
 
-    #[tokio::test]
-    async fn polling_fallback_can_be_disabled_via_zero_interval() {
-        let (event_tx, _event_rx) = mpsc::channel(2);
-        let mut manager = FsWatcherManager::new(
-            WatcherConfig {
-                poll_interval_secs: 0,
-            },
-            event_tx,
-        );
-        let library_id = 10_i64;
-        let missing = std::env::temp_dir().join(format!("linlang-watcher-nopoll-{library_id}"));
-
-        manager.watch_library_async(library_id, vec![missing]).await;
-
-        assert!(!manager.polling_tasks.contains_key(&library_id));
-    }
-
-    #[tokio::test]
-    async fn empty_mount_root_preserves_previous_poll_snapshot() {
-        let root = std::env::temp_dir().join(format!("linlang-watcher-empty-{}", Uuid::new_v4()));
-        tokio::fs::create_dir_all(&root).await.unwrap();
-        let fingerprint = FileFingerprint {
-            device: 1,
-            inode: 2,
-            modified_seconds: 3,
-            modified_nanoseconds: 4,
-            size: 5,
-        };
-        for size in [1, POLL_EMPTY_PROTECT_MIN_ITEMS] {
-            let mut known: HashMap<PathBuf, FileFingerprint> = (0..size)
-                .map(|i| (root.join(format!("movie-{i}.mkv")), fingerprint))
-                .collect();
-            let previous = known.clone();
-            let err = poll_directory(&root, &mut known).await.unwrap_err();
-            assert!(err.to_string().contains("unexpectedly became empty"));
-            assert_eq!(known, previous);
-        }
-
-        tokio::fs::remove_dir_all(root).await.unwrap();
+        tokio::fs::remove_dir_all(&existing).await.unwrap();
     }
 
     #[tokio::test]

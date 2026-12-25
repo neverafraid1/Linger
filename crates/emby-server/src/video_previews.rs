@@ -7,6 +7,7 @@ use std::sync::{
 };
 
 use anyhow::{Result, anyhow, bail};
+use emby_core::concurrency::until_cancelled;
 use emby_core::state::AppState;
 use emby_db::{
     models::MediaItemRow,
@@ -272,6 +273,17 @@ async fn extract_item_preview(
             .pace(remote_strm_interval_ms)
             .await;
     }
+    if cancel_rx.is_some_and(|rx| *rx.borrow()) {
+        return Ok(());
+    }
+    let Some(cpu_permit) = until_cancelled(cancel_rx, state.background_cpu_budget.acquire()).await
+    else {
+        return Ok(());
+    };
+    let cpu_permit = cpu_permit.map_err(|_| anyhow!("background CPU budget closed"))?;
+    if cancel_rx.is_some_and(|rx| *rx.borrow()) {
+        return Ok(());
+    }
     let result = async {
         match mode {
             PreviewMode::Bif => emby_media::bif::ensure_bif_asset_for_item(BifGenerateParams {
@@ -295,6 +307,7 @@ async fn extract_item_preview(
         }
     }
     .await;
+    drop(cpu_permit);
     drop(permit);
     drop(analysis_permit);
     result

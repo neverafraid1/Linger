@@ -142,6 +142,7 @@ pub struct MediaProbeRequest<'a> {
     pub allow_remote_strm_probe: bool,
     pub remote_strm_interval_ms: u64,
     pub probe_semaphore: &'a Arc<Semaphore>,
+    pub background_cpu_budget: Option<&'a Arc<Semaphore>>,
     pub background_probe_gate: Option<&'a Arc<emby_core::concurrency::DynamicGate>>,
     pub remote_strm_throttle: Option<&'a Arc<emby_core::concurrency::RemoteStrmThrottle>>,
     /// Optional scanner-discovered sibling sidecar hint:
@@ -208,15 +209,35 @@ pub async fn resolve_media_probe(req: MediaProbeRequest<'_>) -> AppResult<Option
         throttle.pace(req.remote_strm_interval_ms).await;
     }
 
+    // Acquire the shared background CPU budget ONLY for background scan probes
+    // and AFTER remote STRM pacing so rate-limit sleeping never occupies a CPU
+    // slot. Foreground PlaybackInfo probes always bypass this budget.
+    let cpu_permit = match req.background_cpu_budget {
+        Some(budget) if req.intent == ProbeIntent::Scan => Some(
+            Arc::clone(budget)
+                .acquire_owned()
+                .await
+                .map_err(|_| AppError::InternalError("Background CPU budget closed".into()))?,
+        ),
+        _ => None,
+    };
+
     // Dropping the async caller cannot interrupt a running FFmpeg probe.
-    // Return the permits with the result to also bound follow-up I/O.
+    // Move `cpu_permit` into `spawn_blocking` so it remains held if the caller
+    // is cancelled mid-probe, then drop it immediately once probing completes
+    // so follow-up network HEAD / sidecar disk I/O does not hold CPU budget.
     let is_remote = req.source.is_remote();
     let input = resolved_target.clone();
-    let (result, _permits) = tokio::task::spawn_blocking(move || {
-        (probe_sync(&input, is_remote), (gate_permit, probe_permit))
-    })
-    .await
-    .map_err(|e| AppError::InternalError(format!("Probe task panicked: {e}")))?;
+    let (result, (_gate_permit, _probe_permit, cpu_permit)) =
+        tokio::task::spawn_blocking(move || {
+            (
+                probe_sync(&input, is_remote),
+                (gate_permit, probe_permit, cpu_permit),
+            )
+        })
+        .await
+        .map_err(|e| AppError::InternalError(format!("Probe task panicked: {e}")))?;
+    drop(cpu_permit);
     let mut result = result?;
     complete_probe_metadata(&mut result, &resolved_target, is_remote).await;
 
@@ -1730,5 +1751,78 @@ mod tests {
             is_probe_timeout_error(&local_err),
             "expected local probe timeout error, got: {local_err}"
         );
+    }
+
+    #[tokio::test]
+    async fn scan_probe_respects_background_cpu_budget_while_playback_bypasses_it() {
+        let missing = std::env::temp_dir().join(format!(
+            "linlang-cpu-budget-probe-{}.mkv",
+            uuid::Uuid::new_v4()
+        ));
+        let data_dir = std::env::temp_dir();
+        let source = MediaSource::local(missing.as_path());
+        let probe_semaphore = Arc::new(Semaphore::new(2));
+        let cpu_budget = Arc::new(Semaphore::new(1));
+
+        let held_permit = Arc::clone(&cpu_budget).acquire_owned().await.unwrap();
+
+        let playback_res = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            resolve_media_probe(MediaProbeRequest {
+                intent: ProbeIntent::Playback,
+                source: &source,
+                media_path: Some(missing.as_path()),
+                data_dir: data_dir.as_path(),
+                prefer_sidecar: false,
+                persist_mode: emby_core::state::MediaInfoPersistMode::Off,
+                allow_live_probe: true,
+                allow_remote_strm_probe: false,
+                remote_strm_interval_ms: 0,
+                probe_semaphore: &probe_semaphore,
+                background_cpu_budget: Some(&cpu_budget),
+                background_probe_gate: None,
+                remote_strm_throttle: None,
+                known_sibling_sidecar: None,
+                check_central_sidecar: false,
+                known_local_file_size: None,
+            }),
+        )
+        .await
+        .expect("playback probe must bypass exhausted background_cpu_budget");
+        assert!(playback_res.is_err());
+        assert_eq!(cpu_budget.available_permits(), 0);
+
+        let scan_fut = resolve_media_probe(MediaProbeRequest {
+            intent: ProbeIntent::Scan,
+            source: &source,
+            media_path: Some(missing.as_path()),
+            data_dir: data_dir.as_path(),
+            prefer_sidecar: false,
+            persist_mode: emby_core::state::MediaInfoPersistMode::Off,
+            allow_live_probe: true,
+            allow_remote_strm_probe: false,
+            remote_strm_interval_ms: 0,
+            probe_semaphore: &probe_semaphore,
+            background_cpu_budget: Some(&cpu_budget),
+            background_probe_gate: None,
+            remote_strm_throttle: None,
+            known_sibling_sidecar: None,
+            check_central_sidecar: false,
+            known_local_file_size: None,
+        });
+        tokio::pin!(scan_fut);
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(50), &mut scan_fut)
+                .await
+                .is_err(),
+            "scan probe should wait while background_cpu_budget is exhausted"
+        );
+
+        drop(held_permit);
+        let scan_res = tokio::time::timeout(std::time::Duration::from_secs(5), scan_fut)
+            .await
+            .expect("scan probe should resume after background_cpu_budget permit is released");
+        assert!(scan_res.is_err());
+        assert_eq!(cpu_budget.available_permits(), 1);
     }
 }

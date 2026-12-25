@@ -358,6 +358,7 @@ pub(crate) fn has_empty_local_artwork_slot(
     })
 }
 
+#[cfg(test)]
 pub(crate) fn item_needs_image_scrape(
     item_type: &str,
     image_tags: &serde_json::Value,

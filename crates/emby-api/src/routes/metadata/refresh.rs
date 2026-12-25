@@ -239,6 +239,7 @@ async fn refresh_item_media_info(
             allow_remote_strm_probe: true,
             remote_strm_interval_ms: 0,
             probe_semaphore: &state.probe_semaphore,
+            background_cpu_budget: None,
             background_probe_gate: None,
             remote_strm_throttle: None,
             known_sibling_sidecar: None,
