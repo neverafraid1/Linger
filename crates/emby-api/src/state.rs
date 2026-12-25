@@ -38,6 +38,139 @@ const RENDERED_IMAGE_DISK_WRITE_CONCURRENCY: usize = 8;
 // Includes both active writers and renders waiting for a writer.
 const RENDERED_IMAGE_DISK_WRITE_QUEUE_LIMIT: usize = 16;
 
+const LOGIN_RATE_LIMIT_WINDOW: Duration = Duration::from_secs(15 * 60);
+const LOGIN_ACCOUNT_MAX_FAILURES: u32 = 5;
+const LOGIN_ACCOUNT_LOCKOUT: Duration = Duration::from_secs(5 * 60);
+const LOGIN_IP_MAX_FAILURES: u32 = 20;
+const LOGIN_IP_LOCKOUT: Duration = Duration::from_secs(10 * 60);
+const LOGIN_RATE_LIMIT_MAX_ENTRIES: usize = 16_384;
+
+#[derive(Debug, Clone, Copy)]
+struct LoginFailureWindow {
+    window_started: Instant,
+    failures: u32,
+    locked_until: Option<Instant>,
+}
+
+impl LoginFailureWindow {
+    fn is_expired(&self, now: Instant, window: Duration) -> bool {
+        self.locked_until.is_none_or(|until| until <= now)
+            && now.saturating_duration_since(self.window_started) >= window
+    }
+
+    fn lockout_remaining(&self, now: Instant) -> Option<Duration> {
+        self.locked_until
+            .filter(|&until| until > now)
+            .map(|until| until.saturating_duration_since(now))
+    }
+}
+
+#[derive(Default)]
+struct LoginRateLimitState {
+    accounts: HashMap<(std::net::IpAddr, String), LoginFailureWindow>,
+    ips: HashMap<std::net::IpAddr, LoginFailureWindow>,
+}
+
+/// Bounded in-memory sliding-window brute-force limiter for public-network logins.
+#[derive(Default)]
+pub(crate) struct LoginRateLimiter {
+    inner: StdMutex<LoginRateLimitState>,
+}
+
+impl LoginRateLimiter {
+    pub(crate) fn check(&self, ip: std::net::IpAddr, account_key: &str) -> Result<(), Duration> {
+        self.check_at(Instant::now(), ip, account_key)
+    }
+
+    pub(crate) fn record_failure(&self, ip: std::net::IpAddr, account_key: &str) {
+        self.record_failure_at(Instant::now(), ip, account_key);
+    }
+
+    pub(crate) fn record_success(&self, ip: std::net::IpAddr, account_key: &str) {
+        let mut state = lock_unpoisoned(&self.inner);
+        state.accounts.remove(&(ip, account_key.to_owned()));
+    }
+
+    fn check_at(
+        &self,
+        now: Instant,
+        ip: std::net::IpAddr,
+        account_key: &str,
+    ) -> Result<(), Duration> {
+        let state = lock_unpoisoned(&self.inner);
+        let ip_wait = state
+            .ips
+            .get(&ip)
+            .and_then(|entry| entry.lockout_remaining(now));
+        let account_wait = state
+            .accounts
+            .get(&(ip, account_key.to_owned()))
+            .and_then(|entry| entry.lockout_remaining(now));
+        match (ip_wait, account_wait) {
+            (Some(a), Some(b)) => Err(a.max(b)),
+            (Some(wait), None) | (None, Some(wait)) => Err(wait),
+            (None, None) => Ok(()),
+        }
+    }
+
+    fn record_failure_at(&self, now: Instant, ip: std::net::IpAddr, account_key: &str) {
+        let mut state = lock_unpoisoned(&self.inner);
+        Self::bump_bucket(
+            &mut state.accounts,
+            (ip, account_key.to_owned()),
+            now,
+            LOGIN_ACCOUNT_MAX_FAILURES,
+            LOGIN_ACCOUNT_LOCKOUT,
+            LOGIN_RATE_LIMIT_MAX_ENTRIES,
+        );
+        Self::bump_bucket(
+            &mut state.ips,
+            ip,
+            now,
+            LOGIN_IP_MAX_FAILURES,
+            LOGIN_IP_LOCKOUT,
+            LOGIN_RATE_LIMIT_MAX_ENTRIES,
+        );
+    }
+
+    fn bump_bucket<K: Eq + std::hash::Hash + Clone>(
+        map: &mut HashMap<K, LoginFailureWindow>,
+        key: K,
+        now: Instant,
+        max_failures: u32,
+        lockout: Duration,
+        max_entries: usize,
+    ) {
+        if !map.contains_key(&key) && map.len() >= max_entries {
+            map.retain(|_, entry| !entry.is_expired(now, LOGIN_RATE_LIMIT_WINDOW));
+            if map.len() >= max_entries
+                && let Some(oldest_key) = map
+                    .iter()
+                    .min_by_key(|(_, entry)| entry.window_started)
+                    .map(|(k, _)| k.clone())
+            {
+                map.remove(&oldest_key);
+            }
+        }
+        let entry = map.entry(key).or_insert(LoginFailureWindow {
+            window_started: now,
+            failures: 0,
+            locked_until: None,
+        });
+        if entry.is_expired(now, LOGIN_RATE_LIMIT_WINDOW) {
+            entry.window_started = now;
+            entry.failures = 0;
+            entry.locked_until = None;
+        }
+        entry.failures = entry.failures.saturating_add(1);
+        if entry.failures >= max_failures {
+            entry.locked_until = Some(now + lockout);
+            entry.failures = 0;
+            entry.window_started = now;
+        }
+    }
+}
+
 /// A small, bounded set of image decode lanes with newest-first dispatch per
 /// user and round-robin fairness between users. This keeps a fast scroll
 /// responsive without permitting one client to starve everyone else's artwork
@@ -1021,6 +1154,8 @@ pub struct ApiState {
     /// Full archive generation and recovery are filesystem and database-wide
     /// operations and therefore run one at a time.
     pub(crate) backup_operation: Arc<StdMutex<BackupStatus>>,
+    /// Sliding-window login brute-force limiter for public-network clients.
+    pub(crate) login_rate_limiter: Arc<LoginRateLimiter>,
 }
 
 impl ApiState {
@@ -1095,6 +1230,7 @@ impl ApiState {
             video_codec_info: Arc::new(tokio::sync::OnceCell::new()),
             emby_migration_semaphore: Arc::new(tokio::sync::Semaphore::new(1)),
             backup_operation: Arc::new(StdMutex::new(BackupStatus::default())),
+            login_rate_limiter: Arc::new(LoginRateLimiter::default()),
         }
     }
 
@@ -1917,5 +2053,55 @@ mod tests {
         let queue = scheduler.queue.lock().unwrap();
         assert_eq!(queue.active, 0);
         assert!(queue.pending.is_empty());
+    }
+
+    #[test]
+    fn login_rate_limiter_enforces_account_and_ip_windows_and_clears_on_success() {
+        use super::{
+            LOGIN_ACCOUNT_LOCKOUT, LOGIN_IP_LOCKOUT, LOGIN_IP_MAX_FAILURES, LoginRateLimiter,
+        };
+        use std::time::{Duration, Instant};
+
+        let limiter = LoginRateLimiter::default();
+        let ip: std::net::IpAddr = "203.0.113.42".parse().unwrap();
+        let start = Instant::now();
+
+        for _ in 0..4 {
+            assert!(limiter.check_at(start, ip, "alice").is_ok());
+            limiter.record_failure_at(start, ip, "alice");
+        }
+        assert!(limiter.check_at(start, ip, "alice").is_ok());
+        // 5th failure locks out (ip, alice) for 5 minutes while bob remains allowed.
+        limiter.record_failure_at(start, ip, "alice");
+        let wait = limiter.check_at(start, ip, "alice").unwrap_err();
+        assert_eq!(wait, LOGIN_ACCOUNT_LOCKOUT);
+        assert!(limiter.check_at(start, ip, "bob").is_ok());
+
+        // Lockout expires cleanly after 5 minutes.
+        let after_lockout = start + LOGIN_ACCOUNT_LOCKOUT + Duration::from_secs(1);
+        assert!(limiter.check_at(after_lockout, ip, "alice").is_ok());
+
+        // Successful login clears account failures immediately.
+        for _ in 0..4 {
+            limiter.record_failure_at(after_lockout, ip, "alice");
+        }
+        limiter.record_success(ip, "alice");
+        limiter.record_failure_at(after_lockout, ip, "alice");
+        assert!(limiter.check_at(after_lockout, ip, "alice").is_ok());
+
+        // 20 failures across distinct accounts lock out the whole IP for 10 minutes.
+        let ip_sweep: std::net::IpAddr = "198.51.100.88".parse().unwrap();
+        for idx in 0..LOGIN_IP_MAX_FAILURES {
+            assert!(
+                limiter
+                    .check_at(start, ip_sweep, &format!("u{idx}"))
+                    .is_ok()
+            );
+            limiter.record_failure_at(start, ip_sweep, &format!("u{idx}"));
+        }
+        assert_eq!(
+            limiter.check_at(start, ip_sweep, "fresh_user").unwrap_err(),
+            LOGIN_IP_LOCKOUT
+        );
     }
 }

@@ -226,17 +226,6 @@ pub(crate) fn header_value(headers: &HeaderMap, names: &[&str]) -> Option<String
     })
 }
 
-pub(crate) fn request_ip_address(headers: &HeaderMap) -> Option<String> {
-    header_value(headers, &["X-Forwarded-For", "X-Real-IP", "X-Client-IP"]).and_then(|value| {
-        value
-            .split(',')
-            .next()
-            .map(str::trim)
-            .filter(|v| !v.is_empty())
-            .map(str::to_string)
-    })
-}
-
 #[derive(Debug, Clone)]
 struct RequestDeviceInfo {
     device_id: String,
@@ -322,7 +311,7 @@ fn extract_token(req: &Request<Body>) -> Option<String> {
 }
 
 /// Extract device info from Emby auth headers and lightweight client headers.
-fn extract_device_info(req: &Request<Body>) -> RequestDeviceInfo {
+fn extract_device_info(req: &Request<Body>, is_behind_proxy: bool) -> RequestDeviceInfo {
     let headers = req.headers();
     let parsed = parse_emby_auth_headers(headers);
     let header_device_id = header_value(headers, &["X-Emby-Device-Id", "X-MediaBrowser-Device-Id"]);
@@ -335,7 +324,13 @@ fn extract_device_info(req: &Request<Body>) -> RequestDeviceInfo {
         headers,
         &["X-Emby-Client-Version", "X-MediaBrowser-Client-Version"],
     );
-    let remote_end_point = request_ip_address(headers);
+    let peer_ip = req
+        .extensions()
+        .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+        .map(|ci| ci.0.ip());
+    let remote_end_point =
+        crate::routes::access::resolve_client_ip(headers, peer_ip, is_behind_proxy)
+            .map(|ip| ip.to_canonical().to_string());
     let has_client_identity = parsed.device_id.is_some()
         || parsed.client.is_some()
         || parsed.device.is_some()
@@ -521,7 +516,7 @@ pub async fn auth_middleware(
         // API-key validation path so device bans and user device allowlists are
         // evaluated against the actual requesting device.
         let api_key_device_changed = is_api_key && {
-            let req_device_id = extract_device_info(&req).device_id;
+            let req_device_id = extract_device_info(&req, false).device_id;
             req_device_id != "unknown" && req_device_id != device_id
         };
         if !api_key_device_changed {
@@ -603,7 +598,11 @@ async fn authenticate_api_key(
                     .unwrap_or(false)
             })
             .unwrap_or(false);
-    let mut request_device = extract_device_info(&req);
+    let is_behind_proxy = crate::routes::access::client_network_settings_for_app_state(state)
+        .await
+        .map(|(behind, _)| behind)
+        .unwrap_or(false);
+    let mut request_device = extract_device_info(&req, is_behind_proxy);
     if request_device.device_id == "unknown"
         && let Some(reported_device_id) = api_key.reported_device_id.as_deref()
     {
@@ -758,7 +757,11 @@ async fn authenticate_stored_session(
         )
         .await;
 
-    let mut request_device = extract_device_info(&req);
+    let is_behind_proxy = crate::routes::access::client_network_settings_for_app_state(state)
+        .await
+        .map(|(behind, _)| behind)
+        .unwrap_or(false);
+    let mut request_device = extract_device_info(&req, is_behind_proxy);
     request_device.device_id = session_row.device_id.clone();
     if request_device.client_name.is_none() {
         request_device.client_name = session_row.client_name.clone();
@@ -846,7 +849,7 @@ mod tests {
 
     #[test]
     fn extracts_lightweight_device_headers() {
-        let req = Request::builder()
+        let mut req = Request::builder()
             .uri("/emby/Sessions")
             .header("X-Emby-Device-Id", "dev-123")
             .header("X-Emby-Device-Name", "Living Room TV")
@@ -855,12 +858,23 @@ mod tests {
             .header("X-Forwarded-For", "192.0.2.10, 10.0.0.1")
             .body(Body::empty())
             .unwrap();
-        let device = extract_device_info(&req);
-        assert_eq!(device.device_id, "dev-123");
-        assert_eq!(device.device_name.as_deref(), Some("Living Room TV"));
-        assert_eq!(device.client_name.as_deref(), Some("Sakura BOT"));
-        assert_eq!(device.version.as_deref(), Some("1.0.0"));
-        assert_eq!(device.remote_end_point.as_deref(), Some("192.0.2.10"));
+        req.extensions_mut()
+            .insert(axum::extract::ConnectInfo(std::net::SocketAddr::from((
+                [192, 168, 1, 50],
+                54321,
+            ))));
+
+        // Direct mode ignores spoofed X-Forwarded-For and falls back to TCP peer IP.
+        let direct = extract_device_info(&req, false);
+        assert_eq!(direct.device_id, "dev-123");
+        assert_eq!(direct.device_name.as_deref(), Some("Living Room TV"));
+        assert_eq!(direct.client_name.as_deref(), Some("Sakura BOT"));
+        assert_eq!(direct.version.as_deref(), Some("1.0.0"));
+        assert_eq!(direct.remote_end_point.as_deref(), Some("192.168.1.50"));
+
+        // Proxy mode honors X-Forwarded-For.
+        let proxied = extract_device_info(&req, true);
+        assert_eq!(proxied.remote_end_point.as_deref(), Some("192.0.2.10"));
     }
 
     #[tokio::test]

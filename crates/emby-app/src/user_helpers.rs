@@ -3,6 +3,7 @@
 use argon2::{Argon2, PasswordHash, PasswordHasher, PasswordVerifier, password_hash::SaltString};
 use emby_core::error::{AppError, AppResult};
 use serde_json::{Value, json};
+use std::sync::OnceLock;
 use uuid::Uuid;
 
 pub fn hash_password(password: &str) -> AppResult<String> {
@@ -27,6 +28,16 @@ pub fn verify_password(password: &str, hash: &str) -> bool {
                 .is_ok()
         })
         .unwrap_or(false)
+}
+
+/// Precomputed valid Argon2 hash used to equalize authentication timing when a
+/// requested username does not exist.
+pub fn dummy_password_hash() -> &'static str {
+    static DUMMY: OnceLock<String> = OnceLock::new();
+    DUMMY.get_or_init(|| {
+        hash_password("linlang-dummy-timing-sentinel")
+            .expect("dummy Argon2 hash initialization must succeed")
+    })
 }
 
 pub fn password_hash_for(password: &str) -> AppResult<String> {

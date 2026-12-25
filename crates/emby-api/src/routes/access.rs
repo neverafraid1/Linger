@@ -35,6 +35,30 @@ pub(crate) fn resolve_client_ip(
                 return Some(ip);
             }
         }
+        if let Some(forwarded) = headers.get("Forwarded").and_then(|v| v.to_str().ok()) {
+            for part in forwarded.split(';').flat_map(|segment| segment.split(',')) {
+                let Some((key, value)) = part.trim().split_once('=') else {
+                    continue;
+                };
+                if key.eq_ignore_ascii_case("for") {
+                    let raw = value
+                        .trim()
+                        .trim_matches('"')
+                        .trim_matches('[')
+                        .trim_matches(']');
+                    let host = raw
+                        .rsplit_once(':')
+                        .filter(|(addr, port)| {
+                            !addr.contains(':') && port.chars().all(|c| c.is_ascii_digit())
+                        })
+                        .map(|(addr, _)| addr)
+                        .unwrap_or(raw);
+                    if let Ok(ip) = host.parse::<IpAddr>() {
+                        return Some(ip);
+                    }
+                }
+            }
+        }
     }
     peer_ip
 }
@@ -50,12 +74,39 @@ pub(crate) fn configured_local_networks(settings: &HashMap<String, String>) -> V
         .collect()
 }
 
-pub(super) async fn client_network_settings(state: &ApiState) -> AppResult<(bool, Vec<String>)> {
+pub(crate) async fn client_network_settings_for_app_state(
+    state: &emby_core::state::AppState,
+) -> AppResult<(bool, Vec<String>)> {
+    if let Some(cached) = state.runtime_config.read().await.client_network.clone() {
+        return Ok((cached.is_behind_proxy, cached.local_networks));
+    }
     let settings = emby_db::repo::settings::get_all(&state.db).await?;
     let is_behind_proxy = settings
         .get("is_behind_proxy")
         .is_some_and(|value| value == "true");
-    Ok((is_behind_proxy, configured_local_networks(&settings)))
+    let local_networks = configured_local_networks(&settings);
+    state.runtime_config.write().await.client_network =
+        Some(emby_core::state::ClientNetworkConfig {
+            is_behind_proxy,
+            local_networks: local_networks.clone(),
+        });
+    Ok((is_behind_proxy, local_networks))
+}
+
+pub(super) async fn client_network_settings(state: &ApiState) -> AppResult<(bool, Vec<String>)> {
+    client_network_settings_for_app_state(state).await
+}
+
+pub(crate) async fn resolve_request_ip_string(
+    state: &emby_core::state::AppState,
+    headers: &HeaderMap,
+    peer_ip: Option<IpAddr>,
+) -> Option<String> {
+    let is_behind_proxy = client_network_settings_for_app_state(state)
+        .await
+        .map(|(behind, _)| behind)
+        .unwrap_or(false);
+    resolve_client_ip(headers, peer_ip, is_behind_proxy).map(|ip| ip.to_canonical().to_string())
 }
 
 pub(crate) async fn resolve_client_network(

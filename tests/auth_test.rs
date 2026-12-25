@@ -846,3 +846,115 @@ async fn test_last_active_administrator_cannot_be_deleted_demoted_or_disabled() 
         std::panic::resume_unwind(err.into_panic());
     }
 }
+
+#[tokio::test]
+#[ignore = "requires running PostgreSQL (run with --include-ignored)"]
+async fn login_rate_limiting_exempts_lan_ignores_spoofed_proxy_headers_and_locks_public_ip() {
+    let app = TestApp::spawn().await;
+    let pool = test_pool().await;
+    let suffix = uuid::Uuid::new_v4().simple().to_string();
+    let (_, admin_token, _) = app
+        .create_and_login_user(&pool, &format!("rl-admin-{suffix}"), true)
+        .await;
+    let victim = format!("rl-victim-{suffix}");
+    let victim_id = emby_db::repo::users::insert(
+        &pool,
+        &victim,
+        &emby_app::user_helpers::password_hash_for("CorrectPass!1").unwrap(),
+        &emby_app::user_helpers::default_user_policy(),
+        &emby_app::user_helpers::default_user_configuration(),
+    )
+    .await
+    .unwrap();
+
+    // Ensure direct mode (IsBehindProxy = false): spoofed X-Forwarded-For must be ignored.
+    assert_eq!(
+        app.post_auth("/System/Configuration", &admin_token)
+            .json(&serde_json::json!({ "IsBehindProxy": false }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        204
+    );
+    for _ in 0..6 {
+        let resp = app
+            .post("/Users/AuthenticateByName")
+            .header("X-Forwarded-For", "203.0.113.77")
+            .json(&serde_json::json!({ "Username": victim, "Pw": "wrong" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.status(),
+            401,
+            "Spoofed X-Forwarded-For must not trigger public rate limit when IsBehindProxy is false"
+        );
+    }
+
+    // Enable proxy mode: LAN forwarded IP remains exempt, public forwarded IP locks out after 5 failures.
+    assert_eq!(
+        app.post_auth("/System/Configuration", &admin_token)
+            .json(&serde_json::json!({ "IsBehindProxy": true }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        204
+    );
+    for _ in 0..6 {
+        let resp = app
+            .post("/Users/AuthenticateByName")
+            .header("X-Forwarded-For", "192.168.50.10")
+            .json(&serde_json::json!({ "Username": victim, "Pw": "wrong" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 401, "LAN clients must remain exempt");
+    }
+
+    let attacker_ip = "203.0.113.99";
+    for _ in 0..5 {
+        let resp = app
+            .post("/Users/AuthenticateByName")
+            .header("X-Forwarded-For", attacker_ip)
+            .json(&serde_json::json!({ "Username": victim, "Pw": "wrong" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 401);
+    }
+    let blocked = app
+        .post("/Users/AuthenticateByName")
+        .header("X-Forwarded-For", attacker_ip)
+        .json(&serde_json::json!({ "Username": victim, "Pw": "CorrectPass!1" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(blocked.status(), 429);
+    assert!(blocked.headers().contains_key("retry-after"));
+
+    // A different public IP can still authenticate legitimately and records its IP.
+    let legit = app
+        .post("/Users/AuthenticateByName")
+        .header("X-Forwarded-For", "198.51.100.21")
+        .json(&serde_json::json!({ "Username": victim, "Pw": "CorrectPass!1" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(legit.status(), 200);
+    let legit_body: serde_json::Value = legit.json().await.unwrap();
+    assert_eq!(legit_body["SessionInfo"]["RemoteEndPoint"], "198.51.100.21");
+
+    // Restore IsBehindProxy = false for sibling tests sharing the pool.
+    assert_eq!(
+        app.post_auth("/System/Configuration", &admin_token)
+            .json(&serde_json::json!({ "IsBehindProxy": false }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        204
+    );
+    let _ = emby_db::repo::users::delete(&pool, victim_id).await;
+}

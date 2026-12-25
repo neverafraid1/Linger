@@ -6,12 +6,13 @@ use axum::routing::MethodRouter;
 use chrono::{DateTime, Utc};
 use emby_core::playback_reporting::PlaybackReportingEvent;
 
-fn extract_request_ip(
+async fn extract_request_ip(
+    state: &ApiState,
     headers: &axum::http::HeaderMap,
     connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
 ) -> Option<String> {
-    crate::middleware::auth::request_ip_address(headers)
-        .or_else(|| connect_info.map(|Extension(ConnectInfo(addr))| addr.ip().to_string()))
+    let peer_ip = connect_info.map(|Extension(ConnectInfo(addr))| addr.ip());
+    crate::routes::access::resolve_request_ip_string(state, headers, peer_ip).await
 }
 
 fn extract_request_device_name(headers: &axum::http::HeaderMap) -> Option<String> {
@@ -111,12 +112,13 @@ struct PlaybackClient {
 }
 
 impl PlaybackClient {
-    fn from_request(
+    async fn from_request(
+        state: &ApiState,
         headers: &HeaderMap,
         connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
     ) -> Self {
         Self {
-            remote_ip: extract_request_ip(headers, connect_info),
+            remote_ip: extract_request_ip(state, headers, connect_info).await,
             device_name: extract_request_device_name(headers),
         }
     }
@@ -699,16 +701,8 @@ pub(super) fn playback_report(kind: PlaybackReportKind) -> MethodRouter<ApiState
               connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
               Query(query): Query<PlaybackReportQuery>,
               body: Bytes| async move {
-            handle_playback_report(
-                &state,
-                &auth,
-                kind,
-                query,
-                body,
-                None,
-                PlaybackClient::from_request(&headers, connect_info),
-            )
-            .await
+            let client = PlaybackClient::from_request(&state, &headers, connect_info).await;
+            handle_playback_report(&state, &auth, kind, query, body, None, client).await
         },
     )
 }
@@ -828,16 +822,8 @@ pub(super) fn legacy_playback_report(kind: PlaybackReportKind) -> MethodRouter<A
               Path(path): Path<(String, String)>,
               Query(query): Query<PlaybackReportQuery>,
               body: Bytes| async move {
-            handle_playback_report(
-                &state,
-                &auth,
-                kind,
-                query,
-                body,
-                Some(path),
-                PlaybackClient::from_request(&headers, connect_info),
-            )
-            .await
+            let client = PlaybackClient::from_request(&state, &headers, connect_info).await;
+            handle_playback_report(&state, &auth, kind, query, body, Some(path), client).await
         },
     )
 }

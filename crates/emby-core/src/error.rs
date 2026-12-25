@@ -23,6 +23,12 @@ pub enum AppError {
     #[error("{0}")]
     Conflict(String),
 
+    #[error("{message}")]
+    TooManyRequests {
+        message: String,
+        retry_after_secs: u64,
+    },
+
     #[error("验证错误: {0}")]
     ValidationError(String),
 
@@ -71,8 +77,30 @@ impl IntoResponse for AppError {
                 .into_response();
         }
 
+        if let AppError::TooManyRequests {
+            message,
+            retry_after_secs,
+        } = self
+        {
+            let body = json!({
+                "error_code": "TooManyRequests",
+                "message": message,
+            });
+            return (
+                StatusCode::TOO_MANY_REQUESTS,
+                [(
+                    axum::http::header::RETRY_AFTER,
+                    retry_after_secs.max(1).to_string(),
+                )],
+                Json(body),
+            )
+                .into_response();
+        }
+
         let (status, error_code) = match &self {
-            AppError::PlainText { .. } => unreachable!("plain text errors return above"),
+            AppError::PlainText { .. } | AppError::TooManyRequests { .. } => {
+                unreachable!("special errors return above")
+            }
             AppError::NotFound(_) => (StatusCode::NOT_FOUND, "NotFound"),
             AppError::Unauthorized(_) => (StatusCode::UNAUTHORIZED, "Unauthorized"),
             AppError::Forbidden(_) => (StatusCode::FORBIDDEN, "Forbidden"),

@@ -1513,6 +1513,12 @@ async fn update_configuration(
         if let Some(v) = attachment_extraction_update {
             rt.enable_on_the_fly_attachment_extraction = v;
         }
+        if body.get("IsBehindProxy").is_some()
+            || body.get("LocalNetworkSubnets").is_some()
+            || body.get("LocalNetworkAddresses").is_some()
+        {
+            rt.client_network = None;
+        }
         if let Some(v) = discovery_enabled_update {
             rt.discovery_enabled = v;
         }

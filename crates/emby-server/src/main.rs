@@ -260,6 +260,7 @@ fn apply_delete_settings(
 async fn load_runtime_config(
     app_state: &AppState,
     settings: &std::collections::HashMap<String, String>,
+    settings_loaded: bool,
     hardware_preference: &str,
 ) {
     let mut rt = app_state.runtime_config.write().await;
@@ -302,6 +303,20 @@ async fn load_runtime_config(
     rt.enable_on_the_fly_attachment_extraction = settings
         .get("configuration_section_Encoding_EnableOnTheFlyAttachmentExtraction")
         .is_some_and(|v| v == "true");
+    if settings_loaded {
+        let local_networks = ["local_network_addresses", "local_network_subnets"]
+            .into_iter()
+            .filter_map(|key| settings.get(key))
+            .flat_map(|value| value.split(','))
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned)
+            .collect();
+        rt.client_network = Some(emby_core::state::ClientNetworkConfig {
+            is_behind_proxy: settings.get("is_behind_proxy").is_some_and(|v| v == "true"),
+            local_networks,
+        });
+    }
     rt.discovery_enabled = settings
         .get("discovery_enabled")
         .map(|v| v == "true")
@@ -567,7 +582,7 @@ async fn main() {
 
     // 10. Hydrate RuntimeConfig from persisted database settings
     {
-        load_runtime_config(&app_state, &settings, hardware_preference).await;
+        load_runtime_config(&app_state, &settings, settings_loaded, hardware_preference).await;
         if let Some(level) = configured_log_level
             && let Err(error) = api_state.set_log_level(&level)
         {

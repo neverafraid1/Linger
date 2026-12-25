@@ -65,8 +65,10 @@ pub(super) async fn create_api_key(
     require_admin(&auth)?;
     let key = uuid::Uuid::new_v4().to_string().replace('-', "");
     let name = q.app.unwrap_or_else(|| "API Key".into());
-    let peer_addr = connect_info.map(|Extension(ConnectInfo(addr))| addr);
-    let ip_address = request_ip_address(&headers, peer_addr);
+    let peer_ip = connect_info.map(|Extension(ConnectInfo(addr))| addr.ip());
+    let ip_address = crate::routes::access::resolve_request_ip_string(&state, &headers, peer_ip)
+        .await
+        .unwrap_or_default();
     let server_name = state
         .runtime_config
         .read()
@@ -136,34 +138,6 @@ pub(super) async fn delete_api_key_by_numeric_id(state: &ApiState, id: &str) -> 
         state.remove_cached_session(&key).await;
     }
     Ok(())
-}
-
-pub(super) fn request_ip_address(headers: &HeaderMap, peer_addr: Option<SocketAddr>) -> String {
-    if let Some(ip) = crate::middleware::auth::request_ip_address(headers) {
-        return ip;
-    }
-
-    if let Some(forwarded) = headers.get("Forwarded").and_then(|v| v.to_str().ok()) {
-        for part in forwarded.split(';') {
-            let Some((key, value)) = part.trim().split_once('=') else {
-                continue;
-            };
-            if key.eq_ignore_ascii_case("for") {
-                let ip = value
-                    .trim()
-                    .trim_matches('"')
-                    .trim_matches('[')
-                    .trim_matches(']');
-                if !ip.is_empty() {
-                    return ip.to_string();
-                }
-            }
-        }
-    }
-
-    peer_addr
-        .map(|addr| addr.ip().to_string())
-        .unwrap_or_default()
 }
 
 pub(super) async fn list_auth_providers(
