@@ -142,6 +142,7 @@ impl ScanIngestion {
                     &scan.library_paths,
                     scan.read_series_local_metadata,
                     scan.is_incremental_scan,
+                    &scan.changed_sidecars,
                     enqueue,
                     indexed,
                     &mut self.tv_cache,
@@ -363,9 +364,11 @@ impl ScanIngestion {
             has_sidecar_candidate,
         );
         let missing_images = episode_identity_reset
-            || item_needs_image_scrape(
+            || item_needs_image_scrape_with_backdrops(
                 &existing.r#type,
+                Some(discovered.media_path.as_path()),
                 &existing.image_tags,
+                &existing.backdrop_image_tags,
                 opts,
                 &discovered.image_paths,
             );
@@ -388,13 +391,34 @@ impl ScanIngestion {
                 discovered.nfo_path.is_some(),
                 !discovered.image_paths.is_empty(),
             );
+        let changed_nfo = discovered
+            .nfo_path
+            .as_ref()
+            .filter(|path| scan.changed_sidecars.contains(*path))
+            .cloned();
+        let changed_images: Vec<std::path::PathBuf> = discovered
+            .image_paths
+            .iter()
+            .filter(|path| scan.changed_sidecars.contains(*path))
+            .cloned()
+            .collect();
+        let sidecar_changed = changed_nfo.is_some() || !changed_images.is_empty();
         if let Some((series_id, needs_structure_update)) = touched_tv_series
             && (needs_structure_update || content_changed || wants_media_info)
         {
             self.changes.touched_series_ids.insert(series_id);
         }
-        if wants_media_info || (scan.refresh_metadata && needs_metadata) {
-            debug!("Re-queuing incomplete item: {}", existing.name);
+        if wants_media_info || (scan.refresh_metadata && (needs_metadata || sidecar_changed)) {
+            let local_sidecar_only = !needs_metadata && sidecar_changed;
+            debug!(
+                item_id = existing.id,
+                local_sidecar_only, "Re-queuing existing item: {}", existing.name
+            );
+            let (nfo_path, image_paths) = if local_sidecar_only {
+                (changed_nfo, changed_images.clone())
+            } else {
+                (discovered.nfo_path.clone(), discovered.image_paths.clone())
+            };
             self.new_items
                 .push(QueuedMetadataItem {
                     id: existing.id,
@@ -402,11 +426,13 @@ impl ScanIngestion {
                     year: requeue_year,
                     item_type: requeue_type,
                     media_path: Some(discovered.media_path.clone()),
-                    nfo_path: discovered.nfo_path.clone(),
-                    image_paths: discovered.image_paths.clone(),
+                    nfo_path,
+                    replace_local_image_paths: changed_images,
+                    image_paths,
                     mediainfo_sidecar_path: discovered.mediainfo_sidecar_path.clone(),
                     sibling_sidecar_checked: true,
                     force_live_probe: content_changed,
+                    local_sidecar_only,
                     ..Default::default()
                 })
                 .await?;

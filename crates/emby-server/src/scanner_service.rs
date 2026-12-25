@@ -161,6 +161,7 @@ async fn resolve_tv_episode_hierarchy(
     library_paths: &[PathBuf],
     read_series_local_metadata: bool,
     is_incremental_scan: bool,
+    changed_sidecars: &HashSet<PathBuf>,
     enqueue_metadata: bool,
     prefer_parsed_unscraped_name: bool,
     cache: &mut TvScanHierarchyCache,
@@ -232,6 +233,14 @@ async fn resolve_tv_episode_hierarchy(
         .display_name
         .clone()
         .unwrap_or_else(|| season_display_name(episode.season_number));
+    let series_nfo_changed = series_nfo
+        .as_ref()
+        .is_some_and(|path| changed_sidecars.contains(path));
+    let changed_series_images: Vec<PathBuf> = series_images
+        .iter()
+        .filter(|path| changed_sidecars.contains(*path))
+        .cloned()
+        .collect();
     if enqueue_metadata && series.needs_scrape {
         new_items
             .push(QueuedMetadataItem {
@@ -243,10 +252,34 @@ async fn resolve_tv_episode_hierarchy(
                 nfo_path: series_nfo,
                 image_paths: series_images,
                 force_title_search: series.force_title_search,
+                replace_local_image_paths: changed_series_images,
+                ..Default::default()
+            })
+            .await?;
+    } else if enqueue_metadata && (series_nfo_changed || !changed_series_images.is_empty()) {
+        new_items
+            .push(QueuedMetadataItem {
+                id: series.id,
+                name: episode.series_search_name.clone(),
+                year: episode.year,
+                item_type: "Series".into(),
+                media_path: episode.series_dir.clone(),
+                nfo_path: series_nfo_changed.then_some(series_nfo).flatten(),
+                replace_local_image_paths: changed_series_images.clone(),
+                image_paths: changed_series_images,
+                local_sidecar_only: true,
                 ..Default::default()
             })
             .await?;
     }
+    let season_nfo_changed = season_nfo
+        .as_ref()
+        .is_some_and(|path| changed_sidecars.contains(path));
+    let changed_season_images: Vec<PathBuf> = season_images
+        .iter()
+        .filter(|path| changed_sidecars.contains(*path))
+        .cloned()
+        .collect();
     if enqueue_metadata && season.needs_scrape {
         new_items
             .push(QueuedMetadataItem {
@@ -256,6 +289,21 @@ async fn resolve_tv_episode_hierarchy(
                 media_path: episode.season_dir.clone(),
                 nfo_path: season_nfo,
                 image_paths: season_images,
+                replace_local_image_paths: changed_season_images,
+                ..Default::default()
+            })
+            .await?;
+    } else if enqueue_metadata && (season_nfo_changed || !changed_season_images.is_empty()) {
+        new_items
+            .push(QueuedMetadataItem {
+                id: season.id,
+                name: season_display_name.clone(),
+                item_type: "Season".into(),
+                media_path: episode.season_dir.clone(),
+                nfo_path: season_nfo_changed.then_some(season_nfo).flatten(),
+                replace_local_image_paths: changed_season_images.clone(),
+                image_paths: changed_season_images,
+                local_sidecar_only: true,
                 ..Default::default()
             })
             .await?;
@@ -911,10 +959,11 @@ async fn process_scan_request(
             request.refresh,
             request.has_non_scheduled_work,
             |cancel_rx| {
-                run_library_scan(
+                run_library_scan_with_sidecars(
                     state,
                     request.library_id,
                     request.incremental_paths.as_ref(),
+                    Some(&request.changed_sidecars),
                     request.skip_enrichment,
                     include_active_imports,
                     cancel_rx,
@@ -970,6 +1019,7 @@ pub(crate) struct PendingScan {
     pub(crate) refresh: Option<ScheduledRefresh>,
     has_non_scheduled_work: bool,
     pub(crate) incremental_paths: std::collections::HashSet<PathBuf>,
+    pub(crate) changed_sidecars: std::collections::HashSet<PathBuf>,
     pub(crate) full_scan: bool,
     pub(crate) skip_enrichment: bool,
     pub(crate) completions: Vec<tokio::sync::oneshot::Sender<Result<(), String>>>,
@@ -994,6 +1044,7 @@ pub(crate) struct ScanRequest {
     pub(crate) refresh: Option<ScheduledRefresh>,
     has_non_scheduled_work: bool,
     pub(crate) incremental_paths: Option<std::collections::HashSet<PathBuf>>,
+    pub(crate) changed_sidecars: std::collections::HashSet<PathBuf>,
     pub(crate) skip_enrichment: bool,
     pub(crate) completions: Vec<tokio::sync::oneshot::Sender<Result<(), String>>>,
 }
@@ -1083,6 +1134,12 @@ pub(crate) async fn queue_scan_request_with_path(
         request.merge_work(refresh);
         match incremental_path {
             Some(path) if !request.full_scan => {
+                if (emby_scanner::formats::is_nfo_file(&path)
+                    || emby_scanner::formats::is_image_file(&path))
+                    && request.changed_sidecars.len() < MAX_INCREMENTAL_SCAN_PATHS
+                {
+                    request.changed_sidecars.insert(path.clone());
+                }
                 let already_covered = request
                     .incremental_paths
                     .iter()
@@ -1124,6 +1181,7 @@ pub(crate) async fn queue_scan_request_with_path(
             Some(_) => {}
             None => {
                 request.incremental_paths.clear();
+                request.changed_sidecars.clear();
                 request.full_scan = true;
             }
         }
@@ -1147,11 +1205,17 @@ pub(crate) async fn take_scan_request(
     let incremental_paths =
         (library_id.is_some() && !request.full_scan && !request.incremental_paths.is_empty())
             .then_some(request.incremental_paths);
+    let changed_sidecars = if incremental_paths.is_some() {
+        request.changed_sidecars
+    } else {
+        std::collections::HashSet::new()
+    };
     Some(ScanRequest {
         library_id,
         refresh: request.refresh,
         has_non_scheduled_work: request.has_non_scheduled_work,
         incremental_paths,
+        changed_sidecars,
         skip_enrichment: request.skip_enrichment,
         completions: request.completions,
     })
@@ -2672,6 +2736,7 @@ struct LibraryScan {
     opts: serde_json::Value,
     cancel_rx: Option<watch::Receiver<bool>>,
     is_incremental_scan: bool,
+    changed_sidecars: HashSet<PathBuf>,
     skip_enrichment: bool,
     refresh_metadata: bool,
     extract_media_info: bool,
@@ -2714,8 +2779,45 @@ pub(crate) async fn run_library_scan(
     cancel_rx: Option<watch::Receiver<bool>>,
     mount_protection: Option<&SharedMountProtection>,
 ) -> anyhow::Result<()> {
+    run_library_scan_with_sidecars(
+        state,
+        library_id,
+        incremental_paths,
+        None,
+        skip_enrichment,
+        include_active_imports,
+        cancel_rx,
+        mount_protection,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn run_library_scan_with_sidecars(
+    state: &emby_core::state::AppState,
+    library_id: Option<i64>,
+    incremental_paths: Option<&std::collections::HashSet<PathBuf>>,
+    extra_changed_sidecars: Option<&std::collections::HashSet<PathBuf>>,
+    skip_enrichment: bool,
+    include_active_imports: bool,
+    cancel_rx: Option<watch::Receiver<bool>>,
+    mount_protection: Option<&SharedMountProtection>,
+) -> anyhow::Result<()> {
     if scan_is_cancelled(&cancel_rx) {
         return Ok(());
+    }
+
+    // Collect changed `.nfo` and local artwork paths from both direct incremental
+    // event paths and any sidecars preserved prior to directory-burst collapse.
+    let mut changed_sidecars = extra_changed_sidecars.cloned().unwrap_or_default();
+    if let Some(paths) = incremental_paths {
+        for path in paths {
+            if emby_scanner::formats::is_nfo_file(path)
+                || emby_scanner::formats::is_image_file(path)
+            {
+                changed_sidecars.insert(path.clone());
+            }
+        }
     }
 
     // 获取要扫描的媒体库列表
@@ -2746,6 +2848,7 @@ pub(crate) async fn run_library_scan(
             state,
             lib,
             incremental_paths,
+            &changed_sidecars,
             skip_enrichment,
             &cancel_rx,
             &protection,
@@ -2756,10 +2859,12 @@ pub(crate) async fn run_library_scan(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn scan_single_library(
     state: &AppState,
     lib: LibraryRow,
     incremental_paths: Option<&std::collections::HashSet<PathBuf>>,
+    changed_sidecars: &HashSet<PathBuf>,
     skip_enrichment: bool,
     cancel_rx: &Option<watch::Receiver<bool>>,
     protection: &SharedMountProtection,
@@ -2807,6 +2912,11 @@ async fn scan_single_library(
         skip_enrichment,
         cancel_rx.clone(),
         is_incremental_scan,
+        if is_incremental_scan {
+            changed_sidecars.clone()
+        } else {
+            HashSet::new()
+        },
         protection,
     )
     .await;
@@ -2827,6 +2937,7 @@ impl LibraryScan {
         skip_enrichment: bool,
         cancel_rx: Option<watch::Receiver<bool>>,
         is_incremental_scan: bool,
+        changed_sidecars: HashSet<PathBuf>,
         protection: &SharedMountProtection,
     ) -> Self {
         let scan_start_generation =
@@ -2862,6 +2973,7 @@ impl LibraryScan {
             opts: effective_options,
             cancel_rx: Some(cancel_rx),
             is_incremental_scan,
+            changed_sidecars,
             skip_enrichment,
             refresh_metadata,
             extract_media_info,
@@ -3760,6 +3872,7 @@ mod tests {
             true,
             None,
             false,
+            HashSet::new(),
             &protection,
         )
         .await;

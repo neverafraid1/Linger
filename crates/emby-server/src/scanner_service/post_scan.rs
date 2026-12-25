@@ -334,7 +334,11 @@ impl PostScan {
         let name = &queued.name;
         let item_type = &queued.item_type;
         let defer_movie_collection_sync = self.defer_movie_collection_sync;
-        let sources = self.scan.provider_bundle.scrape_sources();
+        let sources = if queued.local_sidecar_only {
+            Vec::new()
+        } else {
+            self.scan.provider_bundle.scrape_sources()
+        };
         if sources.is_empty() && queued.nfo_path.is_none() && queued.image_paths.is_empty() {
             debug!("No providers or local metadata configured, skipping scrape for '{name}'");
             return;
@@ -348,7 +352,19 @@ impl PostScan {
         scrape_opts.force_title_search = queued.force_title_search;
         scrape_opts.defer_collection_sync =
             defer_movie_collection_sync && item_type.eq_ignore_ascii_case("Movie");
-        scrape_opts.reuse_existing_canonical = true;
+        scrape_opts.replace_local_image_paths = queued.replace_local_image_paths.clone();
+        let scrape_mode = if queued.local_sidecar_only {
+            scrape_opts.reuse_existing_canonical = false;
+            scrape_opts.save_local_metadata = false;
+            scrape_opts.replace_metadata = queued.nfo_path.is_some();
+            if queued.nfo_path.is_none() {
+                scrape_opts.read_local_metadata = false;
+            }
+            ScrapeMode::Manual
+        } else {
+            scrape_opts.reuse_existing_canonical = true;
+            ScrapeMode::Queued
+        };
 
         let request = ScrapeRequest {
             item_id,
@@ -364,7 +380,7 @@ impl PostScan {
             options: &scrape_opts,
         };
         match request
-            .run(state, ScrapeMode::Queued, self.scan.cancel_rx.as_ref())
+            .run(state, scrape_mode, self.scan.cancel_rx.as_ref())
             .await
         {
             Ok(Some(ScrapeOutcome::Updated {

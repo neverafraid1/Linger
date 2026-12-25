@@ -730,6 +730,7 @@ fn hierarchy_item_queues_artwork_refresh_for_scraped_season_missing_primary() {
         force_title_search: false,
         display_name: Some("Season 1".into()),
         image_tags: serde_json::json!({}),
+        backdrop_image_tags: serde_json::json!([]),
         has_provider_ids: true,
     };
     let lib_opts = serde_json::json!({
@@ -891,6 +892,38 @@ fn missing_configured_primary_image_is_requeued() {
         &serde_json::json!({"Primary": "existing-tag"}),
         &options,
         &[],
+    ));
+    // Even when Primary exists, a full scan notices missing non-Primary local
+    // artwork slots (e.g. fanart.jpg / clearlogo.png) without overwriting existing slots.
+    assert!(item_needs_image_scrape_with_backdrops(
+        "Movie",
+        Some(Path::new("/media/movies/Inception/Inception.mkv")),
+        &serde_json::json!({"Primary": "existing-tag"}),
+        &serde_json::json!([]),
+        &options,
+        &[PathBuf::from("/media/movies/Inception/fanart.jpg")],
+    ));
+    assert!(!item_needs_image_scrape_with_backdrops(
+        "Movie",
+        Some(Path::new("/media/movies/Inception/Inception.mkv")),
+        &serde_json::json!({"Primary": "existing-tag", "Logo": "logo-tag"}),
+        &serde_json::json!(["backdrop-tag"]),
+        &options,
+        &[
+            PathBuf::from("/media/movies/Inception/fanart.jpg"),
+            PathBuf::from("/media/movies/Inception/clearlogo.png"),
+        ],
+    ));
+    assert!(item_needs_image_scrape_with_backdrops(
+        "Movie",
+        Some(Path::new("/media/movies/Inception/Inception.mkv")),
+        &serde_json::json!({"Primary": "existing-tag"}),
+        &serde_json::json!(["backdrop-tag"]),
+        &options,
+        &[
+            PathBuf::from("/media/movies/Inception/fanart.jpg"),
+            PathBuf::from("/media/movies/Inception/clearlogo.png"),
+        ],
     ));
 }
 
@@ -1088,6 +1121,7 @@ fn hierarchy_metadata_items_are_identified_before_episode_work() {
         force_live_probe: false,
         force_title_search: false,
         is_new: false,
+        ..Default::default()
     };
 
     assert!(is_tv_hierarchy_metadata_item(&item("Series")));
@@ -3779,6 +3813,205 @@ async fn scanner_webhooks_emit_new_deleted_respect_multiversion_and_import_silen
         cancelled.status,
         emby_db::repo::tasks::TaskCompletionStatus::Cancelled
     );
+
+    emby_db::repo::libraries::delete(&pool, library_id)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL via TEST_DATABASE_URL"]
+async fn watcher_incremental_sidecar_refresh_updates_changed_slots_and_nfo_only() {
+    let (database_url, pool) = disposable_test_pool().await.unwrap();
+
+    let suffix = uuid::Uuid::new_v4().simple().to_string();
+    let temp_dir = tempfile::tempdir().unwrap();
+    let media_root = temp_dir.path().join("movies");
+    let movie_dir = media_root.join("Blade Runner (1982)");
+    std::fs::create_dir_all(&movie_dir).unwrap();
+    let video = movie_dir.join("Blade Runner (1982).mkv");
+    let nfo = movie_dir.join("Blade Runner (1982).nfo");
+    let poster = movie_dir.join("poster.jpg");
+    let logo = movie_dir.join("clearlogo.png");
+    let fanart = movie_dir.join("fanart.jpg");
+    std::fs::write(&video, b"fake-video").unwrap();
+    std::fs::write(
+        &nfo,
+        "<movie><title>Blade Runner</title><plot>Original plot</plot><tmdbid>78</tmdbid></movie>",
+    )
+    .unwrap();
+    std::fs::write(&poster, b"poster-v1").unwrap();
+    std::fs::write(&logo, b"logo-v1").unwrap();
+
+    let config = server_test_config(&temp_dir.path().join("data"), database_url);
+    let (fs_event_tx, _fs_event_rx) = mpsc::channel(64);
+    let (state, _activity_rx, _progress_rx) =
+        AppState::new(pool.clone(), config, fs_event_tx, None);
+
+    let library_id = emby_db::repo::libraries::insert(
+        &pool,
+        &format!("sidecar-refresh-lib-{suffix}"),
+        "movies",
+        &serde_json::json!([media_root.to_string_lossy()]),
+        &serde_json::json!({
+            "LinlangAllowMassDelete": true,
+            "LinlangRefreshMetadataDuringLibraryScan": true
+        }),
+    )
+    .await
+    .unwrap();
+
+    // 1. Initial full scan imports NFO, poster (Primary), and clearlogo (Logo).
+    run_library_scan(&state, Some(library_id), None, false, false, None, None)
+        .await
+        .unwrap();
+    let item = emby_db::repo::items::get_by_path(&pool, &video.to_string_lossy())
+        .await
+        .unwrap()
+        .expect("movie indexed");
+    assert_eq!(item.overview.as_deref(), Some("Original plot"));
+    let primary_v1 = item.image_tags["Primary"].as_str().unwrap().to_string();
+    let logo_v1 = item.image_tags["Logo"].as_str().unwrap().to_string();
+    assert!(
+        item.backdrop_image_tags
+            .as_array()
+            .is_none_or(Vec::is_empty),
+        "no fanart yet"
+    );
+
+    // 2. Full scan after dropping fanart.jpg backfills the empty Backdrop slot
+    // without overwriting Primary or Logo.
+    std::fs::write(&fanart, b"fanart-v1").unwrap();
+    run_library_scan(&state, Some(library_id), None, false, false, None, None)
+        .await
+        .unwrap();
+    let after_backfill = emby_db::repo::items::get_by_id(&pool, item.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(after_backfill.image_tags["Primary"], primary_v1);
+    assert_eq!(after_backfill.image_tags["Logo"], logo_v1);
+    let backdrop_v1 = after_backfill.backdrop_image_tags[0]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // 3. Watcher incremental event on poster.jpg with NEW bytes updates ONLY
+    // Primary; Logo and Backdrop remain untouched.
+    std::fs::write(&poster, b"poster-v2-changed").unwrap();
+    let poster_change = std::collections::HashSet::from([poster.clone()]);
+    run_library_scan(
+        &state,
+        Some(library_id),
+        Some(&poster_change),
+        false,
+        false,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    let after_poster = emby_db::repo::items::get_by_id(&pool, item.id)
+        .await
+        .unwrap()
+        .unwrap();
+    let primary_v2 = after_poster.image_tags["Primary"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_ne!(
+        primary_v2, primary_v1,
+        "poster.jpg change must update Primary tag"
+    );
+    assert_eq!(after_poster.image_tags["Logo"], logo_v1);
+    assert_eq!(after_poster.backdrop_image_tags[0], backdrop_v1);
+
+    // 4. Watcher incremental event on fanart.jpg replaces slot 0 in place (no duplicate append).
+    std::fs::write(&fanart, b"fanart-v2-changed").unwrap();
+    let fanart_change = std::collections::HashSet::from([fanart.clone()]);
+    run_library_scan(
+        &state,
+        Some(library_id),
+        Some(&fanart_change),
+        false,
+        false,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    let after_fanart = emby_db::repo::items::get_by_id(&pool, item.id)
+        .await
+        .unwrap()
+        .unwrap();
+    let backdrops = after_fanart.backdrop_image_tags.as_array().unwrap();
+    assert_eq!(
+        backdrops.len(),
+        1,
+        "replacing fanart.jpg must replace slot 0, not append"
+    );
+    assert_ne!(backdrops[0].as_str().unwrap(), backdrop_v1);
+    assert_eq!(after_fanart.image_tags["Primary"], primary_v2);
+
+    // 5. Watcher incremental event on NFO updates unlocked plot locally without online providers.
+    std::fs::write(
+        &nfo,
+        "<movie><title>Blade Runner</title><plot>Updated local plot</plot><tmdbid>78</tmdbid></movie>",
+    )
+    .unwrap();
+    let nfo_change = std::collections::HashSet::from([nfo.clone()]);
+    run_library_scan(
+        &state,
+        Some(library_id),
+        Some(&nfo_change),
+        false,
+        false,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    let after_nfo = emby_db::repo::items::get_by_id(&pool, item.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(after_nfo.overview.as_deref(), Some("Updated local plot"));
+
+    // 6. Locked item ignores Watcher sidecar NFO and image changes.
+    emby_db::repo::items::update_metadata(
+        &pool,
+        item.id,
+        &emby_db::repo::items::MediaItemUpdate {
+            is_locked: Some(true),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    std::fs::write(&poster, b"poster-v3-locked").unwrap();
+    std::fs::write(
+        &nfo,
+        "<movie><title>Blade Runner</title><plot>Should be ignored</plot><tmdbid>78</tmdbid></movie>",
+    )
+    .unwrap();
+    let both = std::collections::HashSet::from([poster.clone(), nfo.clone()]);
+    run_library_scan(
+        &state,
+        Some(library_id),
+        Some(&both),
+        false,
+        false,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    let after_locked = emby_db::repo::items::get_by_id(&pool, item.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(after_locked.image_tags["Primary"], primary_v2);
+    assert_eq!(after_locked.overview.as_deref(), Some("Updated local plot"));
 
     emby_db::repo::libraries::delete(&pool, library_id)
         .await

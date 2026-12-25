@@ -17,6 +17,7 @@ pub(crate) struct HierarchyItem {
     pub(crate) force_title_search: bool,
     pub(crate) display_name: Option<String>,
     pub(crate) image_tags: serde_json::Value,
+    pub(crate) backdrop_image_tags: serde_json::Value,
     pub(crate) has_provider_ids: bool,
 }
 
@@ -30,7 +31,14 @@ impl HierarchyItem {
     ) -> bool {
         self.needs_scrape
             || ((!is_incremental_scan || !local_images.is_empty())
-                && item_needs_image_scrape(item_type, &self.image_tags, lib_opts, local_images))
+                && item_needs_image_scrape_with_backdrops(
+                    item_type,
+                    None,
+                    &self.image_tags,
+                    &self.backdrop_image_tags,
+                    lib_opts,
+                    local_images,
+                ))
     }
 }
 
@@ -53,6 +61,14 @@ pub(crate) struct QueuedMetadataItem {
     pub(crate) force_title_search: bool,
     #[serde(default)]
     pub(crate) is_new: bool,
+    /// Pure local sidecar refresh triggered by Watcher (`.nfo` / local artwork
+    /// modified): never issues online provider requests and skips durable queue.
+    #[serde(default)]
+    pub(crate) local_sidecar_only: bool,
+    /// Specific local artwork paths reported changed by Watcher; ONLY these
+    /// slots may overwrite an existing slot when their content hash differs.
+    #[serde(default)]
+    pub(crate) replace_local_image_paths: Vec<PathBuf>,
 }
 
 pub(crate) const MAX_IN_MEMORY_METADATA_ITEMS: usize = 2_048;
@@ -117,7 +133,8 @@ impl MetadataWork {
     ) -> anyhow::Result<()> {
         let cancelled = || cancel.is_some_and(|rx| *rx.borrow());
         let eligible = |item: &QueuedMetadataItem| {
-            has_sources || item.nfo_path.is_some() || !item.image_paths.is_empty()
+            !item.local_sidecar_only
+                && (has_sources || item.nfo_path.is_some() || !item.image_paths.is_empty())
         };
         const BATCH: usize = 256;
         for chunk in self
@@ -254,6 +271,12 @@ pub(crate) fn merge_queued_metadata_item(
     }
     if existing.image_paths.is_empty() {
         existing.image_paths = incoming.image_paths;
+    } else if !incoming.image_paths.is_empty() {
+        for path in incoming.image_paths {
+            if !existing.image_paths.contains(&path) {
+                existing.image_paths.push(path);
+            }
+        }
     }
     if existing.mediainfo_sidecar_path.is_none() {
         existing.mediainfo_sidecar_path = incoming.mediainfo_sidecar_path;
@@ -261,6 +284,12 @@ pub(crate) fn merge_queued_metadata_item(
     existing.sibling_sidecar_checked |= incoming.sibling_sidecar_checked;
     existing.force_live_probe |= incoming.force_live_probe;
     existing.is_new |= incoming.is_new;
+    existing.local_sidecar_only &= incoming.local_sidecar_only;
+    for path in incoming.replace_local_image_paths {
+        if !existing.replace_local_image_paths.contains(&path) {
+            existing.replace_local_image_paths.push(path);
+        }
+    }
 }
 
 pub(crate) fn is_tv_hierarchy_metadata_item(item: &QueuedMetadataItem) -> bool {
@@ -287,9 +316,69 @@ pub(crate) fn scrape_options_for_item(
     emby_metadata::scraper::ScrapeOptions::from_library_options(lib_opts, item_type)
 }
 
+fn media_type_for_item_type(item_type: &str) -> emby_metadata::provider::MediaType {
+    match item_type {
+        "Series" => emby_metadata::provider::MediaType::Series,
+        "Season" => emby_metadata::provider::MediaType::Season,
+        "Episode" => emby_metadata::provider::MediaType::Episode,
+        _ => emby_metadata::provider::MediaType::Movie,
+    }
+}
+
+/// Returns `true` if any local sidecar image maps to a known artwork slot
+/// (`Primary`, `Backdrop`, `Logo`, `Thumb`, `Banner`, `Disc`, `Art`) that is
+/// currently empty in the database. Existing slots are never overwritten here.
+pub(crate) fn has_empty_local_artwork_slot(
+    item_type: &str,
+    media_path: Option<&Path>,
+    image_tags: &serde_json::Value,
+    backdrop_image_tags: &serde_json::Value,
+    local_image_paths: &[PathBuf],
+) -> bool {
+    if local_image_paths.is_empty() {
+        return false;
+    }
+    let media_type = media_type_for_item_type(item_type);
+    let has_backdrop = backdrop_image_tags
+        .as_array()
+        .is_some_and(|arr| !arr.is_empty());
+    local_image_paths.iter().any(|path| {
+        let Some(slot) = emby_metadata::scraper::local_image_type(media_type, media_path, path)
+        else {
+            return false;
+        };
+        if slot == "Backdrop" {
+            !has_backdrop
+        } else {
+            image_tags
+                .get(slot)
+                .and_then(serde_json::Value::as_str)
+                .is_none_or(str::is_empty)
+        }
+    })
+}
+
 pub(crate) fn item_needs_image_scrape(
     item_type: &str,
     image_tags: &serde_json::Value,
+    lib_opts: &serde_json::Value,
+    local_image_paths: &[PathBuf],
+) -> bool {
+    item_needs_image_scrape_with_backdrops(
+        item_type,
+        None,
+        image_tags,
+        &serde_json::Value::Null,
+        lib_opts,
+        local_image_paths,
+    )
+}
+
+pub(crate) fn item_needs_image_scrape_with_backdrops(
+    item_type: &str,
+    media_path: Option<&Path>,
+    image_tags: &serde_json::Value,
+    backdrop_image_tags: &serde_json::Value,
     lib_opts: &serde_json::Value,
     local_image_paths: &[PathBuf],
 ) -> bool {
@@ -298,7 +387,13 @@ pub(crate) fn item_needs_image_scrape(
         .and_then(serde_json::Value::as_str)
         .is_some_and(|tag| !tag.is_empty());
     if has_primary {
-        return false;
+        return has_empty_local_artwork_slot(
+            item_type,
+            media_path,
+            image_tags,
+            backdrop_image_tags,
+            local_image_paths,
+        );
     }
     if !local_image_paths.is_empty() {
         return true;
@@ -539,6 +634,7 @@ pub(crate) async fn ensure_series_item(
                 force_title_search: false,
                 display_name: Some(row.name),
                 image_tags: row.image_tags,
+                backdrop_image_tags: row.backdrop_image_tags,
                 has_provider_ids: true,
             });
         }
@@ -582,6 +678,7 @@ pub(crate) async fn ensure_series_item(
             force_title_search: search_changed,
             display_name: Some(row.name),
             image_tags: row.image_tags,
+            backdrop_image_tags: row.backdrop_image_tags,
             has_provider_ids: false,
         });
     }
@@ -614,6 +711,7 @@ pub(crate) async fn ensure_series_item(
         force_title_search: false,
         display_name: Some(name.to_string()),
         image_tags: serde_json::json!({}),
+        backdrop_image_tags: serde_json::json!([]),
         has_provider_ids: false,
     })
 }
@@ -661,6 +759,7 @@ pub(crate) async fn ensure_season_item(
             force_title_search: false,
             display_name: Some(display_name),
             image_tags: row.image_tags,
+            backdrop_image_tags: row.backdrop_image_tags,
             has_provider_ids,
         });
     }
@@ -691,6 +790,7 @@ pub(crate) async fn ensure_season_item(
         force_title_search: false,
         display_name: Some(name),
         image_tags: serde_json::json!({}),
+        backdrop_image_tags: serde_json::json!([]),
         has_provider_ids: false,
     })
 }

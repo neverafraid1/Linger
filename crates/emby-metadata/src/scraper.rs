@@ -305,6 +305,10 @@ pub struct ScrapeOptions {
     /// Forced image refresh: download fresh artwork first, then atomically
     /// replace stored entity artwork and clean up old unreferenced blobs.
     pub replace_images: bool,
+    /// Watcher-triggered local sidecar artwork refresh: replace ONLY the slots
+    /// matched by these specific paths when the file content hash differs from
+    /// the stored tag, leaving all other slots (e.g. Posterizarr/manual art) intact.
+    pub replace_local_image_paths: Vec<PathBuf>,
     /// Catch-up fill-missing mode: populate only empty/placeholder fields and
     /// missing images without overwriting non-empty existing metadata.
     pub fill_missing_only: bool,
@@ -426,6 +430,7 @@ impl ScrapeOptions {
             force_title_search: false,
             replace_metadata: false,
             replace_images: false,
+            replace_local_image_paths: Vec::new(),
             fill_missing_only: false,
             refresh_non_chinese_title: false,
             defer_collection_sync: false,
@@ -1015,19 +1020,34 @@ struct LocalArtwork {
 impl ScrapeSession<'_> {
     async fn load_local_artwork(&self, item_id: i64) -> anyhow::Result<LocalArtwork> {
         let (mut tags, mut backdrops) = existing_image_tags(self.pool, item_id).await?;
-        let before = (tags.len(), backdrops.len());
-        apply_local_images(
+        let locked: Vec<String> = self
+            .row
+            .locked_fields
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|v| v.as_str().map(str::to_owned))
+            .collect();
+        if field_locked(&locked, "Images") {
+            return Ok(LocalArtwork {
+                added: false,
+                tags,
+                backdrops,
+            });
+        }
+        let changed = apply_local_images(
             self.pool,
             item_id,
             self.media_type,
             self.media_path,
             self.local_image_paths,
+            &self.options.replace_local_image_paths,
             &mut tags,
             &mut backdrops,
         )
         .await;
         Ok(LocalArtwork {
-            added: (tags.len(), backdrops.len()) != before,
+            added: changed,
             tags,
             backdrops,
         })
@@ -1523,6 +1543,7 @@ async fn scrape_version(
     let allow_dedup_reuse = options.reuse_existing_canonical
         && !options.replace_metadata
         && !options.replace_images
+        && options.replace_local_image_paths.is_empty()
         && !options.force_title_search
         && !options.fill_missing_only;
 
@@ -3149,57 +3170,89 @@ fn stable_tag(value: &str) -> String {
     format!("{hash:016x}")
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn apply_local_images(
     pool: &PgPool,
     item_id: i64,
     media_type: MediaType,
     media_path: Option<&Path>,
     local_image_paths: &[PathBuf],
+    replace_local_image_paths: &[PathBuf],
     image_tags: &mut HashMap<String, String>,
     backdrop_tags: &mut Vec<String>,
-) {
+) -> bool {
     if local_image_paths.is_empty() {
-        return;
+        return false;
     }
     let entity_id = match entity_id_for_version(pool, item_id).await {
         Ok(Some(entity_id)) => entity_id,
         Ok(None) => {
             warn!(%item_id, "Cannot attach local images to a missing media version");
-            return;
+            return false;
         }
         Err(error) => {
             warn!(%error, %item_id, "Cannot resolve local image owner");
-            return;
+            return false;
         }
     };
+    let mut changed = false;
     for path in local_image_paths {
         let Some(image_type) = local_image_type(media_type, media_path, path) else {
             continue;
         };
+        let replace_slot = replace_local_image_paths.iter().any(|p| p == path);
         let backdrop = image_type == "Backdrop";
-        if (backdrop && !backdrop_tags.is_empty())
-            || (!backdrop && image_tags.contains_key(image_type))
-        {
+        let existing_tag = if backdrop {
+            backdrop_tags.first().map(String::as_str)
+        } else {
+            image_tags.get(image_type).map(String::as_str)
+        };
+        if !replace_slot && existing_tag.is_some() {
             continue;
         }
         let tag = compute_tag(path).await;
-        if let Err(error) = upsert_owned_image(
-            pool, "Entity", entity_id, image_type, 0, path, &tag, None, None,
-        )
-        .await
-        {
+        if replace_slot && existing_tag == Some(tag.as_str()) {
+            // File content hash is unchanged (e.g. mtime-only touch); skip DB write.
+            continue;
+        }
+        let upsert_result = if replace_slot && backdrop {
+            upsert_owned_image_at_index(
+                pool,
+                "Entity",
+                entity_id,
+                image_type,
+                Some(0),
+                path,
+                &tag,
+                None,
+                None,
+            )
+            .await
+        } else {
+            upsert_owned_image(
+                pool, "Entity", entity_id, image_type, 0, path, &tag, None, None,
+            )
+            .await
+        };
+        if let Err(error) = upsert_result {
             warn!("Failed to store local {image_type} image for item {item_id}: {error}");
             continue;
         }
         if backdrop {
-            backdrop_tags.push(tag);
+            if backdrop_tags.is_empty() {
+                backdrop_tags.push(tag);
+            } else {
+                backdrop_tags[0] = tag;
+            }
         } else {
             image_tags.insert(image_type.to_string(), tag);
         }
+        changed = true;
     }
+    changed
 }
 
-fn local_image_type(
+pub fn local_image_type(
     media_type: MediaType,
     media_path: Option<&Path>,
     image_path: &Path,
@@ -4648,7 +4701,37 @@ mod tests {
 }
 
 /// 计算图片文件的 tag
+const MAX_LOCAL_IMAGE_HASH_BYTES: u64 = 32 * 1024 * 1024;
+
 async fn compute_tag(path: &Path) -> String {
+    use sha2::{Digest, Sha256};
+    use tokio::io::AsyncReadExt;
+
+    if let Ok(mut file) = tokio::fs::File::open(path).await
+        && let Ok(meta) = file.metadata().await
+        && meta.is_file()
+        && meta.len() > 0
+        && meta.len() <= MAX_LOCAL_IMAGE_HASH_BYTES
+    {
+        let mut hasher = Sha256::new();
+        let mut buf = vec![0_u8; 16 * 1024];
+        let mut read_ok = true;
+        loop {
+            match file.read(&mut buf).await {
+                Ok(0) => break,
+                Ok(n) => hasher.update(&buf[..n]),
+                Err(_) => {
+                    read_ok = false;
+                    break;
+                }
+            }
+        }
+        if read_ok {
+            let digest = hasher.finalize();
+            return hex::encode(&digest[..8]);
+        }
+    }
+
     use std::collections::hash_map::DefaultHasher;
     use std::hash::{Hash, Hasher};
     let mut h = DefaultHasher::new();
@@ -4700,6 +4783,32 @@ async fn upsert_owned_image(
     width: Option<u32>,
     height: Option<u32>,
 ) -> emby_core::error::AppResult<()> {
+    upsert_owned_image_at_index(
+        pool,
+        owner_type,
+        owner_id,
+        image_type,
+        (image_type != "Backdrop").then_some(image_index),
+        path,
+        tag,
+        width,
+        height,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn upsert_owned_image_at_index(
+    pool: &PgPool,
+    owner_type: &str,
+    owner_id: i64,
+    image_type: &str,
+    image_index: Option<i32>,
+    path: &Path,
+    tag: &str,
+    width: Option<u32>,
+    height: Option<u32>,
+) -> emby_core::error::AppResult<()> {
     let path_str = path.to_string_lossy().to_string();
     let size = tokio::fs::metadata(path)
         .await
@@ -4716,7 +4825,7 @@ async fn upsert_owned_image(
         owner_type,
         owner_id,
         image_type,
-        (image_type != "Backdrop").then_some(image_index),
+        image_index,
         &path_str,
         tag,
         width.and_then(|value| i32::try_from(value).ok()),
@@ -5594,5 +5703,27 @@ mod decoupling_unit_tests {
         waiter.await.unwrap();
         assert!(entered.load(std::sync::atomic::Ordering::SeqCst));
         assert_eq!(gate.live_entries(), 0);
+    }
+
+    #[tokio::test]
+    async fn compute_tag_uses_content_hash_and_detects_byte_changes() {
+        let dir = std::env::temp_dir().join(format!("linlang-tag-test-{}", Uuid::new_v4()));
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        let file = dir.join("poster.jpg");
+        tokio::fs::write(&file, b"poster-bytes-v1").await.unwrap();
+        let tag_v1 = compute_tag(&file).await;
+
+        // Rewriting identical bytes (even with a newer mtime) produces the same tag.
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        tokio::fs::write(&file, b"poster-bytes-v1").await.unwrap();
+        let tag_v1_rewritten = compute_tag(&file).await;
+        assert_eq!(tag_v1, tag_v1_rewritten);
+
+        // Changing image bytes produces a new content hash tag.
+        tokio::fs::write(&file, b"poster-bytes-v2").await.unwrap();
+        let tag_v2 = compute_tag(&file).await;
+        assert_ne!(tag_v1, tag_v2);
+
+        let _ = tokio::fs::remove_dir_all(&dir).await;
     }
 }

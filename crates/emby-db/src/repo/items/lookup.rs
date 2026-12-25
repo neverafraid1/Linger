@@ -542,6 +542,7 @@ pub struct ScannerMediaItemRow {
     pub path: String,
     pub provider_ids: JsonValue,
     pub image_tags: JsonValue,
+    pub backdrop_image_tags: JsonValue,
     pub media_sources: JsonValue,
     pub media_streams: JsonValue,
     pub size: Option<i64>,
@@ -565,7 +566,7 @@ pub async fn get_scanner_items_by_paths(
                   entity.parent_id, entity.series_id, entity.season_id,
                   entity.index_number, entity.parent_index_number,
                   entity.production_year, version.path,
-                  entity.provider_ids, entity.image_tags,
+                  entity.provider_ids, entity.image_tags, entity.backdrop_image_tags,
                   version.media_sources, version.media_streams,
                   version.size, version.strm_target,
                   COALESCE(entity.extra_data, '{}'::jsonb) ||
