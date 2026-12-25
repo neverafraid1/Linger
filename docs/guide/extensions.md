@@ -77,22 +77,25 @@ Linlang 会向 Resolver URL 发送 `Content-Type: application/json` 的 `POST` �
 
 入口：**「扩展 → Posterizarr」**
 
-与开源海报美化工具 **Posterizarr** 双向联动：新片入库或刷新图片时，优先秒取 Posterizarr 已有定制封面；未命中时立即按你的媒体库顺序先用其他图片源兜底（不卡刮削、不空海报），同时后台异步通知 Posterizarr 制作，制作完成后自动回写并通知客户端刷新。
+Posterizarr 本身自带定时任务，会按计划扫描媒体库补齐封面；Linlang 的双向联动在此基础上让体验**更快、更无感**：新片入库或刷新图片时，优先秒取 Posterizarr 已有定制封面；未命中时立即按你的媒体库顺序先用其他图片源兜底（不卡刮削、不空海报），同时后台事件驱动异步通知 Posterizarr 制作，制作完成后自动回写并通知客户端刷新，无需干等下一次定时扫库。
 
 ### 配置步骤
 
 1. **在 Posterizarr 侧**：
    - 在 Posterizarr 设置中启用 Emby 联动，填写 Linlang 地址（例如 `http://<Linlang主机>:8096/emby`）以及在 Linlang **「系统 → API 密钥」** 中新建的专用密钥。
    - 在 Posterizarr 生成一个 API Key 供 Linlang 调用。
-   - *提示*：如果 Posterizarr 运行在 Docker 中，建议将其资产目录（`AssetPath`）保持与容器的 `/assets` 挂载一致，这样新生成的封面既能主动推送到 Linlang，也能直接被 Linlang 实时查询与 WebSocket 同步读取。
+   - *提示*：如果 Posterizarr 运行在 Docker 中，请将其 `AssetPath` / `ManualAssetPath` / `BackupPath` 保持为默认的 `/assets` / `/manualassets` / `/assetsbackup`（与容器挂载一致）。Posterizarr 容器后端的 `/api/provider/v1/asset/...` 与 `/poster_assets/` 只读取 `/assets`，若改成 `/config/emby-assets` 等自定义路径会导致 Linlang 在线取图与 WebSocket 实时同步报错 `Asset response is not an image`。
 2. **在 Linlang 侧**：
    - 打开 **「扩展 → Posterizarr」**，开启扩展，填写 Posterizarr 地址和 API Key，点击 **「测试连接」**。
-   - 按需开启 **「自动请求生成」**（未命中时异步通知 Posterizarr 制图；同部影片或同一剧集/季在 **120 秒** 内自动合并去重，防止批量入库刷爆队列）和 **「实时同步」**（长连接监听 Posterizarr 出图事件自动入库），保存设置。
+   - 按需开启 **「自动请求生成」**（未命中时异步通知 Posterizarr 制图；默认仅按电影/剧集/季派发并在 **120 秒** 内自动合并去重，防止批量入库刷爆队列）和 **「实时同步」**（长连接监听 Posterizarr 出图事件自动入库），保存设置。
 3. **在媒体库中按需开启**：
    - 进入 **「管理 → 媒体库」** 编辑目标库，在 **「图片 → 图像获取器」** 中勾选 `Posterizarr` 并拖动调整顺序（优先使用定制封面可排在第一位）。
    - **剧集库建议**：通常只需在「剧集」和「季」中勾选 `Posterizarr`；仅当你在 Posterizarr 中开启了单集标题卡（`TitleCards`）时，再勾选「单集」。
 
-未命中时，Linlang 会严格按照该媒体库配置的图像获取器顺序继续兜底；已锁定元数据的条目不会被自动覆盖。
+> **排查要点**：
+> - 未命中时，Linlang 会严格按照该媒体库配置的图像获取器顺序继续兜底；已锁定元数据的条目不会被自动覆盖。
+> - 媒体目录中已自带本地 `poster.jpg` 的老片初次刮削时会保留本地图，如需改用 Posterizarr 封面，对条目执行 **「刷新元数据 → 替换现有图像」** 即可。
+> - 若同时使用其他整理/追更工具，建议关闭其向 Posterizarr 发送单集 `Import` 触发，避免单集积压阻塞新片制图；手动清理 Posterizarr `/config/watcher/` 后需重启 Posterizarr 容器以刷新队列。
 
 ---
 

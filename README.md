@@ -150,7 +150,7 @@ docker compose pull && docker compose up -d
 
 ### 扩展生态（[详见第 4 章](docs/guide/extensions.md)）
 - **302 直链**：接入自建网盘解析服务（115 / 夸克 / 阿里云盘等），按内外网、媒体库、路径前缀与下载场景精细生效，支持缓存管理与关闭回退保护上行带宽；仓库另附开箱即用的 [极简单 Cookie 115 302 网关](examples/directlink-115-gateway/README.md)。
-- **Posterizarr**：优先读取定制海报与背景图，未命中时按媒体库顺序自动兜底并异步派单制图（120 秒去重降噪），渲染完成后通过实时同步自动更新封面。
+- **Posterizarr**：Posterizarr 本身自带定时全库补图，Linlang 的联动在此基础上做到**更快、更无感**——入库瞬间优先秒取已有定制封面，未命中时按媒体库顺序先兜底并异步事件派单制图（120 秒去重降噪），渲染完成后通过实时同步自动更新封面。
 - **CloudDrive2**：通过 gRPC 实时接收网盘文件新增/移动/删除推送并精准增量入库，**无需为网盘媒体库开启本地实时监控**，避免遍历 FUSE 挂载目录与触发风控；另提供默认关闭的可选播放预取。
 - **Webhooks**：支持 Emby Webhook 格式与自定义请求头，覆盖入库、播放、用户状态、计划任务与系统事件，可按用户/设备/媒体库过滤并查看投递记录。
 - **DuckLog & Trakt**：按个人账号独立授权绑定，支持播放实时同步、手动云端拉取/推送与计划任务定时双向同步。
@@ -159,6 +159,31 @@ docker compose pull && docker compose up -d
 - **用户与权限**：多用户隔离、媒体库访问白名单、最高分级家长控制、标签过滤、设备白名单、下载/删除/转码权限控制。
 - **统计与观测**：控制台总览、播放统计（趋势/排行/保留天数清理）、活跃播放会话、设备管理、操作活动审计、在线实时日志。
 - **安全运维**：网盘断连防误删保护、9 项内置可调度的计划任务、独立 API 密钥管理、[从 Emby 一键迁移](docs/emby-migration.md) 以及 [完整备份与恢复](docs/backup-and-restore.md)。
+
+---
+
+## 常见问题与避坑指南
+
+下面是实际部署与联动扩展过程中最容易踩到的坑，建议配置前先核对：
+
+### 1. Posterizarr 海报联动
+- **Docker 下 `AssetPath` 必须保持 `/assets`**：Posterizarr 容器后端的 `/api/provider/v1/asset/...` 接口和 `/poster_assets/` 静态路径默认只读取 `/assets`；如果把 `AssetPath` 改成 `/config/emby-assets` 等自定义目录，虽然脚本自身可能仍会直传海报，但 Linlang 的在线取图与 WebSocket 实时同步会持续 `404` 或拿到前端 HTML（日志报错 `Asset response is not an image`）。请保持 `AssetPath=/assets`、`ManualAssetPath=/manualassets`、`BackupPath=/assetsbackup` 并与容器挂载一致。
+- **避免外部工具推送单集触发刷爆队列**：Linlang 默认只按电影/剧集/季派发制图请求（不逐集刷队列）；如果你同时使用外部追更/整理工具，建议关闭其向 Posterizarr 推送单集 `Import` 触发，避免数百上千条剧集单集任务堵住队列、导致新电影迟迟不出图。若手动清理了 Posterizarr `/config/watcher/` 中的积压文件，记得**重启一次 Posterizarr 容器**，否则其启动脚本仍会按内存里的旧文件列表逐条空跑。
+- **目录里自带本地 `poster.jpg` 的老片不会自动被替换**：初次刮削默认优先保留媒体目录中的本地侧车图片，且 Posterizarr 默认关闭 `UploadExistingAssets`。如需让这些条目换用 Posterizarr 成品图，确认目标媒体库的 **「图像获取器」** 已勾选 `Posterizarr` 并排在首位后，在 Linlang 对对应条目执行 **「刷新元数据 → 替换现有图像」** 即可（或按需在 Posterizarr 临时开启 `UploadExistingAssets`）。
+- **BasicAuth 与地址填写**：Posterizarr 侧 Emby URL 填写 `http://<Linlang主机>:8096/emby` 并使用 Linlang **「系统 → API 密钥」** 新建的专用密钥；即使 Posterizarr 开启了 WebUI BasicAuth，只要在 Linlang 填写 Posterizarr API Key 且 `AssetPath` 指向 `/assets`，仍可正常通过 API Key 认证拉图。
+
+### 2. CloudDrive2 与网盘媒体库
+- **开启 CloudDrive2 变更推送后，关闭媒体库本地「实时监控」**：CloudDrive2 扩展会通过 gRPC 直接推送网盘新增/移动/删除事件并精准增量入库；请勿同时对 FUSE 挂载的网盘目录开启本地实时监控或高频全库扫描，以免反复遍历网盘触发风控。
+- **挂载网盘目录务必加 `:ro,rslave`**：例如 `/path/to/CloudNAS:/CloudNAS:ro,rslave`，避免宿主机网盘重新挂载后容器内看到空目录或陈旧挂载。
+- **合理控制探测并发**：对网盘文件或 `.strm` 开启媒体信息提取时，建议按需调低探测并发与远程探测间隔，避免首次批量入库时瞬时并发过高。
+
+### 3. 302 直链与反向代理
+- **反代必须透传客户端真实 IP 和 WebSocket**：通过 Lucky / Nginx / Caddy 反代时请透传 `X-Forwarded-For` / `X-Real-IP` 及 `Upgrade` / `Connection`，否则「仅外网走 302」会误判内外网，管理端实时日志和扫描进度也会异常断开。
+- **保护 NAS 上行带宽**：如果外网希望严格走 302、绝不偷偷回落到 NAS 流量，请关闭 **「允许回退到本机直出」**；302 解析网关只需监听内网地址供 Linlang 调用，无需直接暴露公网或在前面再套一层媒体反代。
+
+### 4. 数据库与日常更新
+- **更新切勿执行 `docker compose down -v`**：`-v` 会删除数据库与 `/data` 持久化卷；平滑升级只需 `docker compose pull && docker compose up -d`。
+- **升级数据库大版本前先做完整备份**：PostgreSQL 数据卷不跨主版本兼容，升级镜像前请先在 **「系统 → 备份与恢复」** 导出完整归档留底。
 
 ---
 
