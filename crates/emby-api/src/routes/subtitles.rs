@@ -409,9 +409,19 @@ async fn extract_embedded_subtitle_to_cache(
     index: i32,
     requested_format: &str,
 ) -> AppResult<std::path::PathBuf> {
+    if !state.runtime_config.read().await.enable_subtitle_extraction {
+        return Err(AppError::NotFound(
+            "On-the-fly embedded subtitle extraction is disabled".into(),
+        ));
+    }
     let (extension, encoder, muxer) = subtitle_output_format(requested_format)?;
     let input = resolve_play_path(row)
         .ok_or_else(|| AppError::NotFound(format!("Item {} has no file path", row.id)))?;
+    if emby_media::strm::MediaSource::from_resolved_strm_target(input.clone()).is_remote() {
+        return Err(AppError::NotFound(
+            "Embedded subtitle extraction is not supported for remote media streams".into(),
+        ));
+    }
     let dir = state
         .config
         .cache_dir
@@ -544,8 +554,23 @@ async fn extract_attachment_to_cache(
     index: i32,
     filename: &str,
 ) -> AppResult<std::path::PathBuf> {
+    if !state
+        .runtime_config
+        .read()
+        .await
+        .enable_on_the_fly_attachment_extraction
+    {
+        return Err(AppError::NotFound(
+            "On-the-fly attachment extraction is disabled".into(),
+        ));
+    }
     let input = resolve_play_path(row)
         .ok_or_else(|| AppError::NotFound(format!("Item {} has no file path", row.id)))?;
+    if emby_media::strm::MediaSource::from_resolved_strm_target(input.clone()).is_remote() {
+        return Err(AppError::NotFound(
+            "Attachment extraction is not supported for remote media streams".into(),
+        ));
+    }
     let dir = state
         .config
         .cache_dir
@@ -1684,5 +1709,132 @@ mod tests {
             "CR-separated cue inside window must be rebased: {text:?}"
         );
         assert!(text.contains("kept"));
+    }
+
+    fn test_api_state_for_subtitles(cache_dir: std::path::PathBuf) -> ApiState {
+        let config = emby_core::config::AppConfig {
+            database_url: "postgres://localhost/unused".into(),
+            database_max_connections: 1,
+            redis_url: None,
+            redis_key_prefix: "test".into(),
+            server_host: "127.0.0.1".into(),
+            server_port: 0,
+            ffmpeg_path: std::path::PathBuf::from("/nonexistent/ffmpeg"),
+            ffprobe_path: std::path::PathBuf::from("/nonexistent/ffprobe"),
+            transcode_dir: cache_dir.join("transcodes"),
+            cache_dir,
+            config_dir: std::env::temp_dir(),
+            data_dir: std::env::temp_dir(),
+            server_id: "subtitle-gate-test".into(),
+            web_dir: None,
+        };
+        let pool = emby_db::PgPool::connect_lazy(&config.database_url).unwrap();
+        let transcode = emby_media::transcode::TranscodeManager::new(
+            config.ffmpeg_path.clone(),
+            config.transcode_dir.clone(),
+        );
+        let (tx, _rx) = tokio::sync::mpsc::channel(1);
+        let (app, _, _) = emby_core::state::AppState::new(pool, config, tx, None);
+        ApiState::new(app, std::sync::Arc::new(transcode))
+    }
+
+    fn test_media_row(path: &str, strm_target: Option<&str>) -> emby_db::models::MediaItemRow {
+        let now = chrono::Utc::now();
+        emby_db::models::MediaItemRow {
+            id: 42,
+            entity_id: 42,
+            presentation_id: 42,
+            guid: None,
+            etag: None,
+            name: "Test".into(),
+            original_title: None,
+            sort_name: None,
+            r#type: "Movie".into(),
+            parent_id: None,
+            series_id: None,
+            season_id: None,
+            index_number: None,
+            parent_index_number: None,
+            production_year: None,
+            community_rating: None,
+            official_rating: None,
+            date_created: now,
+            date_modified: Some(now),
+            premiere_date: None,
+            end_date: None,
+            run_time_ticks: None,
+            is_folder: false,
+            path: Some(path.into()),
+            library_id: 1,
+            overview: None,
+            tagline: None,
+            video_codec: None,
+            audio_codec: None,
+            width: None,
+            height: None,
+            average_frame_rate: None,
+            container: Some("mkv".into()),
+            size: Some(1024),
+            media_source_run_time_ticks: None,
+            media_sources: json!([]),
+            media_streams: json!([]),
+            provider_ids: json!({}),
+            image_tags: json!({}),
+            backdrop_image_tags: json!([]),
+            people: json!([]),
+            genres: json!([]),
+            studios: json!([]),
+            tags: json!([]),
+            chapters: json!([]),
+            external_urls: json!([]),
+            remote_trailers: json!([]),
+            locked_fields: json!([]),
+            extra_data: json!({}),
+            is_locked: false,
+            tmdb_collection_id: None,
+            tmdb_collection_name: None,
+            strm_target: strm_target.map(str::to_owned),
+            intro_start_ticks: None,
+            intro_end_ticks: None,
+            credits_start_ticks: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn embedded_subtitle_and_attachment_extraction_default_off_and_block_remote_strm() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_api_state_for_subtitles(dir.path().to_path_buf());
+        let local_row = test_media_row("/media/local.mkv", None);
+        let remote_row =
+            test_media_row("/media/remote.strm", Some("https://cdn.example/movie.mkv"));
+
+        // 1. Default off blocks even local embedded extraction without touching cache/ffmpeg.
+        assert!(matches!(
+            extract_embedded_subtitle_to_cache(&state, &local_row, 2, "srt").await,
+            Err(AppError::NotFound(msg)) if msg.contains("disabled")
+        ));
+        assert!(matches!(
+            extract_attachment_to_cache(&state, &local_row, 3, "font.ttf").await,
+            Err(AppError::NotFound(msg)) if msg.contains("disabled")
+        ));
+        assert!(!dir.path().join("subtitles").exists());
+        assert!(!dir.path().join("attachments").exists());
+
+        // 2. Even when globally enabled for local disks, remote STRM URLs remain isolated.
+        {
+            let mut rt = state.runtime_config.write().await;
+            rt.enable_subtitle_extraction = true;
+            rt.enable_on_the_fly_attachment_extraction = true;
+        }
+        assert!(matches!(
+            extract_embedded_subtitle_to_cache(&state, &remote_row, 2, "srt").await,
+            Err(AppError::NotFound(msg)) if msg.contains("remote")
+        ));
+        assert!(matches!(
+            extract_attachment_to_cache(&state, &remote_row, 3, "font.ttf").await,
+            Err(AppError::NotFound(msg)) if msg.contains("remote")
+        ));
+        assert!(!dir.path().join("subtitles").exists());
+        assert!(!dir.path().join("attachments").exists());
     }
 }

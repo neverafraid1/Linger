@@ -1023,6 +1023,14 @@ async fn get_configuration(
         "DatabaseMaxConnectionsEnvOverride": database_max_connections_env_override().is_some(),
         "HardwareAcceleration": resolved_hardware_acceleration_setting(&db_settings),
         "EnableHardwareEncoding": resolved_hardware_acceleration_setting(&db_settings) != "none",
+        "EnableSubtitleExtraction": bool_setting(
+            "configuration_section_Encoding_EnableSubtitleExtraction",
+            false,
+        ),
+        "EnableOnTheFlyAttachmentExtraction": bool_setting(
+            "configuration_section_Encoding_EnableOnTheFlyAttachmentExtraction",
+            false,
+        ),
         "EnableLanDiscovery": bool_setting("discovery_enabled", true),
         "LanDiscoveryAdvertiseUrl": str_setting("discovery_advertise_url", ""),
         "ScanDeleteProtectMinItems": num_setting(
@@ -1304,6 +1312,26 @@ async fn update_configuration(
             None
         };
 
+    let subtitle_extraction_update = body
+        .get("EnableSubtitleExtraction")
+        .and_then(Value::as_bool);
+    if let Some(enabled) = subtitle_extraction_update {
+        db_updates.push((
+            "configuration_section_Encoding_EnableSubtitleExtraction",
+            Some(if enabled { "true" } else { "false" }.to_string()),
+        ));
+    }
+
+    let attachment_extraction_update = body
+        .get("EnableOnTheFlyAttachmentExtraction")
+        .and_then(Value::as_bool);
+    if let Some(enabled) = attachment_extraction_update {
+        db_updates.push((
+            "configuration_section_Encoding_EnableOnTheFlyAttachmentExtraction",
+            Some(if enabled { "true" } else { "false" }.to_string()),
+        ));
+    }
+
     let discovery_enabled_update = body.get("EnableLanDiscovery").and_then(Value::as_bool);
     if let Some(enabled) = discovery_enabled_update {
         db_updates.push((
@@ -1479,6 +1507,12 @@ async fn update_configuration(
         if let Some(v) = hardware_acceleration_update {
             rt.hardware_acceleration = v.to_string();
         }
+        if let Some(v) = subtitle_extraction_update {
+            rt.enable_subtitle_extraction = v;
+        }
+        if let Some(v) = attachment_extraction_update {
+            rt.enable_on_the_fly_attachment_extraction = v;
+        }
         if let Some(v) = discovery_enabled_update {
             rt.discovery_enabled = v;
         }
@@ -1555,8 +1589,8 @@ fn config_section_defaults(key: &str) -> Option<Value> {
             "ThrottlingMethod": "ByStreamBufferSize",
             "H264Crf": 23,
             "EnableHardwareEncoding": false,
-            "EnableSubtitleExtraction": true,
-            "EnableOnTheFlyAttachmentExtraction": true,
+            "EnableSubtitleExtraction": false,
+            "EnableOnTheFlyAttachmentExtraction": false,
             "CodecConfigurations": [],
             "HardwareAccelerationMode": 1,
             "EnableHardwareToneMapping": false,
@@ -1647,6 +1681,8 @@ async fn update_config_section(
 
     let mut updates = Vec::new();
     let mut hardware_encoding_toggle: Option<bool> = None;
+    let mut subtitle_extraction_toggle: Option<bool> = None;
+    let mut attachment_extraction_toggle: Option<bool> = None;
     for (field, value) in body {
         let Some(default) = default_fields.get(field) else {
             continue;
@@ -1656,11 +1692,19 @@ async fn update_config_section(
                 "Invalid value for configuration field {field}"
             )));
         }
-        if key == "Encoding"
-            && field == "EnableHardwareEncoding"
-            && let Some(enabled) = value.as_bool()
-        {
-            hardware_encoding_toggle = Some(enabled);
+        if key == "Encoding" {
+            match (field.as_str(), value.as_bool()) {
+                ("EnableHardwareEncoding", Some(enabled)) => {
+                    hardware_encoding_toggle = Some(enabled);
+                }
+                ("EnableSubtitleExtraction", Some(enabled)) => {
+                    subtitle_extraction_toggle = Some(enabled);
+                }
+                ("EnableOnTheFlyAttachmentExtraction", Some(enabled)) => {
+                    attachment_extraction_toggle = Some(enabled);
+                }
+                _ => {}
+            }
         }
         let encoded = serde_json::to_string(value)
             .map_err(|error| AppError::InternalError(error.to_string()))?;
@@ -1696,8 +1740,22 @@ async fn update_config_section(
         .map(|(setting_key, encoded)| (setting_key.as_str(), Some(encoded.as_str())))
         .collect();
     emby_db::repo::settings::apply_batch(&state.db, &refs).await?;
+    if effective_hw_preference.is_some()
+        || subtitle_extraction_toggle.is_some()
+        || attachment_extraction_toggle.is_some()
+    {
+        let mut rt = state.runtime_config.write().await;
+        if let Some(ref preference) = effective_hw_preference {
+            rt.hardware_acceleration = preference.clone();
+        }
+        if let Some(enabled) = subtitle_extraction_toggle {
+            rt.enable_subtitle_extraction = enabled;
+        }
+        if let Some(enabled) = attachment_extraction_toggle {
+            rt.enable_on_the_fly_attachment_extraction = enabled;
+        }
+    }
     if let Some(ref preference) = effective_hw_preference {
-        state.runtime_config.write().await.hardware_acceleration = preference.clone();
         apply_hardware_acceleration(&state, preference).await;
     }
     Ok(StatusCode::NO_CONTENT)

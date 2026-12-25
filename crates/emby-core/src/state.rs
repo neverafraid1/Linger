@@ -207,6 +207,10 @@ pub struct RuntimeConfig {
     pub http_proxy: Option<String>,
     /// 硬件转码偏好: none / auto / vaapi / qsv / nvenc
     pub hardware_acceleration: String,
+    /// 允许服务端实时提取本地视频内嵌字幕（默认关闭，保护网盘挂载与降低 I/O）
+    pub enable_subtitle_extraction: bool,
+    /// 允许服务端实时提取本地视频内嵌字体等附件（默认关闭）
+    pub enable_on_the_fly_attachment_extraction: bool,
     /// 是否启用局域网 UDP 7359 自动发现
     pub discovery_enabled: bool,
     /// 局域网自动发现通告地址（留空时按路由表自动推导本机局域网 IP + 端口）
@@ -244,6 +248,8 @@ impl Default for RuntimeConfig {
             metadata_country_code: None,
             http_proxy: None,
             hardware_acceleration: "none".to_string(),
+            enable_subtitle_extraction: false,
+            enable_on_the_fly_attachment_extraction: false,
             discovery_enabled: true,
             discovery_advertise_url: None,
             scan_delete_protect_min_items: DEFAULT_SCAN_DELETE_PROTECT_MIN_ITEMS,

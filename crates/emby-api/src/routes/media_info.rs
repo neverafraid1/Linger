@@ -470,6 +470,7 @@ async fn build_playback_info_inner(
         }
     }
 
+    let enable_subtitle_extraction = state.runtime_config.read().await.enable_subtitle_extraction;
     for source in &mut media_sources {
         let source_item_id = source.item_id.clone().unwrap_or_else(|| id.to_string());
         source.item_id.get_or_insert_with(|| source_item_id.clone());
@@ -477,6 +478,11 @@ async fn build_playback_info_inner(
             .id
             .get_or_insert_with(|| format!("mediasource_{source_item_id}"))
             .clone();
+        let is_remote_source = source.is_remote
+            || source.path.as_deref().is_some_and(|path| {
+                emby_media::strm::MediaSource::from_resolved_strm_target(path).is_remote()
+            });
+        let allow_embedded_extraction = enable_subtitle_extraction && !is_remote_source;
         source.default_audio_stream_index =
             resolve_audio_stream_index(source, q.audio_stream_index);
         if q.subtitle_stream_index.is_some_and(|index| {
@@ -491,7 +497,13 @@ async fn build_playback_info_inner(
             if stream.stream_type != Some(emby_dto::enums::MediaStreamType::Subtitle) {
                 continue;
             }
-            configure_subtitle_delivery(stream, &source_item_id, &source_id, &auth.token);
+            configure_subtitle_delivery(
+                stream,
+                &source_item_id,
+                &source_id,
+                &auth.token,
+                allow_embedded_extraction,
+            );
         }
         let exceeds_max_bitrate = q
             .max_streaming_bitrate
@@ -565,10 +577,20 @@ fn configure_subtitle_delivery(
     item_id: &str,
     source_id: &str,
     token: &str,
+    allow_embedded_extraction: bool,
 ) {
     use emby_dto::enums::SubtitleDeliveryMethod;
 
     if stream.is_external_url == Some(true) && stream.delivery_url.is_some() {
+        return;
+    }
+    let has_external_path =
+        stream.is_external || stream.path.as_deref().is_some_and(|path| !path.is_empty());
+    if !has_external_path && !allow_embedded_extraction {
+        stream.supports_external_stream = false;
+        stream.delivery_url = None;
+        stream.is_external_url = Some(false);
+        stream.delivery_method = Some(SubtitleDeliveryMethod::Embed);
         return;
     }
     let Some(extension) = emby_media::subtitle::delivery_extension(
@@ -1189,13 +1211,48 @@ mod tests {
                 supports_external_stream: true,
                 ..Default::default()
             };
-            configure_subtitle_delivery(&mut stream, "1", "source", "");
+            configure_subtitle_delivery(&mut stream, "1", "source", "", true);
             assert_eq!(stream.supports_external_stream, expected.is_some());
             assert_eq!(
                 stream.delivery_url,
                 expected.map(|ext| format!("/Videos/1/source/Subtitles/0/0/Stream.{ext}"))
             );
         }
+    }
+
+    #[test]
+    fn playback_info_suppresses_embedded_delivery_url_when_extraction_disabled() {
+        let mut embedded = MediaStream {
+            codec: Some("subrip".into()),
+            is_external: false,
+            supports_external_stream: true,
+            ..Default::default()
+        };
+        configure_subtitle_delivery(&mut embedded, "1", "source", "tok", false);
+        assert!(!embedded.supports_external_stream);
+        assert_eq!(embedded.delivery_url, None);
+        assert_eq!(
+            embedded.delivery_method,
+            Some(emby_dto::enums::SubtitleDeliveryMethod::Embed)
+        );
+
+        let mut external = MediaStream {
+            codec: Some("ass".into()),
+            path: Some("/media/movie.zh.ass".into()),
+            is_external: true,
+            supports_external_stream: false,
+            ..Default::default()
+        };
+        configure_subtitle_delivery(&mut external, "1", "source", "tok", false);
+        assert!(external.supports_external_stream);
+        assert_eq!(
+            external.delivery_url.as_deref(),
+            Some("/Videos/1/source/Subtitles/0/0/Stream.ass?api_key=tok")
+        );
+        assert_eq!(
+            external.delivery_method,
+            Some(emby_dto::enums::SubtitleDeliveryMethod::External)
+        );
     }
 
     #[test]

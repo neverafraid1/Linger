@@ -51,7 +51,8 @@ type NumericSettingKey =
 
 type SettingsDraft = Partial<Pick<ServerConfiguration,
   | NumericSettingKey | 'ServerName' | 'LogLevel' | 'PreferredMetadataLanguage' | 'MetadataCountryCode'
-  | 'DatabaseMaxConnections' | 'HardwareAcceleration' | 'EnableLanDiscovery' | 'LanDiscoveryAdvertiseUrl'
+  | 'DatabaseMaxConnections' | 'HardwareAcceleration' | 'EnableSubtitleExtraction' | 'EnableOnTheFlyAttachmentExtraction'
+  | 'EnableLanDiscovery' | 'LanDiscoveryAdvertiseUrl'
   | 'OpenSubtitlesUsername' | 'HttpProxy'
 >>
 
@@ -511,34 +512,51 @@ export default function ServerSettingsPage() {
 
           {section === 'transcode' && (
             <SectionCard title="转码" icon={<Cpu className="h-4 w-4" />}>
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-                <Field label="硬件加速" hint="需映射宿主机设备（如 /dev/dri）">
-                  <Select
-                    value={hwValue}
-                    onValueChange={value => update('HardwareAcceleration', value)}
-                    options={[
-                      { value: 'none', label: '关闭（软件编码）' },
-                      { value: 'auto', label: '自动检测' },
-                      { value: 'vaapi', label: 'VAAPI（Intel / AMD）' },
-                      { value: 'qsv', label: 'Intel QSV' },
-                      { value: 'nvenc', label: 'NVIDIA NVENC' },
-                    ]}
-                  />
-                </Field>
-                <Field
-                  label="并发转码限制"
-                  hint="已统一收纳至「高级设置」中的并发控制面板（默认 5 路，支持 1–256）"
-                >
-                  <Button
-                    type="button"
-                    variant="secondary"
-                    size="sm"
-                    onClick={() => setSection('advanced')}
+              <div className="space-y-5">
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                  <Field label="硬件加速" hint="需映射宿主机设备（如 /dev/dri）">
+                    <Select
+                      value={hwValue}
+                      onValueChange={value => update('HardwareAcceleration', value)}
+                      options={[
+                        { value: 'none', label: '关闭（软件编码）' },
+                        { value: 'auto', label: '自动检测' },
+                        { value: 'vaapi', label: 'VAAPI（Intel / AMD）' },
+                        { value: 'qsv', label: 'Intel QSV' },
+                        { value: 'nvenc', label: 'NVIDIA NVENC' },
+                      ]}
+                    />
+                  </Field>
+                  <Field
+                    label="并发转码限制"
+                    hint="已统一收纳至「高级设置」中的并发控制面板（默认 5 路，支持 1–256）"
                   >
-                    <Gauge className="h-3.5 w-3.5" />
-                    前往高级设置（当前 {merged.MaxConcurrentTranscodes ?? 5} 路）
-                  </Button>
-                </Field>
+                    <Button
+                      type="button"
+                      variant="secondary"
+                      size="sm"
+                      onClick={() => setSection('advanced')}
+                    >
+                      <Gauge className="h-3.5 w-3.5" />
+                      前往高级设置（当前 {merged.MaxConcurrentTranscodes ?? 5} 路）
+                    </Button>
+                  </Field>
+                </div>
+
+                <div className="border-t border-[var(--border)] pt-4 space-y-3">
+                  <SwitchRow
+                    label="允许服务端实时提取内嵌字幕"
+                    hint="默认关闭。第三方原生播放器直连播放可自行读取内嵌字幕，无需开启；仅在浏览器播放或转码本地硬盘视频时按需开启。网盘挂载建议保持关闭，远程 .strm 始终禁用服务端抽取（外挂字幕不受影响）。"
+                    checked={Boolean(merged.EnableSubtitleExtraction)}
+                    onCheckedChange={value => update('EnableSubtitleExtraction', value)}
+                  />
+                  <SwitchRow
+                    label="允许服务端实时提取内嵌字体附件"
+                    hint="默认关闭。用于按需抽取本地 MKV 内嵌字体；使用网盘挂载时建议保持关闭，远程 .strm 始终禁用。"
+                    checked={Boolean(merged.EnableOnTheFlyAttachmentExtraction)}
+                    onCheckedChange={value => update('EnableOnTheFlyAttachmentExtraction', value)}
+                  />
+                </div>
               </div>
             </SectionCard>
           )}

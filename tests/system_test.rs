@@ -225,6 +225,66 @@ async fn test_module11_system_branding_display_environment_middleware_and_ws_con
         cfg_after_enc["HardwareAcceleration"], "vaapi",
         "Saving Encoding section with EnableHardwareEncoding=true must preserve specific HW accel backend 'vaapi'"
     );
+    assert_eq!(cfg_after_enc["EnableSubtitleExtraction"], false);
+    assert_eq!(cfg_after_enc["EnableOnTheFlyAttachmentExtraction"], false);
+
+    let enc_default: Value = app
+        .get("/System/Configuration/Encoding")
+        .header("X-Emby-Token", &admin_token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(enc_default["EnableSubtitleExtraction"], false);
+    assert_eq!(enc_default["EnableOnTheFlyAttachmentExtraction"], false);
+
+    let toggle_on = app
+        .post("/System/Configuration")
+        .header("X-Emby-Token", &admin_token)
+        .json(&json!({
+            "EnableSubtitleExtraction": true,
+            "EnableOnTheFlyAttachmentExtraction": true
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(toggle_on.status(), 204);
+    let enc_enabled: Value = app
+        .get("/System/Configuration/Encoding")
+        .header("X-Emby-Token", &admin_token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(enc_enabled["EnableSubtitleExtraction"], true);
+    assert_eq!(enc_enabled["EnableOnTheFlyAttachmentExtraction"], true);
+
+    let toggle_off = app
+        .post("/System/Configuration/Encoding")
+        .header("X-Emby-Token", &admin_token)
+        .json(&json!({
+            "EnableSubtitleExtraction": false,
+            "EnableOnTheFlyAttachmentExtraction": false
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(toggle_off.status(), 204);
+    let cfg_disabled: Value = app
+        .get("/System/Configuration")
+        .header("X-Emby-Token", &admin_token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(cfg_disabled["EnableSubtitleExtraction"], false);
+    assert_eq!(cfg_disabled["EnableOnTheFlyAttachmentExtraction"], false);
 
     // Bug #10: DisplayPreferences client="Emby" vs "emby" & admin targeting /UserSettings/{other_user_id}
     let dp_post = app

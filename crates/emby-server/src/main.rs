@@ -296,6 +296,12 @@ async fn load_runtime_config(
         rt.http_proxy = Some(v.clone());
     }
     rt.hardware_acceleration = hardware_preference.to_string();
+    rt.enable_subtitle_extraction = settings
+        .get("configuration_section_Encoding_EnableSubtitleExtraction")
+        .is_some_and(|v| v == "true");
+    rt.enable_on_the_fly_attachment_extraction = settings
+        .get("configuration_section_Encoding_EnableOnTheFlyAttachmentExtraction")
+        .is_some_and(|v| v == "true");
     rt.discovery_enabled = settings
         .get("discovery_enabled")
         .map(|v| v == "true")
