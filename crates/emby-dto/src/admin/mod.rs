@@ -12,6 +12,7 @@ pub mod metadata_issues;
 pub mod playback_stats;
 pub mod posterizarr;
 pub mod scrobble;
+pub mod virtual_libraries;
 pub mod webhooks_and_metadata;
 
 pub use backups::*;
@@ -23,6 +24,7 @@ pub use metadata_issues::*;
 pub use playback_stats::*;
 pub use posterizarr::*;
 pub use scrobble::*;
+pub use virtual_libraries::*;
 pub use webhooks_and_metadata::*;
 
 fn default_true() -> bool {
@@ -153,6 +155,15 @@ fn export_bindings() -> Result<(), Box<dyn std::error::Error>> {
         MetadataRetryResult,
         MetadataProviderSettings,
         UpdateMetadataProviderSettingsPayload,
+        VirtualLibraryConfigDto,
+        VirtualLibraryDto,
+        VirtualLibraryListResponse,
+        UpsertVirtualLibraryRequest,
+        VirtualLibraryPreviewRequest,
+        VirtualLibraryPreviewItem,
+        VirtualLibraryPreviewResponse,
+        VirtualLibraryTemplateDto,
+        VirtualLibraryTemplatesResponse,
     );
 
     let mut modules = Vec::new();

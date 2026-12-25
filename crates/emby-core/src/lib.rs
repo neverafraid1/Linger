@@ -13,6 +13,7 @@ pub mod posterizarr;
 pub mod redaction;
 pub mod scrobble;
 pub mod state;
+pub mod virtual_library;
 pub mod webhook;
 
 /// Version embedded by the Docker release build. Local developer images use

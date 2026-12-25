@@ -43,6 +43,7 @@ pub async fn extract_video_preview_thumbnails(state: &AppState, task_key: &str) 
     let libraries = libraries::get_all(&state.db)
         .await?
         .into_iter()
+        .filter(|library| !library.is_virtual())
         .filter_map(|library| preview_mode(&library.options).map(|mode| (library.id, mode)))
         .collect::<Vec<_>>();
     if libraries.is_empty() {
@@ -174,6 +175,9 @@ pub async fn extract_new_video_previews(
     let Some(library) = libraries::get_by_id(&state.db, library_id).await? else {
         return Ok(());
     };
+    if library.is_virtual() {
+        return Ok(());
+    }
     let options = &library.options;
     if !library_option_bool(options, "ExtractChapterImagesDuringLibraryScan", false) {
         return Ok(());

@@ -283,6 +283,83 @@ interface InitialSetupStatus {
   NeedsInitialAdmin: boolean
 }
 
+export type VirtualLibraryMode = 'rules' | 'taste_recommend'
+export type VirtualResolutionFilter = 'any' | '4k' | 'hd'
+export type VirtualHdrFilter = 'any' | 'hdr' | 'dolby_vision' | 'hdr10'
+export type VirtualWatchedFilter = 'any' | 'unplayed' | 'played' | 'favorite'
+export type VirtualRandomPickEvery = 'none' | 'day' | 'week'
+
+export interface VirtualLibraryConfig {
+  Mode: VirtualLibraryMode
+  SourceLibraryIds: string[]
+  Genres: string[]
+  ExcludeGenres: string[]
+  Tags: string[]
+  ExcludeTags: string[]
+  MinYear?: number | null
+  MaxYear?: number | null
+  MinCommunityRating?: number | null
+  MaxCommunityRating?: number | null
+  MinRuntimeMinutes?: number | null
+  MaxRuntimeMinutes?: number | null
+  ProductionLocations: string[]
+  Studios: string[]
+  Resolution: VirtualResolutionFilter
+  HdrMode: VirtualHdrFilter
+  AddedWithinDays?: number | null
+  WatchedFilter: VirtualWatchedFilter
+  TasteSeedDays: number
+  DefaultSortBy: string
+  DefaultSortOrder: string
+  RandomPickEvery: VirtualRandomPickEvery
+  MaxItems?: number | null
+  PinnedItemIds: string[]
+}
+
+export interface VirtualLibrary {
+  Id: string
+  Name: string
+  CollectionType: string
+  PrimaryImageTag?: string | null
+  CreatedAt: string
+  Config: VirtualLibraryConfig
+}
+
+export interface UpsertVirtualLibraryRequest {
+  Name: string
+  CollectionType: string
+  Config: VirtualLibraryConfig
+}
+
+export interface VirtualLibraryPreviewRequest {
+  CollectionType: string
+  Config: VirtualLibraryConfig
+  Limit?: number | null
+}
+
+export interface VirtualLibraryPreviewItem {
+  Id: string
+  Name: string
+  Type: string
+  ProductionYear?: number | null
+  CommunityRating?: number | null
+  RunTimeMinutes?: number | null
+  PrimaryImageTag?: string | null
+}
+
+export interface VirtualLibraryPreviewResponse {
+  TotalRecordCount: number
+  Items: VirtualLibraryPreviewItem[]
+}
+
+export interface VirtualLibraryTemplate {
+  Id: string
+  Name: string
+  Description: string
+  CollectionType: string
+  Config: VirtualLibraryConfig
+}
+
 export interface Library {
   Id: string
   Guid?: string
@@ -293,6 +370,8 @@ export interface Library {
   PrimaryImageItemId?: string | null
   PrimaryImageTag?: string | null
   LibraryOptions?: LibraryOptions
+  IsVirtual?: boolean
+  VirtualLibraryConfig?: VirtualLibraryConfig
 }
 
 interface LibraryDisplayPreferences {
@@ -1003,6 +1082,23 @@ export const api = {
     const query = params.size > 0 ? `?${params.toString()}` : ''
     return request('POST', `/Library/Refresh${query}`)
   },
+
+  // 虚拟媒体库
+  getVirtualLibraries: noBody<{ Items: VirtualLibrary[] }>('GET', '/Linlang/VirtualLibraries'),
+
+  getVirtualLibraryTemplates: noBody<{ Items: VirtualLibraryTemplate[] }>('GET', '/Linlang/VirtualLibraries/Templates'),
+
+  createVirtualLibrary: postBody<UpsertVirtualLibraryRequest, VirtualLibrary>('/Linlang/VirtualLibraries'),
+
+  async updateVirtualLibrary(id: string, payload: UpsertVirtualLibraryRequest): Promise<VirtualLibrary> {
+    return request('PUT', `/Linlang/VirtualLibraries/${encodeURIComponent(id)}`, payload)
+  },
+
+  async deleteVirtualLibrary(id: string): Promise<void> {
+    return request('DELETE', `/Linlang/VirtualLibraries/${encodeURIComponent(id)}`)
+  },
+
+  previewVirtualLibrary: postBody<VirtualLibraryPreviewRequest, VirtualLibraryPreviewResponse>('/Linlang/VirtualLibraries/Preview'),
 
   async getItemImages(id: string): Promise<Array<{ ImageType: string; ImageIndex?: number; Width?: number; Height?: number }>> {
     return request('GET', `/Items/${id}/Images`)

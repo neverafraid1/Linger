@@ -447,6 +447,9 @@ pub(super) async fn upsert_imported_library(
     let libraries = emby_db::repo::libraries::get_all(&state.db).await?;
     let path_value = json!(paths);
     let existing = libraries.iter().find(|library| {
+        if library.is_virtual() {
+            return false;
+        }
         let marker = library.options.get("LinlangEmbyImport");
         let marker_matches = marker
             .and_then(|value| value.get("ServerId"))
@@ -542,6 +545,9 @@ pub(super) async fn imported_library_id_map(
 ) -> AppResult<HashMap<String, i64>> {
     let mut result = HashMap::new();
     for library in emby_db::repo::libraries::get_all(&state.db).await? {
+        if library.is_virtual() {
+            continue;
+        }
         let Some(marker) = library.options.get("LinlangEmbyImport") else {
             continue;
         };

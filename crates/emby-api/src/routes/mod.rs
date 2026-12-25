@@ -34,6 +34,7 @@ pub mod taxonomy;
 pub mod users;
 pub mod videos;
 pub mod views;
+pub mod virtual_libraries;
 pub mod websocket;
 
 /// Preserve existing fields and normalize any non-object value to an empty map.

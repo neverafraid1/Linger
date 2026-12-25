@@ -14,6 +14,8 @@ import {
   Plus,
   RefreshCw,
   Settings2,
+  SlidersHorizontal,
+  Sparkles,
   Trash2,
   Tv,
   X,
@@ -29,6 +31,7 @@ import {
   type LibraryOptions,
 } from '../types/library'
 import LibraryOptionsEditor from '../components/LibraryOptionsEditor'
+import VirtualLibraryModal from '../components/VirtualLibraryModal'
 import SafeImage from '../components/SafeImage'
 import { useFeedback } from '../components/Feedback'
 import { Button, DeleteIconButton } from '../components/ui/button'
@@ -46,6 +49,7 @@ import { AlertBanner, Badge, Card, EmptyState, LoadingState, PageHeader, Section
 import { deleteCachedView, getCachedView, invalidateViewCache, setCachedView } from '../lib/viewCache'
 import { cn } from '../lib/utils'
 import { applyLibraryPathChange, libraryFolderState, type LibraryPathChange } from './librariesPathLogic'
+import { formatVirtualLibrarySummary, virtualCollectionTypeLabel } from './virtualLibraryLogic'
 
 const LIBRARIES_CACHE_KEY = 'page:libraries'
 const IMPORT_JOBS_CACHE_KEY = 'page:libraries:jobs'
@@ -675,6 +679,10 @@ type LibraryEditor =
   | { kind: 'folders'; id: string }
   | { kind: 'options'; id: string; original?: LibraryOptions; draft: LibraryOptions }
 
+type VirtualLibraryModalState =
+  | { mode: 'create' }
+  | { mode: 'edit'; library: Library }
+
 function libraryOptionsDraft(library: Library): LibraryOptions {
   return {
     ...DEFAULT_LIBRARY_OPTIONS,
@@ -707,8 +715,14 @@ export default function LibrariesPage() {
   const [scanningLibraryId, setScanningLibraryId] = useState<string | null>(null)
   const navigate = useNavigate()
   const [showCreate, setShowCreate] = useState(false)
+  const [virtualModal, setVirtualModal] = useState<VirtualLibraryModalState | null>(null)
   const [editor, setEditor] = useState<LibraryEditor | null>(null)
   const selectedLibrary = libraries.find(lib => lib.Id === editor?.id)
+  const physicalLibraries = useMemo(() => libraries.filter(lib => !lib.IsVirtual), [libraries])
+  const physicalNameById = useMemo(
+    () => Object.fromEntries(physicalLibraries.map(lib => [lib.Id, lib.Name])),
+    [physicalLibraries],
+  )
   const [savingOptions, setSavingOptions] = useState(false)
   const [error, setError] = useState('')
   const coverInputs = useRef<Record<string, HTMLInputElement | null>>({})
@@ -870,13 +884,16 @@ export default function LibrariesPage() {
   }
 
   function handleDelete(lib: Library) {
+    const isVirtual = Boolean(lib.IsVirtual)
     return confirmDelete({
-      title: `删除媒体库「${lib.Name}」`,
-      description: '仅删除库配置与索引，不会删除磁盘上的媒体文件。',
-      remove: () => api.deleteLibrary(lib.Id),
+      title: isVirtual ? `删除虚拟媒体库「${lib.Name}」` : `删除媒体库「${lib.Name}」`,
+      description: isVirtual
+        ? '仅删除该虚拟媒体库与规则配置，不影响任何物理媒体库与磁盘文件。'
+        : '仅删除库配置与索引，不会删除磁盘上的媒体文件。',
+      remove: () => (isVirtual ? api.deleteVirtualLibrary(lib.Id) : api.deleteLibrary(lib.Id)),
       onSuccess: () => {
         invalidateLibraryRelatedCaches()
-        toast.success('已删除媒体库')
+        toast.success(isVirtual ? '已删除虚拟媒体库' : '已删除媒体库')
         loadLibraries()
       },
     })
@@ -964,6 +981,10 @@ export default function LibrariesPage() {
               <RefreshCw className={cn('h-4 w-4', scanning && 'animate-spin')} />
               扫描全部
             </Button>
+            <Button variant="secondary" onClick={() => setVirtualModal({ mode: 'create' })}>
+              <Sparkles className="h-4 w-4" />
+              新建虚拟库
+            </Button>
             <Button variant="primary" onClick={() => setShowCreate(true)}>
               <Plus className="h-4 w-4" />
               新建媒体库
@@ -1000,11 +1021,23 @@ export default function LibrariesPage() {
         </Card>
       ) : (
         <div className="grid grid-cols-1 gap-3">
-          {libraries.map(lib => (
+          {libraries.map(lib => {
+            const isVirtual = Boolean(lib.IsVirtual)
+            const virtualSummary = isVirtual
+              ? formatVirtualLibrarySummary(lib.VirtualLibraryConfig, physicalNameById)
+              : []
+            return (
             <Card key={lib.Id} className="p-4">
               <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
                 <div className="flex items-center gap-4 min-w-0 flex-1">
-                  <div className="relative h-16 w-28 shrink-0 overflow-hidden rounded-lg border border-line bg-subtle flex items-center justify-center">
+                  <div
+                    className={cn(
+                      'relative h-16 w-28 shrink-0 overflow-hidden rounded-lg border flex items-center justify-center',
+                      isVirtual && !lib.PrimaryImageTag
+                        ? 'border-accent/25 bg-accent-soft/60'
+                        : 'border-line bg-subtle',
+                    )}
+                  >
                     <SafeImage
                       src={
                         lib.PrimaryImageTag
@@ -1014,7 +1047,9 @@ export default function LibrariesPage() {
                       alt={lib.Name}
                       className="h-full w-full object-cover"
                       fallback={
-                        lib.CollectionType === 'tvshows' ? (
+                        isVirtual ? (
+                          <Sparkles className="h-5 w-5 text-accent" />
+                        ) : lib.CollectionType === 'tvshows' ? (
                           <Tv className="h-5 w-5 text-ink-faint" />
                         ) : (
                           <Film className="h-5 w-5 text-ink-faint" />
@@ -1025,19 +1060,46 @@ export default function LibrariesPage() {
                   <div className="min-w-0 flex-1">
                     <div className="flex items-center gap-2 flex-wrap">
                       <span className="text-[15px] font-semibold text-ink truncate">{lib.Name}</span>
-                      <Badge tone="accent">{typeLabel(lib.CollectionType)}</Badge>
-                    </div>
-                    <div className="mt-1.5 flex flex-wrap gap-x-3 gap-y-1">
-                      {lib.Locations?.length ? (
-                        lib.Locations.map(location => (
-                          <span key={location} className="font-mono text-xs text-ink-muted break-all">
-                            {location}
-                          </span>
-                        ))
+                      {isVirtual ? (
+                        <>
+                          <Badge tone="accent">
+                            <Sparkles className="h-3 w-3" />
+                            虚拟库
+                          </Badge>
+                          <Badge tone="neutral">{virtualCollectionTypeLabel(lib.CollectionType)}</Badge>
+                        </>
                       ) : (
-                        <span className="text-xs text-ink-faint">未配置目录</span>
+                        <Badge tone="accent">{typeLabel(lib.CollectionType)}</Badge>
                       )}
                     </div>
+                    {isVirtual ? (
+                      <div className="mt-1.5 flex flex-wrap gap-1.5">
+                        {virtualSummary.length > 0 ? (
+                          virtualSummary.map(tag => (
+                            <span
+                              key={tag}
+                              className="inline-flex items-center rounded-md border border-line bg-subtle/80 px-2 py-0.5 text-[11.5px] text-ink-muted"
+                            >
+                              {tag}
+                            </span>
+                          ))
+                        ) : (
+                          <span className="text-xs text-ink-faint">匹配全部有权限的媒体内容</span>
+                        )}
+                      </div>
+                    ) : (
+                      <div className="mt-1.5 flex flex-wrap gap-x-3 gap-y-1">
+                        {lib.Locations?.length ? (
+                          lib.Locations.map(location => (
+                            <span key={location} className="font-mono text-xs text-ink-muted break-all">
+                              {location}
+                            </span>
+                          ))
+                        ) : (
+                          <span className="text-xs text-ink-faint">未配置目录</span>
+                        )}
+                      </div>
+                    )}
                   </div>
                 </div>
 
@@ -1053,38 +1115,52 @@ export default function LibrariesPage() {
                       e.currentTarget.value = ''
                     }}
                   />
-                  <Button
-                    variant="secondary"
-                    size="sm"
-                    onClick={() => void handleLibraryScan(lib)}
-                    disabled={scanningLibraryId === lib.Id}
-                  >
-                    <RefreshCw className={cn('h-3.5 w-3.5', scanningLibraryId === lib.Id && 'animate-spin')} />
-                    扫描
-                  </Button>
-                  <Button
-                    variant="secondary"
-                    size="sm"
-                    disabled={!hasLoaded || loading || savingOptions}
-                    onClick={() => setEditor({ kind: 'folders', id: lib.Id })}
-                  >
-                    <FolderCog className="h-3.5 w-3.5" />
-                    目录
-                  </Button>
-                  <Button
-                    variant="secondary"
-                    size="sm"
-                    disabled={!hasLoaded || loading || savingOptions}
-                    onClick={() => setEditor({
-                      kind: 'options',
-                      id: lib.Id,
-                      original: lib.LibraryOptions,
-                      draft: libraryOptionsDraft(lib),
-                    })}
-                  >
-                    <Settings2 className="h-3.5 w-3.5" />
-                    设置
-                  </Button>
+                  {isVirtual ? (
+                    <Button
+                      variant="secondary"
+                      size="sm"
+                      disabled={!hasLoaded || loading}
+                      onClick={() => setVirtualModal({ mode: 'edit', library: lib })}
+                    >
+                      <SlidersHorizontal className="h-3.5 w-3.5" />
+                      编辑规则
+                    </Button>
+                  ) : (
+                    <>
+                      <Button
+                        variant="secondary"
+                        size="sm"
+                        onClick={() => void handleLibraryScan(lib)}
+                        disabled={scanningLibraryId === lib.Id}
+                      >
+                        <RefreshCw className={cn('h-3.5 w-3.5', scanningLibraryId === lib.Id && 'animate-spin')} />
+                        扫描
+                      </Button>
+                      <Button
+                        variant="secondary"
+                        size="sm"
+                        disabled={!hasLoaded || loading || savingOptions}
+                        onClick={() => setEditor({ kind: 'folders', id: lib.Id })}
+                      >
+                        <FolderCog className="h-3.5 w-3.5" />
+                        目录
+                      </Button>
+                      <Button
+                        variant="secondary"
+                        size="sm"
+                        disabled={!hasLoaded || loading || savingOptions}
+                        onClick={() => setEditor({
+                          kind: 'options',
+                          id: lib.Id,
+                          original: lib.LibraryOptions,
+                          draft: libraryOptionsDraft(lib),
+                        })}
+                      >
+                        <Settings2 className="h-3.5 w-3.5" />
+                        设置
+                      </Button>
+                    </>
+                  )}
                   <DropdownMenu>
                     <DropdownMenuTrigger asChild>
                       <Button variant="ghost" size="icon-sm" aria-label="更多操作">
@@ -1116,7 +1192,8 @@ export default function LibrariesPage() {
                 </div>
               </div>
             </Card>
-          ))}
+            )
+          })}
         </div>
       )}
 
@@ -1126,6 +1203,19 @@ export default function LibrariesPage() {
           onCreated={() => {
             invalidateLibraryRelatedCaches()
             loadLibraries()
+          }}
+        />
+      )}
+
+      {virtualModal && (
+        <VirtualLibraryModal
+          key={virtualModal.mode === 'edit' ? virtualModal.library.Id : 'create'}
+          library={virtualModal.mode === 'edit' ? virtualModal.library : undefined}
+          physicalLibraries={physicalLibraries}
+          onClose={() => setVirtualModal(null)}
+          onSaved={() => {
+            invalidateLibraryRelatedCaches()
+            void loadLibraries()
           }}
         />
       )}

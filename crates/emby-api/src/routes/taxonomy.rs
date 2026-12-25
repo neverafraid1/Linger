@@ -127,6 +127,48 @@ struct PagedTaxonomyValues {
     total: usize,
 }
 
+struct ResolvedTaxonomyScope {
+    access: crate::routes::access::UserAccessContext,
+    parent_id: Option<i64>,
+    include_types: Option<Vec<String>>,
+    force_empty: bool,
+}
+
+async fn resolve_taxonomy_scope(
+    state: &ApiState,
+    access: crate::routes::access::UserAccessContext,
+    parent_id: Option<i64>,
+    include_types: Option<Vec<String>>,
+) -> AppResult<ResolvedTaxonomyScope> {
+    if let Some((effective_sources, allowed_types)) =
+        crate::routes::virtual_libraries::resolve_virtual_library_effective_sources(
+            state, parent_id, &access,
+        )
+        .await?
+    {
+        let mut effective_access = access;
+        effective_access.visible_library_ids = effective_sources;
+        let merged_types = crate::routes::virtual_libraries::intersect_lowercase_types(
+            include_types,
+            allowed_types,
+        );
+        let force_empty = effective_access.visible_library_ids.is_empty()
+            || merged_types.as_ref().is_some_and(Vec::is_empty);
+        return Ok(ResolvedTaxonomyScope {
+            access: effective_access,
+            parent_id: None,
+            include_types: merged_types,
+            force_empty,
+        });
+    }
+    Ok(ResolvedTaxonomyScope {
+        access,
+        parent_id,
+        include_types,
+        force_empty: false,
+    })
+}
+
 /// Return the small, de-duplicated taxonomy set directly from PostgreSQL.
 /// The previous path transferred every media row and its JSON arrays to Rust
 /// before de-duplicating, which does not scale with a large library.
@@ -145,8 +187,17 @@ async fn taxonomy_values_for_query(
     let parent_id = parse_optional_parent_id(q.parent_id.as_deref())?;
     let policy_user_id = taxonomy_user_id(auth, q.user_id.as_deref())?;
     let access = crate::routes::access::UserAccessContext::load(state, policy_user_id).await?;
+    let resolved = resolve_taxonomy_scope(state, access, parent_id, include_types).await?;
+    if resolved.force_empty {
+        return Ok(Vec::new());
+    }
     let recursive = q.recursive.unwrap_or(true);
-    let scope = catalog_cache_key_fragment(&access, parent_id, recursive, include_types.as_deref());
+    let scope = catalog_cache_key_fragment(
+        &resolved.access,
+        resolved.parent_id,
+        recursive,
+        resolved.include_types.as_deref(),
+    );
     // Genre and studio aggregation expands every matching JSONB metadata
     // array. The resulting set is small, but the query is O(catalogue size),
     // so cache the complete scoped value set before API paging/search is
@@ -162,13 +213,13 @@ async fn taxonomy_values_for_query(
                     &state.db,
                     kind,
                     &video_item_types(),
-                    &access.visible_library_ids,
-                    include_types.as_deref(),
-                    parent_id,
+                    &resolved.access.visible_library_ids,
+                    resolved.include_types.as_deref(),
+                    resolved.parent_id,
                     recursive,
-                    access.parental_rating_limit,
-                    access.policy_tags(),
-                    access.policy_inclusive(),
+                    resolved.access.parental_rating_limit,
+                    resolved.access.policy_tags(),
+                    resolved.access.policy_inclusive(),
                 )
                 .await?;
                 Ok(json!({ "Items": values }))
@@ -298,18 +349,22 @@ async fn visible_taxonomy_value(
         taxonomy_user_id(auth, q.user_id.as_deref())?,
     )
     .await?;
+    let resolved = resolve_taxonomy_scope(state, access, parent_id, include_types).await?;
+    if resolved.force_empty {
+        return Err(emby_object_ref_error());
+    }
     let found = emby_db::repo::taxonomy::find_visible_value(
         &state.db,
         kind,
-        &access.visible_library_ids,
+        &resolved.access.visible_library_ids,
         &video_item_types(),
-        include_types.as_deref(),
-        parent_id,
+        resolved.include_types.as_deref(),
+        resolved.parent_id,
         q.recursive.unwrap_or(true),
         requested_name,
-        access.parental_rating_limit,
-        access.policy_tags(),
-        access.policy_inclusive(),
+        resolved.access.parental_rating_limit,
+        resolved.access.policy_tags(),
+        resolved.access.policy_inclusive(),
     )
     .await?
     .ok_or_else(emby_object_ref_error)?;
@@ -538,6 +593,13 @@ async fn person_taxonomy_page_for_query(
     let parent_id = parse_optional_parent_id(q.parent_id.as_deref())?;
     let user_id = taxonomy_user_id(auth, q.user_id.as_deref())?;
     let access = crate::routes::access::UserAccessContext::load(state, user_id).await?;
+    let resolved = resolve_taxonomy_scope(state, access, parent_id, include_types).await?;
+    if resolved.force_empty {
+        return Ok(PagedTaxonomyValues {
+            items: Vec::new(),
+            total: 0,
+        });
+    }
     let recursive = q.recursive.unwrap_or(true);
     let search = q
         .search_term
@@ -549,7 +611,12 @@ async fn person_taxonomy_page_for_query(
     let start = q.start_index.unwrap_or(0).max(0);
     let limit = q.limit.unwrap_or(i64::MAX).max(0);
     let descending = SortDirection::parse_first(q.sort_order.as_deref()).is_descending();
-    let scope = catalog_cache_key_fragment(&access, parent_id, recursive, include_types.as_deref());
+    let scope = catalog_cache_key_fragment(
+        &resolved.access,
+        resolved.parent_id,
+        recursive,
+        resolved.include_types.as_deref(),
+    );
     let cache_key = format!(
         "person-taxonomy:{scope}:search={}:zh={enable_chinese_search}:desc={descending}:start={start}:limit={limit}",
         search.as_deref().unwrap_or_default(),
@@ -566,13 +633,13 @@ async fn person_taxonomy_page_for_query(
                 let rows = emby_db::repo::taxonomy::list_person_page(
                     &state.db,
                     &video_item_types(),
-                    &access.visible_library_ids,
-                    include_types.as_deref(),
-                    parent_id,
+                    &resolved.access.visible_library_ids,
+                    resolved.include_types.as_deref(),
+                    resolved.parent_id,
                     recursive,
-                    access.parental_rating_limit,
-                    access.policy_tags(),
-                    access.policy_inclusive(),
+                    resolved.access.parental_rating_limit,
+                    resolved.access.policy_tags(),
+                    resolved.access.policy_inclusive(),
                     search.as_deref(),
                     enable_chinese_search,
                     descending,
@@ -696,9 +763,13 @@ async fn list_persons(
     let favorite_filter = taxonomy_requested_is_favorite(&q);
     if let Some(is_favorite) = favorite_filter {
         let access = crate::routes::access::UserAccessContext::load(&state, user_id).await?;
-        let policy = access.visibility_policy();
         let include_types = q.include_item_types.as_deref().map(parse_csv_lowercase);
         let parent_id = parse_optional_parent_id(q.parent_id.as_deref())?;
+        let resolved = resolve_taxonomy_scope(&state, access, parent_id, include_types).await?;
+        if resolved.force_empty {
+            return Ok(Json(empty_items_value()));
+        }
+        let policy = resolved.access.visibility_policy();
         let recursive = q.recursive.unwrap_or(true);
         let search_term = q
             .search_term
@@ -711,10 +782,10 @@ async fn list_persons(
             &state.db,
             user_id,
             is_favorite,
-            &access.visible_library_ids,
+            &resolved.access.visible_library_ids,
             policy,
-            include_types.as_deref(),
-            parent_id,
+            resolved.include_types.as_deref(),
+            resolved.parent_id,
             recursive,
             search_term,
             enable_chinese_search,
@@ -728,10 +799,10 @@ async fn list_persons(
             &state.db,
             user_id,
             is_favorite,
-            &access.visible_library_ids,
+            &resolved.access.visible_library_ids,
             policy,
-            include_types.as_deref(),
-            parent_id,
+            resolved.include_types.as_deref(),
+            resolved.parent_id,
             recursive,
             search_term,
             enable_chinese_search,
@@ -959,15 +1030,19 @@ async fn list_official_ratings(
     let access = crate::routes::access::UserAccessContext::load(&state, policy_user_id).await?;
     let include_types = q.include_item_types.as_deref().map(parse_csv_lowercase);
     let parent_id = parse_optional_parent_id(q.parent_id.as_deref())?;
+    let resolved = resolve_taxonomy_scope(&state, access, parent_id, include_types).await?;
+    if resolved.force_empty {
+        return Ok(Json(empty_items_value()));
+    }
     let rows = emby_db::repo::taxonomy::list_official_ratings(
         &state.db,
-        &access.visible_library_ids,
-        include_types.as_deref(),
-        parent_id,
+        &resolved.access.visible_library_ids,
+        resolved.include_types.as_deref(),
+        resolved.parent_id,
         q.recursive.unwrap_or(true),
-        access.parental_rating_limit,
-        access.policy_tags(),
-        access.policy_inclusive(),
+        resolved.access.parental_rating_limit,
+        resolved.access.policy_tags(),
+        resolved.access.policy_inclusive(),
     )
     .await?;
     let enable_chinese_search = state.search_sort_flags().await.enable_chinese_search;

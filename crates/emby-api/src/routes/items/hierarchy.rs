@@ -581,14 +581,23 @@ pub(super) fn apply_library_item_type(query: &mut ItemQuery, library_type: &str,
     }
 }
 
-pub async fn apply_parent_or_library_filter(
+pub(super) enum ParentOrLibraryOutcome {
+    None,
+    PhysicalLibrary(String),
+    VirtualLibrary(
+        Box<emby_db::models::LibraryRow>,
+        Box<emby_core::virtual_library::VirtualLibraryConfig>,
+    ),
+}
+
+pub(super) async fn apply_parent_or_library_filter_detailed(
     state: &ApiState,
     query: &mut ItemQuery,
     id: &str,
     recursive: bool,
-) -> AppResult<Option<String>> {
+) -> AppResult<ParentOrLibraryOutcome> {
     let Some(parsed) = parse_optional_parent_id(Some(id))? else {
-        return Ok(None);
+        return Ok(ParentOrLibraryOutcome::None);
     };
     let cached_kind = state
         .inner
@@ -610,9 +619,15 @@ pub async fn apply_parent_or_library_filter(
         state
             .inner
             .cache_media_resource_kind(parsed, MediaResourceKind::Library);
+        if let Some(config) = lib.virtual_library_config() {
+            return Ok(ParentOrLibraryOutcome::VirtualLibrary(
+                Box::new(lib),
+                Box::new(config),
+            ));
+        }
         query.library_id = Some(parsed);
         apply_library_item_type(query, &lib.r#type, recursive);
-        return Ok(Some(lib.r#type));
+        return Ok(ParentOrLibraryOutcome::PhysicalLibrary(lib.r#type));
     }
 
     if !matches!(
@@ -642,21 +657,34 @@ pub async fn apply_parent_or_library_filter(
                     {
                         query.sort_by = Some("SeriesPresentation".into());
                     }
-                    return Ok(None);
+                    return Ok(ParentOrLibraryOutcome::None);
                 }
                 "Season" => {
                     query.season_id = Some(parsed);
-                    return Ok(None);
+                    return Ok(ParentOrLibraryOutcome::None);
                 }
                 _ => {}
             }
         }
         query.parent_id = Some(parsed);
-        return Ok(None);
+        return Ok(ParentOrLibraryOutcome::None);
     }
 
     query.parent_id = Some(parsed);
-    Ok(None)
+    Ok(ParentOrLibraryOutcome::None)
+}
+
+pub async fn apply_parent_or_library_filter(
+    state: &ApiState,
+    query: &mut ItemQuery,
+    id: &str,
+    recursive: bool,
+) -> AppResult<Option<String>> {
+    match apply_parent_or_library_filter_detailed(state, query, id, recursive).await? {
+        ParentOrLibraryOutcome::None => Ok(None),
+        ParentOrLibraryOutcome::PhysicalLibrary(lib_type) => Ok(Some(lib_type)),
+        ParentOrLibraryOutcome::VirtualLibrary(lib, _) => Ok(Some(lib.r#type)),
+    }
 }
 
 pub(super) fn is_root_items_request(query: &ItemsQuery, recursive: bool) -> bool {
@@ -964,7 +992,9 @@ pub(super) async fn root_folder_items(
         // Emby includes their stable library identity and collection type in
         // both generic and user-scoped responses.
         item.insert("Guid".into(), json!(library.id.to_string()));
-        item.insert("CollectionType".into(), json!(library.r#type));
+        if !library.r#type.is_empty() && library.r#type != "mixed" {
+            item.insert("CollectionType".into(), json!(library.r#type));
+        }
         if requested_fields.contains("candownload") {
             item.insert("CanDownload".into(), json!(false));
         }
@@ -1010,6 +1040,36 @@ pub(super) async fn root_folder_items(
     Ok(items)
 }
 
+async fn count_virtual_library_children(
+    state: &ApiState,
+    visibility_user_id: Uuid,
+    access: &crate::routes::access::UserAccessContext,
+    library: &emby_db::models::LibraryRow,
+    config: &emby_core::virtual_library::VirtualLibraryConfig,
+) -> AppResult<i64> {
+    let mut query = ItemQuery {
+        user_id: Some(visibility_user_id),
+        limit: Some(0),
+        skip_total_count: false,
+        collapse_media_versions: true,
+        ..Default::default()
+    };
+    access.apply_to_item_query(&mut query);
+    crate::routes::virtual_libraries::apply_virtual_library_to_item_query(
+        state,
+        library,
+        config,
+        access,
+        Some(visibility_user_id),
+        &mut query,
+        false,
+    )
+    .await?;
+    Ok(emby_db::repo::items::query_items(&state.db, &query)
+        .await?
+        .total_count)
+}
+
 pub(super) async fn library_root_child_counts(
     state: &ApiState,
     visibility_user_id: Uuid,
@@ -1019,51 +1079,76 @@ pub(super) async fn library_root_child_counts(
         return Ok(HashMap::new());
     }
     let access = crate::routes::access::UserAccessContext::load(state, visibility_user_id).await?;
-    let policy = access.visibility_policy();
-    let library_ids: Vec<_> = libraries.iter().map(|library| library.id).collect();
-    let mut cache_tags = policy.blocked_tags.unwrap_or_default().to_vec();
-    cache_tags.sort();
-    let cache_key = format!(
-        "library-root-child-counts:{}:rating={:?}:tags={}:inc={}",
-        crate::state::hash_sorted_id_list(&library_ids),
-        policy.parental_rating_limit,
-        cache_tags.join(","),
-        policy.tag_blocking_mode_inclusive,
-    );
-    let cached = state
-        .get_or_compute_media_read_json(&cache_key, Duration::from_secs(60), || async {
-            let counts = emby_db::repo::items::get_library_root_entity_counts(
-                &state.db,
-                &library_ids,
-                policy,
-            )
+    let mut physical_libraries = Vec::new();
+    let mut virtual_libraries = Vec::new();
+    for library in libraries {
+        if let Some(config) = library.virtual_library_config() {
+            virtual_libraries.push((library, config));
+        } else {
+            physical_libraries.push(library);
+        }
+    }
+
+    let mut result = if physical_libraries.is_empty() {
+        HashMap::new()
+    } else {
+        let policy = access.visibility_policy();
+        let library_ids: Vec<_> = physical_libraries
+            .iter()
+            .map(|library| library.id)
+            .collect();
+        let mut cache_tags = policy.blocked_tags.unwrap_or_default().to_vec();
+        cache_tags.sort();
+        let cache_key = format!(
+            "library-root-child-counts:{}:rating={:?}:tags={}:inc={}",
+            crate::state::hash_sorted_id_list(&library_ids),
+            policy.parental_rating_limit,
+            cache_tags.join(","),
+            policy.tag_blocking_mode_inclusive,
+        );
+        let cached = state
+            .get_or_compute_media_read_json(&cache_key, Duration::from_secs(60), || async {
+                let counts = emby_db::repo::items::get_library_root_entity_counts(
+                    &state.db,
+                    &library_ids,
+                    policy,
+                )
+                .await?;
+                Ok(Value::Object(
+                    physical_libraries
+                        .iter()
+                        .map(|library| {
+                            let (movies, series, roots) =
+                                counts.get(&library.id).copied().unwrap_or_default();
+                            let count = match library.r#type.as_str() {
+                                "movies" => movies,
+                                "tvshows" => series,
+                                _ => roots,
+                            };
+                            (library.id.to_string(), json!(count))
+                        })
+                        .collect(),
+                ))
+            })
             .await?;
-            Ok(Value::Object(
-                libraries
+        cached
+            .as_object()
+            .map(|object| {
+                object
                     .iter()
-                    .map(|library| {
-                        let (movies, series, roots) =
-                            counts.get(&library.id).copied().unwrap_or_default();
-                        let count = match library.r#type.as_str() {
-                            "movies" => movies,
-                            "tvshows" => series,
-                            _ => roots,
-                        };
-                        (library.id.to_string(), json!(count))
-                    })
-                    .collect(),
-            ))
-        })
-        .await?;
-    Ok(cached
-        .as_object()
-        .map(|object| {
-            object
-                .iter()
-                .filter_map(|(id, count)| Some((id.parse::<i64>().ok()?, count.as_i64()?)))
-                .collect()
-        })
-        .unwrap_or_default())
+                    .filter_map(|(id, count)| Some((id.parse::<i64>().ok()?, count.as_i64()?)))
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+
+    for (library, config) in virtual_libraries {
+        let count =
+            count_virtual_library_children(state, visibility_user_id, &access, library, &config)
+                .await?;
+        result.insert(library.id, count);
+    }
+    Ok(result)
 }
 
 pub(super) async fn visible_library_count(state: &ApiState, user_id: Uuid) -> AppResult<i32> {

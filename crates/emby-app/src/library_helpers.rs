@@ -21,6 +21,7 @@ pub fn create_library_options(options: Option<&Value>, collection_type: &str) ->
     };
     // The importer assigns this after normalizing the public options.
     persisted_object.remove("LinlangEmbyImport");
+    persisted_object.remove(emby_core::virtual_library::VIRTUAL_LIBRARY_OPTION_KEY);
     if supplied_object
         .and_then(|object| object.get("TypeOptions"))
         .is_none()
@@ -251,5 +252,29 @@ mod tests {
         assert_eq!(merged["PathInfos"], previous["PathInfos"]);
         assert_eq!(merged["EnableRealtimeMonitor"], false);
         assert!(merged.get("PreferredMetadataLanguage").is_none());
+    }
+
+    #[test]
+    fn public_update_preserves_virtual_library_config_and_rejects_client_injection() {
+        let virtual_key = emby_core::virtual_library::VIRTUAL_LIBRARY_OPTION_KEY;
+        let previous_virtual = json!({
+            virtual_key: {"Mode": "taste_recommend", "MaxItems": 20},
+            "EnableRealtimeMonitor": false
+        });
+        let submitted = json!({
+            "EnableRealtimeMonitor": true,
+            virtual_key: {"Mode": "rules", "MaxItems": 1}
+        });
+        let options = updated_library_options(&submitted, "mixed");
+        assert!(options.get(virtual_key).is_none());
+        let merged = merge_library_options(&previous_virtual, options.clone());
+        assert_eq!(merged[virtual_key], previous_virtual[virtual_key]);
+
+        let previous_physical = json!({
+            "PathInfos": [{"Path": "/media/movies"}],
+            "EnableRealtimeMonitor": true
+        });
+        let merged_physical = merge_library_options(&previous_physical, options);
+        assert!(merged_physical.get(virtual_key).is_none());
     }
 }

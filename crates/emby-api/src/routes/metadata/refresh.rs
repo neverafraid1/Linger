@@ -22,6 +22,13 @@ pub(super) async fn refresh_item_metadata(
         return Ok(StatusCode::NO_CONTENT);
     }
 
+    if emby_db::repo::libraries::get_by_id(&state.db, item_id)
+        .await?
+        .is_some_and(|lib| lib.is_virtual())
+    {
+        return Ok(StatusCode::NO_CONTENT);
+    }
+
     let Some(row) = emby_db::repo::items::get_by_id(&state.db, item_id).await? else {
         // Emby treats a refresh for an item that disappeared between the
         // caller's query and its refresh request as a successful no-op.

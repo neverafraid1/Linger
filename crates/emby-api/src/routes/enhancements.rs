@@ -68,7 +68,11 @@ fn build_library_entry(lib: &emby_db::models::LibraryRow) -> LibraryEnhancementE
 async fn load_enhancements_payload(state: &ApiState) -> AppResult<EnhancementsPayload> {
     let global = state.runtime_config.read().await.enhancements.clone();
     let libs = emby_db::repo::libraries::get_all(&state.db).await?;
-    let libraries = libs.iter().map(build_library_entry).collect();
+    let libraries = libs
+        .iter()
+        .filter(|lib| !lib.is_virtual())
+        .map(build_library_entry)
+        .collect();
     Ok(EnhancementsPayload { global, libraries })
 }
 
@@ -130,6 +134,11 @@ async fn update_enhancements(
     let mut libraries_changed = false;
     for (lib_id, patch) in resolved_patches {
         let updated = emby_db::repo::libraries::update_locked_with_tx(&mut tx, lib_id, |row| {
+            if row.is_virtual() {
+                return Err(AppError::ValidationError(
+                    "虚拟媒体库不支持媒体增强扫描配置".into(),
+                ));
+            }
             // Read effective defaults only for dependent-flag checks, and write
             // back ONLY `row.options` + explicitly patched keys so libraries
             // that inherit global defaults (e.g. PreferredMetadataLanguage) do

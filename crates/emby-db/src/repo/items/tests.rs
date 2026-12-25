@@ -324,3 +324,63 @@ fn probe_preserves_external_subtitles_and_syncs_source_streams() {
     assert_eq!(sources[0]["MediaStreams"], merged);
     assert_eq!(sources[1]["MediaStreams"], merged);
 }
+
+#[test]
+fn virtual_rule_disables_fast_path_and_compact_library_total() {
+    use super::query::{
+        VirtualLibraryQuery, can_use_entity_primary_version_fast_path, compact_library_total_type,
+        hdr_stream_predicate_sql, virtual_pool_order_sql, virtual_rule_has_predicates,
+    };
+    use super::sort::{SortDirection, SqlSortTerm};
+
+    let mut query = ItemQuery {
+        library_id: Some(10),
+        item_type: Some("Movie".into()),
+        is_folder: Some(false),
+        collapse_media_versions: true,
+        ..Default::default()
+    };
+    assert_eq!(compact_library_total_type(&query), Some("Movie"));
+    assert!(can_use_entity_primary_version_fast_path(&query, true));
+
+    query.virtual_rule = Some(VirtualLibraryQuery::default());
+    assert_eq!(compact_library_total_type(&query), None);
+    assert!(!can_use_entity_primary_version_fast_path(&query, true));
+
+    let hdr = hdr_stream_predicate_sql("version.media_streams", "hdr").unwrap();
+    assert!(hdr.contains("version.media_streams"));
+    assert!(hdr.contains("dolbyvision"));
+    let dv = hdr_stream_predicate_sql("epv.media_streams", "dolby_vision").unwrap();
+    assert!(dv.contains("epv.media_streams"));
+    assert!(dv.contains("dovi"));
+    let hdr10 = hdr_stream_predicate_sql("version.media_streams", "hdr10").unwrap();
+    assert!(hdr10.contains("hdr10%"));
+    assert!(hdr_stream_predicate_sql("version.media_streams", "any").is_none());
+
+    let mut vr = VirtualLibraryQuery::default();
+    assert!(!virtual_rule_has_predicates(&vr, false));
+    vr.rule_is_played = Some(false);
+    assert!(!virtual_rule_has_predicates(&vr, false));
+    assert!(virtual_rule_has_predicates(&vr, true));
+
+    let terms = vec![SqlSortTerm::column(
+        "media_items.community_rating",
+        SortDirection::Descending,
+    )];
+    let default_order = virtual_pool_order_sql(&vr, &terms, "", "DESC");
+    assert!(default_order.starts_with("_v_pin_rank ASC, _v_pin_pos ASC, _sort_0 DESC NULLS LAST"));
+
+    vr.deterministic_random_seed = Some("vl:1:day:2026-01-02".into());
+    let random_order = virtual_pool_order_sql(&vr, &terms, "page.", "DESC");
+    assert_eq!(
+        random_order,
+        "page._v_pin_rank ASC, page._v_pin_pos ASC, page._v_rand_hash ASC, page._selected_version_id ASC"
+    );
+
+    vr.taste_profile = Some(super::taste::UserTasteProfile::default());
+    let taste_order = virtual_pool_order_sql(&vr, &terms, "page.", "DESC");
+    assert_eq!(
+        taste_order,
+        "page._v_pin_rank ASC, page._v_pin_pos ASC, page._v_taste_score DESC, page._v_rand_hash ASC, page._selected_version_id DESC"
+    );
+}

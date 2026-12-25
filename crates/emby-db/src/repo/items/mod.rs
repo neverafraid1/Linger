@@ -9,6 +9,7 @@ mod hierarchy;
 mod lookup;
 mod query;
 mod sort;
+mod taste;
 mod versions;
 mod write;
 
@@ -39,8 +40,9 @@ pub use lookup::{
     playback_history_item_meta_by_versions, tv_child_candidates_by_series_providers,
     user_data_keys_for_versions, version_candidates_by_emby_import, version_candidates_by_paths,
 };
-pub use query::{ItemQuery, PagedResult, canonical_item_type, query_items};
+pub use query::{ItemQuery, PagedResult, VirtualLibraryQuery, canonical_item_type, query_items};
 pub use sort::{SortClause, SortDirection, SortKey, SortSpec};
+pub use taste::{UserTasteProfile, load_user_taste_profile};
 pub use versions::{
     AttachCanonicalOutcome, MergeVersionsResult, attach_version_to_existing_entity,
     canonical_hierarchy_version_id, merge_versions_into_primary,

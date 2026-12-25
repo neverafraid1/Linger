@@ -135,6 +135,9 @@ impl Event {
     }
 
     fn scoped(&self, lib: &LibraryRow) -> Option<(&'static str, &'static str)> {
+        if lib.is_virtual() {
+            return None;
+        }
         if self
             .library_name
             .as_ref()
@@ -173,7 +176,11 @@ async fn resolve(state: &AppState, event: &Event) -> AppResult<Option<Target>> {
     let tmdb = ids.get("Tmdb").map(String::as_str);
     let tvdb = ids.get("Tvdb").map(String::as_str);
     let use_tags = tmdb.is_some() || tvdb.is_some();
-    let libs = libraries::get_all(&state.db).await?;
+    let libs: Vec<LibraryRow> = libraries::get_all(&state.db)
+        .await?
+        .into_iter()
+        .filter(|lib| !lib.is_virtual())
+        .collect();
     for tagged in [true, false] {
         if (tagged && !use_tags) || (!tagged && (event.library_name.is_none() || title.is_empty()))
         {

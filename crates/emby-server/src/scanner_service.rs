@@ -877,6 +877,9 @@ pub(crate) async fn reconcile_library_watchers(
     };
     let mut desired = std::collections::HashMap::<i64, (String, Vec<PathBuf>, bool)>::new();
     for library in libraries {
+        if library.is_virtual() {
+            continue;
+        }
         let realtime = library_option_bool(&library.options, "EnableRealtimeMonitor", false);
         if !realtime {
             continue;
@@ -1289,13 +1292,13 @@ async fn back_off_event_root(
         return;
     };
     match emby_db::repo::libraries::get_by_id(&state.db, library_id).await {
-        Ok(Some(library)) => {
+        Ok(Some(library)) if !library.is_virtual() => {
             let roots = configured_library_root_paths(&library.paths);
             if let Some(root) = containing_library_root(&roots, path) {
                 record_mount_failure(mount_protection, root);
             }
         }
-        Ok(None) => {}
+        Ok(Some(_) | None) => {}
         Err(error) => warn!(library_id, %error, "Cannot resolve root for mount probe backoff"),
     }
 }
@@ -2061,6 +2064,9 @@ async fn delete_directory_descendants(
     let Some(library) = libraries::get_by_id(&state.db, library_id).await? else {
         return Ok(());
     };
+    if library.is_virtual() {
+        return Ok(());
+    }
     let Some(protection) =
         RealtimeDeleteProtection::for_path(mount_protection, &library, dir_path).await
     else {
@@ -2179,8 +2185,8 @@ async fn remove_deleted_media_item(
         Some(_) => None,
     };
     let library = match emby_db::repo::libraries::get_by_id(&state.db, row.library_id).await {
-        Ok(Some(library)) => library,
-        Ok(None) => return DeletedMediaRemovalOutcome::BlockedByMountProtection,
+        Ok(Some(library)) if !library.is_virtual() => library,
+        Ok(Some(_) | None) => return DeletedMediaRemovalOutcome::BlockedByMountProtection,
         Err(error) => {
             warn!(
                 library_id = %row.library_id,
@@ -2254,6 +2260,7 @@ pub(crate) async fn reconcile_scheduled_refreshes(
     };
     let desired: std::collections::HashMap<i64, u64> = libraries
         .into_iter()
+        .filter(|library| !library.is_virtual())
         .filter_map(|library| {
             let days = library
                 .options
@@ -2895,6 +2902,7 @@ pub(crate) async fn run_library_scan_with_sidecars(
         libs
     }
     .into_iter()
+    .filter(|library| !library.is_virtual())
     .filter(|library| include_active_imports || !state.is_library_import_active(library.id))
     .collect();
 
@@ -2937,6 +2945,10 @@ async fn scan_single_library(
     protection: &SharedMountProtection,
     rt: &RuntimeConfig,
 ) -> anyhow::Result<()> {
+    if lib.is_virtual() {
+        debug!(library = %lib.name, library_id = lib.id, "Skipping virtual library during scan");
+        return Ok(());
+    }
     let library_scan_lock = state.library_scan_lock(lib.id);
     let library_scan_guard = library_scan_lock.lock().await;
 

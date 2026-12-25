@@ -76,6 +76,30 @@ pub async fn update(
     Ok(())
 }
 
+pub async fn update_virtual_library(
+    pool: &PgPool,
+    id: i64,
+    name: &str,
+    collection_type: &str,
+    options: &JsonValue,
+) -> AppResult<bool> {
+    let result = sqlx::query(
+        r#"UPDATE libraries
+           SET name = $2,
+               type = $3,
+               paths = '[]'::jsonb,
+               options = $4
+           WHERE id = $1"#,
+    )
+    .bind(id)
+    .bind(name)
+    .bind(collection_type)
+    .bind(options)
+    .execute(pool)
+    .await?;
+    Ok(result.rows_affected() > 0)
+}
+
 /// Merge a public options replacement with state owned by the server.
 /// Path edits supply their own rebuilt PathInfos. Only the migration writer
 /// (which uses insert/update directly) may assign an import identity.
@@ -87,6 +111,12 @@ pub fn merge_library_options(previous: &JsonValue, mut replacement: JsonValue) -
         options.insert("LinlangEmbyImport".into(), marker.clone());
     } else {
         options.remove("LinlangEmbyImport");
+    }
+    let virtual_key = emby_core::virtual_library::VIRTUAL_LIBRARY_OPTION_KEY;
+    if let Some(virtual_config) = previous.get(virtual_key) {
+        options.insert(virtual_key.into(), virtual_config.clone());
+    } else {
+        options.remove(virtual_key);
     }
     if let Some(paths) = previous.get("PathInfos") {
         options.entry("PathInfos").or_insert_with(|| paths.clone());

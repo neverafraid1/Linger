@@ -25,8 +25,8 @@ use super::dto::{
     rows_to_list_dtos_off_thread, supports_shared_item_detail_cache, user_item_detail_cache_key,
 };
 use super::hierarchy::{
-    BoxSetBrowseFilters, ItemListOptions, aggregate_root_item_value,
-    apply_parent_or_library_filter, attach_folder_runtime_ticks, attach_tv_folder_counts,
+    BoxSetBrowseFilters, ItemListOptions, ParentOrLibraryOutcome, aggregate_root_item_value,
+    apply_parent_or_library_filter_detailed, attach_folder_runtime_ticks, attach_tv_folder_counts,
     attach_tv_folder_metadata, attach_tv_folder_metadata_for_projection,
     collection_box_sets_with_projection, collection_child_items, collection_detail_item,
     collection_type_is_allowed, collections_requested_by_id, finalize_inline_rows,
@@ -1018,12 +1018,30 @@ async fn execute_items_query(
         query.user_id = Some(ctx.visibility_user_id);
     }
 
-    if parent_collection.is_none()
+    let parent_virtual_library = if parent_collection.is_none()
         && let Some(pid) = q.parent_id.as_deref()
     {
-        let _ = apply_parent_or_library_filter(state, &mut query, pid, recursive).await?;
-    }
+        match apply_parent_or_library_filter_detailed(state, &mut query, pid, recursive).await? {
+            ParentOrLibraryOutcome::VirtualLibrary(lib, cfg) => Some((lib, cfg)),
+            ParentOrLibraryOutcome::PhysicalLibrary(_) | ParentOrLibraryOutcome::None => None,
+        }
+    } else {
+        None
+    };
     apply_shared_items_query_filters(state, q, &mut query, &access.visible_library_ids).await?;
+    if let Some((ref vlib, ref vcfg)) = parent_virtual_library {
+        let has_explicit_client_sort = q.sort_by.as_deref().is_some_and(|s| !s.trim().is_empty());
+        crate::routes::virtual_libraries::apply_virtual_library_to_item_query(
+            state,
+            vlib,
+            vcfg,
+            &access,
+            Some(ctx.visibility_user_id),
+            &mut query,
+            has_explicit_client_sort,
+        )
+        .await?;
+    }
     if let Some(collection) = parent_collection {
         let (items, total) = collection_child_items(
             state,
@@ -1049,7 +1067,9 @@ async fn execute_items_query(
         query.limit = None;
     }
 
-    let include_people = !ctx.is_user_scoped && should_include_people_in_mixed_items(q, &query);
+    let include_people = parent_virtual_library.is_none()
+        && !ctx.is_user_scoped
+        && should_include_people_in_mixed_items(q, &query);
     if include_people && let Some(limit) = limit {
         query.start_index = 0;
         query.limit = Some(start_index.saturating_add(limit).max(0));
@@ -1386,16 +1406,34 @@ pub(super) async fn get_item_prefixes(
             "Cannot access another user's item prefixes".into(),
         ));
     }
-    let access = UserAccessContext::load(&state, user_id).await?;
-    let parent_id = parse_optional_parent_id(q.parent_id.as_deref())?;
+    let mut access = UserAccessContext::load(&state, user_id).await?;
+    let mut parent_id = parse_optional_parent_id(q.parent_id.as_deref())?;
     let recursive = q.recursive.unwrap_or(true);
-    let include_types = q.include_item_types.as_deref().map(|raw| {
+    let mut include_types = q.include_item_types.as_deref().map(|raw| {
         raw.split(',')
             .map(str::trim)
             .filter(|value| !value.is_empty())
             .map(str::to_ascii_lowercase)
             .collect::<Vec<_>>()
     });
+    if let Some((effective_sources, allowed_types)) =
+        crate::routes::virtual_libraries::resolve_virtual_library_effective_sources(
+            &state, parent_id, &access,
+        )
+        .await?
+    {
+        access.visible_library_ids = effective_sources;
+        parent_id = None;
+        include_types = crate::routes::virtual_libraries::intersect_lowercase_types(
+            include_types,
+            allowed_types,
+        );
+        if access.visible_library_ids.is_empty()
+            || include_types.as_ref().is_some_and(Vec::is_empty)
+        {
+            return Ok(Json(Value::Array(Vec::new())).into_response());
+        }
+    }
     let scope = catalog_cache_key_fragment(&access, parent_id, recursive, include_types.as_deref());
     let use_pinyin_sort = state.search_sort_flags().await.enable_pinyin_sort;
     let cache_key = format!("item-prefixes:{scope}:pinyin={use_pinyin_sort}");
@@ -1748,11 +1786,17 @@ pub(super) async fn get_user_items(
         enable_pinyin_sort,
         enable_chinese_search,
     } = state.search_sort_flags().await;
-    let cache_key = state
-        .redis
-        .is_some()
-        .then(|| user_items_page_cache_key(user_id, &q, enable_pinyin_sort, enable_chinese_search))
-        .flatten();
+    let cache_key = if state.redis.is_some()
+        && !crate::routes::virtual_libraries::is_virtual_library_parent_str(
+            &state,
+            q.parent_id.as_deref(),
+        )
+        .await?
+    {
+        user_items_page_cache_key(user_id, &q, enable_pinyin_sort, enable_chinese_search)
+    } else {
+        None
+    };
     let compute = || async {
         execute_items_query(
             &state,
@@ -2054,6 +2098,94 @@ pub(super) struct LatestQuery {
     pub(super) is_played: Option<bool>,
 }
 
+#[allow(clippy::too_many_arguments)]
+async fn configure_latest_virtual_library_query(
+    state: &ApiState,
+    library: &emby_db::models::LibraryRow,
+    config: &emby_core::virtual_library::VirtualLibraryConfig,
+    access: &UserAccessContext,
+    user_id: Uuid,
+    include_item_types: Option<&str>,
+    group_items: bool,
+    query: &mut ItemQuery,
+) -> AppResult<()> {
+    let mapped_types: Vec<String> = canonical_item_types(include_item_types)
+        .into_iter()
+        .map(|item_type| {
+            if group_items && item_type == "Episode" {
+                "Series".into()
+            } else {
+                item_type
+            }
+        })
+        .collect();
+    if mapped_types.len() == 1 {
+        query.item_type = mapped_types.into_iter().next();
+    } else if !mapped_types.is_empty() {
+        query.item_types = Some(mapped_types);
+    }
+    crate::routes::virtual_libraries::apply_virtual_library_to_item_query(
+        state,
+        library,
+        config,
+        access,
+        Some(user_id),
+        query,
+        false,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+fn configure_latest_physical_query(
+    library_type: Option<&str>,
+    parent_media_type: Option<&str>,
+    parent_media_series_id: Option<i64>,
+    parent_media_id: Option<i64>,
+    include_item_types: Option<&str>,
+    group_items: bool,
+    query: &mut ItemQuery,
+) -> bool {
+    let requested_types = csv_values(include_item_types);
+    let item_parent_scope = matches!(parent_media_type, Some("Series" | "Season"));
+    let item_types = latest_item_types(
+        library_type,
+        item_parent_scope,
+        &requested_types,
+        group_items,
+    );
+    if item_types.is_empty() {
+        return false;
+    }
+    if item_types.iter().any(|item_type| item_type == "Series") {
+        query.sort_by = Some("DateLastContentAdded,DateCreated".into());
+    }
+    if item_types.len() == 1 {
+        query.item_type = item_types.into_iter().next();
+    } else if !item_types.is_empty() {
+        query.item_types = Some(item_types);
+    }
+    match (parent_media_type, parent_media_id) {
+        (Some("Series"), Some(series_id)) if group_items => {
+            query.ids = Some(vec![series_id]);
+        }
+        (Some("Series"), Some(series_id)) => {
+            query.series_id = Some(series_id);
+        }
+        (Some("Season"), Some(_season_id)) if group_items => {
+            let Some(series_id) = parent_media_series_id else {
+                return false;
+            };
+            query.ids = Some(vec![series_id]);
+        }
+        (Some("Season"), Some(season_id)) => {
+            query.parent_id = Some(season_id);
+        }
+        _ => {}
+    }
+    true
+}
+
 pub(super) async fn get_latest_items(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
@@ -2073,15 +2205,19 @@ pub(super) async fn get_latest_items(
     };
     let access = UserAccessContext::load(&state, user_id).await?;
     access.apply_to_item_query(&mut query);
-    let visible_library_ids = access.visible_library_ids;
     let mut library_type = None;
+    let mut virtual_library = None;
     let mut parent_media_type = None;
     let mut parent_media_series_id = None;
     let mut parent_media_id = None;
     if let Some(parent_id) = parse_optional_parent_id(q.parent_id.as_deref())? {
         if let Some(library) = emby_db::repo::libraries::get_by_id(&state.db, parent_id).await? {
-            library_type = Some(library.r#type);
-            query.library_id = Some(parent_id);
+            if let Some(config) = library.virtual_library_config() {
+                virtual_library = Some((library, config));
+            } else {
+                library_type = Some(library.r#type);
+                query.library_id = Some(parent_id);
+            }
         } else if let Some(parent) = emby_db::repo::items::get_by_id(&state.db, parent_id).await? {
             parent_media_type = Some(parent.r#type);
             parent_media_series_id = parent.series_id;
@@ -2091,52 +2227,35 @@ pub(super) async fn get_latest_items(
         }
     }
     let group_items = q.group_items.unwrap_or(true);
-    let requested_types = csv_values(q.include_item_types.as_deref());
-    let item_parent_scope = matches!(
-        parent_media_type.as_deref(),
-        Some("Series") | Some("Season")
-    );
-    let item_types = latest_item_types(
+    let is_virtual = virtual_library.is_some();
+    if let Some((ref vlib, ref vcfg)) = virtual_library {
+        configure_latest_virtual_library_query(
+            &state,
+            vlib,
+            vcfg,
+            &access,
+            user_id,
+            q.include_item_types.as_deref(),
+            group_items,
+            &mut query,
+        )
+        .await?;
+    } else if !configure_latest_physical_query(
         library_type.as_deref(),
-        item_parent_scope,
-        &requested_types,
+        parent_media_type.as_deref(),
+        parent_media_series_id,
+        parent_media_id,
+        q.include_item_types.as_deref(),
         group_items,
-    );
-    if item_types.is_empty() {
+        &mut query,
+    ) {
         return Ok(Json(Vec::<Value>::new()).into_response());
     }
-    if item_types.iter().any(|item_type| item_type == "Series") {
-        query.sort_by = Some("DateLastContentAdded,DateCreated".into());
-    }
-    if item_types.len() == 1 {
-        query.item_type = item_types.into_iter().next();
-    } else if !item_types.is_empty() {
-        query.item_types = Some(item_types);
-    }
-    match (parent_media_type.as_deref(), parent_media_id) {
-        (Some("Series"), Some(series_id)) if group_items => {
-            query.ids = Some(vec![series_id]);
-        }
-        (Some("Series"), Some(series_id)) => {
-            query.series_id = Some(series_id);
-        }
-        (Some("Season"), Some(_season_id)) if group_items => {
-            if let Some(series_id) = parent_media_series_id {
-                query.ids = Some(vec![series_id]);
-            } else {
-                return Ok(Json(Vec::<Value>::new()).into_response());
-            }
-        }
-        (Some("Season"), Some(season_id)) => {
-            query.parent_id = Some(season_id);
-        }
-        _ => {}
-    }
     // This projection is static only when the caller explicitly suppresses
-    // UserData and does not filter by watched state.  Resume position and
-    // watched/favourite changes must never be hidden behind a shared cache.
-    let cache_key = if q.enable_user_data == Some(false) && q.is_played.is_none() {
-        let mut library_ids = visible_library_ids;
+    // UserData, does not filter by watched state, and is not evaluating a
+    // dynamic virtual library.
+    let cache_key = if !is_virtual && q.enable_user_data == Some(false) && q.is_played.is_none() {
+        let mut library_ids = access.visible_library_ids;
         library_ids.sort_unstable();
         let query_bytes = serde_json::to_vec(&q).map_err(|error| {
             AppError::InternalError(format!("Cannot encode latest-items cache key: {error}"))

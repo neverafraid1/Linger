@@ -110,7 +110,7 @@ pub async fn refresh_recent_episodes(state: &AppState, task_key: &str) -> Result
         if *cancel_rx.borrow() {
             return Ok(());
         }
-        if !lib.r#type.eq_ignore_ascii_case("tvshows") {
+        if lib.is_virtual() || !lib.r#type.eq_ignore_ascii_case("tvshows") {
             continue;
         }
         let options = &lib.options;

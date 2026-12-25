@@ -61,3 +61,5 @@ mod user_data_decoupling_test;
 mod search_and_index_regression_test;
 // Fine-grained playback audio/subtitle preferences & cross-episode semantic track memory
 mod playback_track_preferences_test;
+// Dynamic virtual smart libraries (rules, taste recommendations, ACL, Emby integration)
+mod virtual_libraries_test;

@@ -103,6 +103,7 @@ pub async fn detect_intro_markers_scoped(
     let enabled_libraries = libraries::get_all(&state.db)
         .await?
         .into_iter()
+        .filter(|library| !library.is_virtual())
         .filter(|library| library.r#type.eq_ignore_ascii_case("tvshows"))
         .filter(|library| library_option_bool(&library.options, "EnableMarkerDetection", false))
         .filter(|library| library_scope.is_none_or(|id| id == library.id))

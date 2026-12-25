@@ -1,0 +1,183 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import {
+  buildVirtualLibraryConfig,
+  createVirtualLibraryDraft,
+  DEFAULT_VIRTUAL_LIBRARY_CONFIG,
+  formatVirtualLibrarySummary,
+  parseCsvTokens,
+  parseIdTokens,
+  parseOptionalFloat,
+  parseOptionalInt,
+  virtualCollectionTypeLabel,
+} from '../src/pages/virtualLibraryLogic.js'
+
+test('parseCsvTokens splits ASCII and Chinese delimiters, trims, and deduplicates case-insensitively', () => {
+  assert.deepEqual(
+    parseCsvTokens(' 科幻, 悬疑，Sci-Fi、sci-fi ,  , 动画，悬疑 '),
+    ['科幻', '悬疑', 'Sci-Fi', '动画'],
+  )
+  assert.deepEqual(parseCsvTokens('   ,,, ，、 '), [])
+})
+
+test('parseIdTokens keeps only positive numeric IDs and deduplicates in order', () => {
+  assert.deepEqual(
+    parseIdTokens('1024, 2048，1024  0 -5 3.14 abc 007 4096\n2048'),
+    ['1024', '2048', '4096'],
+  )
+  assert.deepEqual(parseIdTokens('0, -1, foo'), [])
+})
+
+test('parseOptionalInt and parseOptionalFloat handle blanks, valid numbers, and malformed input', () => {
+  assert.equal(parseOptionalInt(''), null)
+  assert.equal(parseOptionalInt('   '), null)
+  assert.equal(parseOptionalInt('2024'), 2024)
+  assert.equal(parseOptionalInt(' 120 '), 120)
+  assert.equal(parseOptionalInt('12.5'), null)
+  assert.equal(parseOptionalInt('12px'), null)
+
+  assert.equal(parseOptionalFloat(''), null)
+  assert.equal(parseOptionalFloat('8'), 8)
+  assert.equal(parseOptionalFloat(' 7.5 '), 7.5)
+  assert.equal(parseOptionalFloat('.5'), 0.5)
+  assert.equal(parseOptionalFloat('8.5分'), null)
+  assert.equal(parseOptionalFloat('NaN'), null)
+})
+
+test('virtualCollectionTypeLabel maps known collection types and preserves unknown labels', () => {
+  assert.equal(virtualCollectionTypeLabel('movies'), '电影')
+  assert.equal(virtualCollectionTypeLabel('tvshows'), '电视剧')
+  assert.equal(virtualCollectionTypeLabel('mixed'), '电影与剧集')
+  assert.equal(virtualCollectionTypeLabel('custom'), 'custom')
+})
+
+test('formatVirtualLibrarySummary returns empty list for default rules config', () => {
+  assert.deepEqual(formatVirtualLibrarySummary(DEFAULT_VIRTUAL_LIBRARY_CONFIG, {}), [])
+  assert.deepEqual(formatVirtualLibrarySummary(undefined, {}), [])
+})
+
+test('formatVirtualLibrarySummary summarizes taste_recommend mode and active rule pills', () => {
+  assert.deepEqual(
+    formatVirtualLibrarySummary(
+      {
+        ...DEFAULT_VIRTUAL_LIBRARY_CONFIG,
+        Mode: 'taste_recommend',
+        TasteSeedDays: 60,
+        WatchedFilter: 'unplayed',
+        MaxItems: 24,
+      },
+      {},
+    ),
+    ['猜你喜欢（近 60 天偏好）', '仅未看', '上限 24 条'],
+  )
+})
+
+test('formatVirtualLibrarySummary formats all rule filter categories accurately', () => {
+  const summary = formatVirtualLibrarySummary(
+    {
+      ...DEFAULT_VIRTUAL_LIBRARY_CONFIG,
+      SourceLibraryIds: ['1', '99'],
+      Genres: ['科幻', '悬疑'],
+      ExcludeGenres: ['恐怖'],
+      Tags: ['IMAX'],
+      ExcludeTags: ['试看'],
+      ProductionLocations: ['中国', '日本'],
+      Studios: ['A24'],
+      MinCommunityRating: 7.5,
+      MaxCommunityRating: 9,
+      MinYear: 2020,
+      MaxYear: 2025,
+      MinRuntimeMinutes: 75,
+      MaxRuntimeMinutes: 120,
+      Resolution: '4k',
+      HdrMode: 'dolby_vision',
+      AddedWithinDays: 30,
+      WatchedFilter: 'favorite',
+      RandomPickEvery: 'week',
+      MaxItems: 50,
+      PinnedItemIds: ['10', '20', '30'],
+    },
+    { '1': '电影库' },
+  )
+
+  assert.deepEqual(summary, [
+    '来源：电影库、#99',
+    '类型：科幻 / 悬疑',
+    '排除类型：恐怖',
+    '标签：IMAX',
+    '排除标签：试看',
+    '地区：中国 / 日本',
+    '出品：A24',
+    '评分 7.5–9.0',
+    '2020–2025',
+    '时长 75–120 分钟',
+    '4K',
+    '杜比视界',
+    '近 30 天入库',
+    '仅收藏',
+    '每周随机',
+    '上限 50 条',
+    '置顶 3 条',
+  ])
+})
+
+test('formatVirtualLibrarySummary handles single-bound ranges and secondary enum variants', () => {
+  assert.deepEqual(
+    formatVirtualLibrarySummary(
+      {
+        ...DEFAULT_VIRTUAL_LIBRARY_CONFIG,
+        MinCommunityRating: 8,
+        MinYear: 2024,
+        MaxRuntimeMinutes: 120,
+        Resolution: 'hd',
+        HdrMode: 'hdr10',
+        WatchedFilter: 'played',
+        RandomPickEvery: 'day',
+      },
+      {},
+    ),
+    ['评分 ≥ 8.0', '2024+', '时长 ≤ 120 分钟', 'HD', 'HDR10', '仅已看', '每日随机'],
+  )
+
+  assert.deepEqual(
+    formatVirtualLibrarySummary(
+      {
+        ...DEFAULT_VIRTUAL_LIBRARY_CONFIG,
+        MaxCommunityRating: 6.5,
+        MinYear: 2023,
+        MaxYear: 2023,
+        MinRuntimeMinutes: 90,
+        HdrMode: 'hdr',
+      },
+      {},
+    ),
+    ['评分 ≤ 6.5', '2023 年', '时长 ≥ 90 分钟', 'HDR'],
+  )
+})
+
+test('createVirtualLibraryDraft and buildVirtualLibraryConfig round-trip and validate boundaries', () => {
+  const draft = createVirtualLibraryDraft({
+    Name: '两小时内高分电影',
+    CollectionType: 'movies',
+    Config: {
+      ...DEFAULT_VIRTUAL_LIBRARY_CONFIG,
+      Genres: ['科幻', '剧情'],
+      MinCommunityRating: 7.8,
+      MaxRuntimeMinutes: 120,
+      PinnedItemIds: ['101', '202'],
+    },
+  })
+  const built = buildVirtualLibraryConfig(draft)
+  assert.equal(built.error, undefined)
+  assert.deepEqual(built.config?.Genres, ['科幻', '剧情'])
+  assert.equal(built.config?.MinCommunityRating, 7.8)
+  assert.equal(built.config?.MaxRuntimeMinutes, 120)
+  assert.deepEqual(built.config?.PinnedItemIds, ['101', '202'])
+
+  assert.ok(buildVirtualLibraryConfig({ ...draft, minYear: '2025', maxYear: '2020' }).error)
+  assert.ok(buildVirtualLibraryConfig({ ...draft, minCommunityRating: '10.5' }).error)
+  assert.ok(buildVirtualLibraryConfig({ ...draft, maxItems: '501' }).error)
+  assert.ok(buildVirtualLibraryConfig({ ...draft, mode: 'taste_recommend', tasteSeedDays: '0' }).error)
+  assert.equal(buildVirtualLibraryConfig({ ...draft, mode: 'rules', tasteSeedDays: '0' }).config?.TasteSeedDays, 90)
+  assert.ok(buildVirtualLibraryConfig({ ...draft, minRuntimeMinutes: '90', maxRuntimeMinutes: '60' }).error)
+})

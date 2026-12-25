@@ -193,6 +193,20 @@ pub struct LibraryRow {
     pub last_scan_at: Option<DateTime<Utc>>,
 }
 
+impl LibraryRow {
+    pub fn is_virtual(&self) -> bool {
+        self.options
+            .get(emby_core::virtual_library::VIRTUAL_LIBRARY_OPTION_KEY)
+            .is_some_and(serde_json::Value::is_object)
+    }
+
+    pub fn virtual_library_config(
+        &self,
+    ) -> Option<emby_core::virtual_library::VirtualLibraryConfig> {
+        emby_core::virtual_library::VirtualLibraryConfig::parse_from_library_options(&self.options)
+    }
+}
+
 // ============================================================
 // sessions
 // ============================================================

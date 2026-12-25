@@ -427,7 +427,9 @@ async fn get_home_sections(
             &["markplayed"],
         );
         if let Some(obj) = section.as_object_mut() {
-            obj.insert("CollectionType".into(), json!(lib.r#type));
+            if !lib.r#type.is_empty() && lib.r#type != "mixed" {
+                obj.insert("CollectionType".into(), json!(lib.r#type));
+            }
             obj.insert("ParentId".into(), json!(lib.id.to_string()));
             obj.insert("ParentItem".into(), parent_item);
         }
@@ -549,25 +551,49 @@ async fn get_section_items(
     if let Some(lib) = libs.iter().find(|lib| {
         section_id.eq_ignore_ascii_case(&home_section_id(&format!("latestmedia:{}", lib.id)))
     }) {
-        let item_types = latest_item_types(Some(&lib.r#type), false, &[], true);
-        let sort_by = if item_types.iter().any(|item_type| item_type == "Series") {
-            "DateLastContentAdded,DateCreated"
+        let query = if let Some(vcfg) = lib.virtual_library_config() {
+            let mut query = ItemQuery {
+                user_id: Some(user_id),
+                start_index: start,
+                limit: Some(limit),
+                skip_total_count: q.enable_total_record_count == Some(false),
+                collapse_media_versions: true,
+                ..Default::default()
+            };
+            access.apply_to_item_query(&mut query);
+            crate::routes::virtual_libraries::apply_virtual_library_to_item_query(
+                &state,
+                lib,
+                &vcfg,
+                &access,
+                Some(user_id),
+                &mut query,
+                false,
+            )
+            .await?;
+            query
         } else {
-            "DateCreated"
+            let item_types = latest_item_types(Some(&lib.r#type), false, &[], true);
+            let sort_by = if item_types.iter().any(|item_type| item_type == "Series") {
+                "DateLastContentAdded,DateCreated"
+            } else {
+                "DateCreated"
+            };
+            let mut query = ItemQuery {
+                library_id: Some(lib.id),
+                item_types: Some(item_types),
+                sort_by: Some(sort_by.into()),
+                sort_order: Some("Descending".into()),
+                start_index: start,
+                limit: Some(limit),
+                skip_total_count: q.enable_total_record_count == Some(false),
+                collapse_media_versions: true,
+                ..Default::default()
+            };
+            access.apply_to_item_query(&mut query);
+            query.library_ids = None;
+            query
         };
-        let mut query = ItemQuery {
-            library_id: Some(lib.id),
-            item_types: Some(item_types),
-            sort_by: Some(sort_by.into()),
-            sort_order: Some("Descending".into()),
-            start_index: start,
-            limit: Some(limit),
-            skip_total_count: q.enable_total_record_count == Some(false),
-            collapse_media_versions: true,
-            ..Default::default()
-        };
-        access.apply_to_item_query(&mut query);
-        query.library_ids = None;
         let result = emby_db::repo::items::query_items(&state.db, &query).await?;
         let items = finalize_inline_rows(
             &state,
@@ -641,8 +667,31 @@ async fn get_user_suggestions(
     };
     access.apply_to_item_query(&mut query);
     if let Some(pid) = q.parent_id.as_deref() {
-        let _ = crate::routes::items::apply_parent_or_library_filter(&state, &mut query, pid, true)
+        if let Some((vlib, vcfg)) =
+            crate::routes::virtual_libraries::load_virtual_library_by_parent_id(&state, pid).await?
+        {
+            if q.include_item_types.is_none() && q.media_types.is_none() {
+                query.item_type = None;
+                query.item_types = None;
+                query.is_folder = None;
+            }
+            let has_explicit_client_sort =
+                q.sort_by.as_deref().is_some_and(|s| !s.trim().is_empty());
+            crate::routes::virtual_libraries::apply_virtual_library_to_item_query(
+                &state,
+                &vlib,
+                &vcfg,
+                &access,
+                Some(user_id),
+                &mut query,
+                has_explicit_client_sort,
+            )
             .await?;
+        } else {
+            let _ =
+                crate::routes::items::apply_parent_or_library_filter(&state, &mut query, pid, true)
+                    .await?;
+        }
     }
     let result = emby_db::repo::items::query_items(&state.db, &query).await?;
     let items = finalize_inline_rows(

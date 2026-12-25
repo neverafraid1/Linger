@@ -93,6 +93,7 @@ pub(crate) fn matching_libraries<'a>(
 ) -> Vec<&'a LibraryRow> {
     let mut matched: Vec<&LibraryRow> = libraries
         .iter()
+        .filter(|library| !library.is_virtual())
         .filter(|library| {
             configured_library_root_paths(&library.paths)
                 .iter()
@@ -293,7 +294,11 @@ async fn dispatch_cloud_change(
     change: &CloudFsChange,
     protection: &SharedMountProtection,
 ) -> Result<(), emby_core::error::AppError> {
-    let libraries = emby_db::repo::libraries::get_all(&state.db).await?;
+    let libraries: Vec<LibraryRow> = emby_db::repo::libraries::get_all(&state.db)
+        .await?
+        .into_iter()
+        .filter(|library| !library.is_virtual())
+        .collect();
 
     match change.kind {
         CloudFsChangeKind::Create => {
@@ -405,6 +410,7 @@ async fn cloud_path_exists(
 ) -> bool {
     let Some(root) = libraries
         .iter()
+        .filter(|library| !library.is_virtual())
         .flat_map(|library| configured_library_root_paths(&library.paths))
         .filter(|root| path.starts_with(root))
         .max_by_key(|root| root.components().count())

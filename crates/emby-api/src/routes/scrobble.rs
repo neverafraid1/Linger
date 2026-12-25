@@ -85,7 +85,7 @@ async fn get_status(
     let all_libraries = emby_db::repo::libraries::get_all(&state.db).await?;
     let mut available_libraries = Vec::new();
     for lib in all_libraries {
-        if visible_set.contains(&lib.id) {
+        if visible_set.contains(&lib.id) && !lib.is_virtual() {
             available_libraries.push(ScrobbleAvailableLibrary {
                 id: lib.id.to_string(),
                 name: lib.name,
@@ -279,6 +279,14 @@ async fn update_options(
         if kind != MediaResourceKind::Library {
             return Err(AppError::ValidationError(format!(
                 "Resource '{trimmed}' is not a library"
+            )));
+        }
+        if emby_db::repo::libraries::get_by_id(&state.db, id)
+            .await?
+            .is_some_and(|lib| lib.is_virtual())
+        {
+            return Err(AppError::ValidationError(format!(
+                "Virtual library '{trimmed}' cannot be used as a scrobble exclusion"
             )));
         }
         if !visible_set.contains(&id) {

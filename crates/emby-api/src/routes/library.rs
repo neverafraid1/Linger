@@ -101,6 +101,9 @@ async fn refresh_library(
         .map(std::path::PathBuf::from);
     if let Some(library_id) = query.library_id.as_deref() {
         let library = virtual_folder_by_id(&state, library_id).await?;
+        if library.is_virtual() {
+            return Ok(StatusCode::NO_CONTENT);
+        }
         enqueue_library_refresh(
             &state,
             Some(library.id),
@@ -295,7 +298,9 @@ pub(crate) fn collection_folder_base_item(
     }
     item.insert("DisplayPreferencesId".into(), json!(id));
     item.insert("PrimaryImageAspectRatio".into(), json!(16.0 / 9.0));
-    item.insert("CollectionType".into(), json!(lib.r#type));
+    if !lib.r#type.is_empty() && lib.r#type != "mixed" {
+        item.insert("CollectionType".into(), json!(lib.r#type));
+    }
     item.insert(
         "ImageTags".into(),
         primary_tag
@@ -401,6 +406,15 @@ async fn build_virtual_folder_items(state: &ApiState) -> AppResult<Vec<Value>> {
             virtual_folder_library_options(&lib.options, &lib.r#type, &lib.paths),
         );
         folder.insert("ItemId".into(), json!(lib.id.to_string()));
+        if lib.is_virtual() {
+            folder.insert("IsVirtual".into(), json!(true));
+            if let Some(cfg) = lib.virtual_library_config() {
+                folder.insert(
+                    "VirtualLibraryConfig".into(),
+                    json!(crate::routes::virtual_libraries::config_to_dto(&cfg)),
+                );
+            }
+        }
         if let Some((primary_item_id, primary_tag)) = primary_image {
             folder.insert("PrimaryImageItemId".into(), json!(primary_item_id));
             folder.insert("PrimaryImageTag".into(), json!(primary_tag));
@@ -560,6 +574,11 @@ async fn add_virtual_folder_path(
     require_admin(&auth)?;
     let id_str = body_id_string(&body).ok_or_else(emby_guid_format_error)?;
     let library = virtual_folder_by_id(&state, &id_str).await?;
+    if library.is_virtual() {
+        return Err(AppError::ValidationError(
+            "虚拟媒体库不支持管理物理目录".into(),
+        ));
+    }
     let supplied_path_info = body.get("PathInfo").filter(|value| !value.is_null());
     let path = match supplied_path_info {
         Some(path_info) => path_info
@@ -619,6 +638,11 @@ async fn remove_virtual_folder_path(
     let id_str = id_str.ok_or_else(emby_object_ref_error)?;
     let path = path_str.ok_or_else(|| required_path_error("mediaPath"))?;
     let library = virtual_folder_by_id(&state, &id_str).await?;
+    if library.is_virtual() {
+        return Err(AppError::ValidationError(
+            "虚拟媒体库不支持管理物理目录".into(),
+        ));
+    }
     let updated = emby_db::repo::libraries::update_locked_with(&state.db, library.id, |locked| {
         let existing_paths = library_paths(&locked.paths);
         let existing_infos = stored_path_infos(&existing_paths, &locked.options);
@@ -678,6 +702,11 @@ async fn update_virtual_folder_path(
     require_admin(&auth)?;
     let id_str = body_id_string(&body).ok_or_else(emby_object_ref_error)?;
     let library = virtual_folder_by_id(&state, &id_str).await?;
+    if library.is_virtual() {
+        return Err(AppError::ValidationError(
+            "虚拟媒体库不支持管理物理目录".into(),
+        ));
+    }
     let path_info = body
         .get("PathInfo")
         .ok_or_else(|| required_path_error("path"))?;

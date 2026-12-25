@@ -144,6 +144,7 @@ fn build_api_routes() -> Router<ApiState> {
         .merge(routes::sessions::router())
         .merge(routes::items::router())
         .merge(routes::library::router())
+        .merge(routes::virtual_libraries::router())
         .merge(routes::browse::router())
         .merge(routes::taxonomy::router())
         .merge(routes::streaming::router())
