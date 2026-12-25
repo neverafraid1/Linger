@@ -16,6 +16,7 @@ pub struct PosterizarrConfig {
     pub api_key: String,
     pub timeout_ms: u64,
     pub auto_dispatch: bool,
+    pub dispatch_episodes: bool,
     pub enable_ws_sync: bool,
 }
 
@@ -27,6 +28,7 @@ impl Default for PosterizarrConfig {
             api_key: String::new(),
             timeout_ms: 5000,
             auto_dispatch: false,
+            dispatch_episodes: false,
             enable_ws_sync: false,
         }
     }
@@ -36,6 +38,8 @@ impl std::fmt::Debug for PosterizarrConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("PosterizarrConfig")
             .field("enabled", &self.enabled)
+            .field("auto_dispatch", &self.auto_dispatch)
+            .field("dispatch_episodes", &self.dispatch_episodes)
             .field("enable_ws_sync", &self.enable_ws_sync)
             .finish_non_exhaustive()
     }
@@ -114,6 +118,7 @@ impl PosterizarrConfig {
                 .unwrap_or(self.timeout_ms)
                 .clamp(1000, 30000),
             auto_dispatch: patch.auto_dispatch.unwrap_or(self.auto_dispatch),
+            dispatch_episodes: patch.dispatch_episodes.unwrap_or(self.dispatch_episodes),
             enable_ws_sync: patch.enable_ws_sync.unwrap_or(self.enable_ws_sync),
         })
     }
@@ -129,6 +134,7 @@ impl PosterizarrConfig {
             api_key: self.api_key.clone(),
             timeout_ms: self.timeout_ms,
             auto_dispatch: self.auto_dispatch,
+            dispatch_episodes: self.dispatch_episodes,
         }
     }
 
@@ -143,6 +149,7 @@ impl PosterizarrConfig {
             has_api_key: !self.api_key.is_empty(),
             timeout_ms: self.timeout_ms,
             auto_dispatch: self.auto_dispatch,
+            dispatch_episodes: self.dispatch_episodes,
             enable_ws_sync: self.enable_ws_sync,
             ws_status,
             last_error,
@@ -207,6 +214,37 @@ mod tests {
             }),
             Err(AppError::Conflict(_))
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn dispatch_episodes_defaults_false_for_legacy_json_and_merges_updates() -> AppResult<()> {
+        let legacy: PosterizarrConfig = serde_json::from_str(
+            r#"{"Enabled":true,"ServerUrl":"https://poster.example","AutoDispatch":true}"#,
+        )
+        .expect("legacy Posterizarr config JSON must deserialize");
+        assert!(!legacy.dispatch_episodes);
+        assert!(!legacy.to_runtime_config().dispatch_episodes);
+        assert!(
+            !legacy
+                .to_view(PosterizarrWsStatus::Disabled, None)
+                .dispatch_episodes
+        );
+
+        let enabled = legacy.merge_update(Patch {
+            dispatch_episodes: Some(true),
+            ..Default::default()
+        })?;
+        assert!(enabled.dispatch_episodes);
+        assert!(enabled.to_runtime_config().dispatch_episodes);
+        assert!(
+            enabled
+                .to_view(PosterizarrWsStatus::Disabled, None)
+                .dispatch_episodes
+        );
+
+        let preserved = enabled.merge_update(Patch::default())?;
+        assert!(preserved.dispatch_episodes);
         Ok(())
     }
 }

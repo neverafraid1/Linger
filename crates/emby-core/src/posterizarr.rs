@@ -5,6 +5,7 @@ pub struct PosterizarrRuntimeConfig {
     pub api_key: String,
     pub timeout_ms: u64,
     pub auto_dispatch: bool,
+    pub dispatch_episodes: bool,
 }
 
 impl std::fmt::Debug for PosterizarrRuntimeConfig {
@@ -12,6 +13,7 @@ impl std::fmt::Debug for PosterizarrRuntimeConfig {
         f.debug_struct("PosterizarrRuntimeConfig")
             .field("enabled", &self.enabled)
             .field("auto_dispatch", &self.auto_dispatch)
+            .field("dispatch_episodes", &self.dispatch_episodes)
             .field("timeout_ms", &self.timeout_ms)
             .finish_non_exhaustive()
     }

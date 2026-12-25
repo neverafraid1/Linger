@@ -32,7 +32,7 @@ pub enum PosterizarrFetchResult {
     Error(String),
 }
 
-#[derive(Default)]
+#[derive(Debug, Default, PartialEq, Eq)]
 pub struct AssetIds {
     pub tmdb: Option<u64>,
     pub tvdb: Option<u64>,
@@ -71,6 +71,27 @@ fn signature(data: &[u8]) -> Option<&'static str> {
     }
 }
 
+fn is_non_image_content_type(content_type: Option<&str>) -> bool {
+    let Some(raw) = content_type else {
+        return false;
+    };
+    let mime = raw
+        .split(';')
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    mime.starts_with("text/")
+        || matches!(
+            mime.as_str(),
+            "application/json"
+                | "application/problem+json"
+                | "application/xml"
+                | "application/xhtml+xml"
+                | "application/javascript"
+        )
+}
+
 pub async fn read_asset(mut response: Response) -> Result<(Vec<u8>, &'static str), &'static str> {
     if response.status() != StatusCode::OK {
         return Err("Asset request failed");
@@ -78,6 +99,12 @@ pub async fn read_asset(mut response: Response) -> Result<(Vec<u8>, &'static str
     if response.content_length().is_some_and(|n| n > LIMIT as u64) {
         return Err("Asset too large");
     }
+    let non_image_content_type = is_non_image_content_type(
+        response
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok()),
+    );
     let mut bytes = Vec::new();
     while let Some(chunk) = response.chunk().await.map_err(|_| "Asset read failed")? {
         if chunk.len() > LIMIT - bytes.len() {
@@ -85,7 +112,11 @@ pub async fn read_asset(mut response: Response) -> Result<(Vec<u8>, &'static str
         }
         bytes.extend_from_slice(&chunk);
     }
-    let mime = signature(&bytes).ok_or("Invalid raster image")?;
+    let mime = match signature(&bytes) {
+        Some(mime) => mime,
+        None if non_image_content_type => return Err("Asset response is not an image"),
+        None => return Err("Invalid raster image"),
+    };
     Ok((bytes, mime))
 }
 
@@ -223,6 +254,7 @@ mod tests {
             api_key: "test-key".into(),
             timeout_ms: 2000,
             auto_dispatch: false,
+            dispatch_episodes: false,
         })
         .map_err(anyhow::Error::msg)?;
         let server = async {
@@ -304,5 +336,59 @@ mod tests {
             asset(MediaType::Series, "Backdrop"),
             Some(("show", "background"))
         );
+        assert!(is_non_image_content_type(Some("text/html; charset=utf-8")));
+        assert!(is_non_image_content_type(Some("application/json")));
+        assert!(!is_non_image_content_type(Some("image/jpeg")));
+        assert!(!is_non_image_content_type(Some("application/octet-stream")));
+        assert!(!is_non_image_content_type(None));
+    }
+
+    #[tokio::test]
+    async fn read_asset_rejects_html_spa_fallback_with_clear_error() -> anyhow::Result<()> {
+        let cases: &[(&str, &[u8], Result<&'static str, &'static str>)] = &[
+            (
+                "text/html; charset=utf-8",
+                b"<!doctype html><html><body>SPA</body></html>",
+                Err("Asset response is not an image"),
+            ),
+            (
+                "application/octet-stream",
+                b"not-a-raster-image",
+                Err("Invalid raster image"),
+            ),
+            ("text/plain", b"GIF89a", Ok("image/gif")),
+        ];
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let url = format!("http://{}/asset", listener.local_addr()?);
+        let client = http_client(2000, "").map_err(anyhow::Error::msg)?;
+
+        for &(content_type, body, expected) in cases {
+            let server = async {
+                let (mut stream, _) = listener.accept().await?;
+                let mut reader = BufReader::new(&mut stream);
+                let mut headers = String::new();
+                while !headers.ends_with("\r\n\r\n") {
+                    assert_ne!(reader.read_line(&mut headers).await?, 0);
+                }
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                stream.write_all(head.as_bytes()).await?;
+                stream.write_all(body).await?;
+                Ok::<_, std::io::Error>(())
+            };
+            let fetch = async {
+                let response = client.get(&url).send().await?;
+                Ok::<_, reqwest::Error>(read_asset(response).await)
+            };
+            let (served, outcome) = tokio::time::timeout(Duration::from_secs(5), async {
+                tokio::join!(server, fetch)
+            })
+            .await?;
+            served?;
+            assert_eq!(outcome?.map(|(_, mime)| mime), expected);
+        }
+        Ok(())
     }
 }

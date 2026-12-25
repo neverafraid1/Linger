@@ -5,13 +5,16 @@ use emby_core::{error::AppResult, state::AppState};
 use emby_db::{
     models::LibraryRow,
     repo::{
-        libraries,
+        items, libraries,
         posterizarr::{AssetLookup, find_assets},
     },
 };
 use emby_dto::admin::PosterizarrWsStatus as Status;
 use emby_metadata::{
-    posterizarr::{http_client, read_asset},
+    posterizarr::{
+        AssetIds, PosterizarrFetchResult, PosterizarrImageFetcher, http_client, read_asset,
+    },
+    provider::MediaType,
     scraper::ScrapeOptions,
 };
 use emby_scanner::provider_ids::{extract_provider_ids_from_text, strip_provider_id_tags};
@@ -156,21 +159,52 @@ impl Event {
     }
 }
 
-#[derive(PartialEq, Eq, Clone, Copy)]
+#[derive(Debug, PartialEq, Eq, Clone)]
 struct Target {
     item_id: i64,
     entity_id: i64,
+    media_type: MediaType,
     kind: &'static str,
+    library_name: String,
 }
 
-async fn resolve(state: &AppState, event: &Event) -> AppResult<Option<Target>> {
-    let folder = event
-        .folder_name
+fn folder_basename(folder_name: &str) -> &str {
+    folder_name
         .trim_end_matches(['/', '\\'])
         .rsplit(['/', '\\'])
         .next()
         .unwrap_or_default()
-        .trim();
+        .trim()
+}
+
+fn parse_positive_u64(raw: &str) -> Option<u64> {
+    raw.trim().parse::<u64>().ok().filter(|n| *n > 0)
+}
+
+fn json_provider_u64(ids: &serde_json::Value, key: &str) -> Option<u64> {
+    let obj = ids.as_object()?;
+    obj.iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case(key))
+        .and_then(|(_, value)| {
+            value
+                .as_u64()
+                .filter(|n| *n > 0)
+                .or_else(|| value.as_str().and_then(parse_positive_u64))
+        })
+}
+
+fn media_type_for_item(item_type: &str) -> Option<MediaType> {
+    match item_type {
+        "Movie" => Some(MediaType::Movie),
+        "Series" => Some(MediaType::Series),
+        "Season" => Some(MediaType::Season),
+        "Episode" => Some(MediaType::Episode),
+        _ => None,
+    }
+}
+
+async fn resolve(state: &AppState, event: &Event) -> AppResult<Option<Target>> {
+    let folder = folder_basename(&event.folder_name);
     let title = strip_provider_id_tags(folder);
     let ids = extract_provider_ids_from_text(folder);
     let tmdb = ids.get("Tmdb").map(String::as_str);
@@ -191,6 +225,9 @@ async fn resolve(state: &AppState, event: &Event) -> AppResult<Option<Target>> {
             let Some((item_type, kind)) = event.scoped(lib) else {
                 continue;
             };
+            let Some(media_type) = media_type_for_item(item_type) else {
+                continue;
+            };
             let lookup = AssetLookup {
                 library_id: lib.id,
                 item_type,
@@ -209,7 +246,9 @@ async fn resolve(state: &AppState, event: &Event) -> AppResult<Option<Target>> {
                 found = Some(Target {
                     item_id,
                     entity_id,
+                    media_type,
                     kind,
+                    library_name: lib.name.clone(),
                 });
             }
         }
@@ -220,10 +259,99 @@ async fn resolve(state: &AppState, event: &Event) -> AppResult<Option<Target>> {
     Ok(None)
 }
 
+async fn resolve_asset_ids(state: &AppState, event: &Event, target: &Target) -> AssetIds {
+    let folder = folder_basename(&event.folder_name);
+    let extracted = extract_provider_ids_from_text(folder);
+    let mut tmdb = extracted
+        .get("Tmdb")
+        .map(String::as_str)
+        .and_then(parse_positive_u64);
+    let mut tvdb = extracted
+        .get("Tvdb")
+        .map(String::as_str)
+        .and_then(parse_positive_u64);
+    let (season, episode) = match target.media_type {
+        MediaType::Season => (event.season_number, None),
+        MediaType::Episode => (event.season_number, event.episode_number),
+        _ => (None, None),
+    };
+
+    if tmdb.is_none() || tvdb.is_none() {
+        // For Season/Episode assets, Posterizarr indexes by the parent Series
+        // TMDB/TVDB ID alongside the event's season/episode numbers.
+        let provider_source_id = match target.media_type {
+            MediaType::Season | MediaType::Episode => items::get_by_id(&state.db, target.item_id)
+                .await
+                .ok()
+                .flatten()
+                .and_then(|row| row.series_id),
+            _ => Some(target.item_id),
+        };
+        if let Some(version_id) = provider_source_id
+            && let Ok(Some(provider_ids)) =
+                items::get_provider_ids_for_version(&state.db, version_id).await
+        {
+            if tmdb.is_none() {
+                tmdb = json_provider_u64(&provider_ids, "Tmdb");
+            }
+            if tvdb.is_none() {
+                tvdb = json_provider_u64(&provider_ids, "Tvdb");
+            }
+        }
+    }
+
+    AssetIds {
+        tmdb,
+        tvdb,
+        season,
+        episode,
+    }
+}
+
+struct AssetDownload<'a> {
+    media: MediaType,
+    kind: &'static str,
+    ids: AssetIds,
+    library: Option<&'a str>,
+    encoded_path: &'a str,
+}
+
+async fn download_asset(
+    cfg: &PosterizarrConfig,
+    fetcher: &PosterizarrImageFetcher,
+    client: &reqwest::Client,
+    req: &AssetDownload<'_>,
+) -> Result<(Vec<u8>, &'static str), &'static str> {
+    // Prefer Posterizarr's API-key-authenticated provider endpoint so custom
+    // `AssetPath` roots and BasicAuth setups never hit the SPA fallback on
+    // `/poster_assets/...`.
+    if (req.ids.tmdb.is_some() || req.ids.tvdb.is_some())
+        && let PosterizarrFetchResult::Hit {
+            bytes,
+            content_type,
+        } = fetcher
+            .fetch_existing_asset(req.media, req.kind, &req.ids, req.library)
+            .await
+    {
+        return Ok((bytes, content_type));
+    }
+
+    let response = client
+        .get(format!(
+            "{}/poster_assets/{}",
+            cfg.server_url, req.encoded_path
+        ))
+        .send()
+        .await
+        .map_err(|_| "Asset download failed")?;
+    read_asset(response).await
+}
+
 async fn apply(
     state: &AppState,
     service: &PosterizarrService,
     cfg: &Arc<PosterizarrConfig>,
+    fetcher: &PosterizarrImageFetcher,
     client: &reqwest::Client,
     event: Event,
 ) -> Result<Option<i64>, &'static str> {
@@ -234,16 +362,22 @@ async fn apply(
     else {
         return Ok(None);
     };
-    let response = client
-        .get(format!("{}/poster_assets/{path}", cfg.server_url))
-        .send()
-        .await
-        .map_err(|_| "Asset download failed")?;
-    let (bytes, mime) = read_asset(response).await?;
+    let ids = resolve_asset_ids(state, &event, &target).await;
+    let request = AssetDownload {
+        media: target.media_type,
+        kind: target.kind,
+        ids,
+        library: event
+            .library_name
+            .as_deref()
+            .or(Some(target.library_name.as_str())),
+        encoded_path: &path,
+    };
+    let (bytes, mime) = download_asset(cfg, fetcher, client, &request).await?;
     if resolve(state, &event)
         .await
         .map_err(|_| "Asset recheck failed")?
-        != Some(target)
+        != Some(target.clone())
         || !Arc::ptr_eq(cfg, &service.config())
     {
         return Ok(None);
@@ -291,6 +425,7 @@ async fn session(
     .await
     .map_err(|_| "WebSocket timed out")?
     .map_err(|_| "WebSocket connection failed")?;
+    let fetcher = PosterizarrImageFetcher::new(config.to_runtime_config())?;
     let client = http_client(config.timeout_ms, &config.api_key)?;
     service.status(config, Status::Connected, None);
     let mut ping = tokio::time::interval(Duration::from_secs(30));
@@ -320,7 +455,7 @@ async fn session(
             continue;
         }
         let start = Instant::now();
-        match apply(state, service, config, &client, event).await {
+        match apply(state, service, config, &fetcher, &client, event).await {
             Ok(Some(id)) => service.record("ws_applied", Some(id), start, None),
             Ok(None) => service.record("ws_skipped", None, start, None),
             Err(error) => service.record("ws_error", None, start, Some(error)),
@@ -426,5 +561,186 @@ mod tests {
         assert_eq!(event.target("tvshows"), Some(("Series", "Primary")));
         event.asset_type = "show_background".into();
         assert_eq!(event.target("tvshows"), Some(("Series", "Backdrop")));
+    }
+
+    async fn serve_requests<F>(
+        listener: &tokio::net::TcpListener,
+        count: usize,
+        mut respond: F,
+    ) -> std::io::Result<Vec<String>>
+    where
+        F: FnMut(&str, &str) -> (u16, &'static str, Vec<u8>),
+    {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        let mut seen = Vec::with_capacity(count);
+        for _ in 0..count {
+            let (mut stream, _) = listener.accept().await?;
+            let mut reader = BufReader::new(&mut stream);
+            let mut headers = String::new();
+            while !headers.ends_with("\r\n\r\n") {
+                if reader.read_line(&mut headers).await? == 0 {
+                    break;
+                }
+            }
+            let request_line = headers.lines().next().unwrap_or_default().to_owned();
+            let (status, content_type, body) = respond(&request_line, &headers);
+            seen.push(request_line);
+            let head = format!(
+                "HTTP/1.1 {status} Reply\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            stream.write_all(head.as_bytes()).await?;
+            stream.write_all(&body).await?;
+        }
+        Ok(seen)
+    }
+
+    fn test_config(addr: std::net::SocketAddr) -> PosterizarrConfig {
+        PosterizarrConfig {
+            enabled: true,
+            server_url: format!("http://{addr}"),
+            api_key: "ws-secret-key".into(),
+            timeout_ms: 2000,
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn downloads_via_provider_api_when_poster_assets_is_spa_html_or_unauthorized() {
+        for (poster_status, poster_ct, poster_body) in [
+            (
+                200_u16,
+                "text/html; charset=utf-8",
+                b"<!doctype html><html><body>SPA</body></html>".to_vec(),
+            ),
+            (401_u16, "text/plain", b"Unauthorized".to_vec()),
+        ] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind listener");
+            let cfg = test_config(listener.local_addr().expect("local addr"));
+            let fetcher = PosterizarrImageFetcher::new(cfg.to_runtime_config())
+                .expect("build provider fetcher");
+            let client = http_client(cfg.timeout_ms, &cfg.api_key).expect("build http client");
+
+            let png_bytes = b"\x89PNG\r\n\x1a\nfake-png".to_vec();
+            let expected_png = png_bytes.clone();
+            let server = serve_requests(&listener, 1, move |line, headers| {
+                if line.starts_with("GET /api/provider/v1/asset/show/1396?") {
+                    assert!(line.contains("asset_type=season"));
+                    assert!(line.contains("provider=tmdb"));
+                    assert!(line.contains("create=false"));
+                    assert!(line.contains("season_number=1"));
+                    assert!(headers.to_lowercase().contains("x-api-key: ws-secret-key"));
+                    (200, "image/png", png_bytes.clone())
+                } else {
+                    (poster_status, poster_ct, poster_body.clone())
+                }
+            });
+            let req = AssetDownload {
+                media: MediaType::Season,
+                kind: "Primary",
+                ids: AssetIds {
+                    tmdb: Some(1396),
+                    tvdb: None,
+                    season: Some(1),
+                    episode: None,
+                },
+                library: Some("TV"),
+                encoded_path: "TV/Show/Season01.png",
+            };
+            let (served, result) = tokio::time::timeout(Duration::from_secs(5), async {
+                tokio::join!(server, download_asset(&cfg, &fetcher, &client, &req))
+            })
+            .await
+            .expect("test must not time out");
+            let requests = served.expect("mock server succeeded");
+            assert_eq!(requests.len(), 1);
+            assert!(requests[0].starts_with("GET /api/provider/v1/asset/show/1396?"));
+            let (bytes, mime) = result.expect("provider API download must succeed");
+            assert_eq!(bytes, expected_png);
+            assert_eq!(mime, "image/png");
+        }
+    }
+
+    #[tokio::test]
+    async fn falls_back_to_poster_assets_when_provider_api_returns_404() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind listener");
+        let cfg = test_config(listener.local_addr().expect("local addr"));
+        let fetcher =
+            PosterizarrImageFetcher::new(cfg.to_runtime_config()).expect("build provider fetcher");
+        let client = http_client(cfg.timeout_ms, &cfg.api_key).expect("build http client");
+
+        let server = serve_requests(&listener, 2, |line, headers| {
+            assert!(headers.to_lowercase().contains("x-api-key: ws-secret-key"));
+            if line.starts_with("GET /api/provider/v1/asset/movie/42?") {
+                (404, "application/json", b"{}".to_vec())
+            } else if line.starts_with("GET /poster_assets/Movies/Title.gif ") {
+                (200, "image/gif", b"GIF89a".to_vec())
+            } else {
+                panic!("unexpected request: {line}");
+            }
+        });
+        let req = AssetDownload {
+            media: MediaType::Movie,
+            kind: "Primary",
+            ids: AssetIds {
+                tmdb: Some(42),
+                tvdb: None,
+                season: None,
+                episode: None,
+            },
+            library: Some("Movies"),
+            encoded_path: "Movies/Title.gif",
+        };
+        let (served, result) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(server, download_asset(&cfg, &fetcher, &client, &req))
+        })
+        .await
+        .expect("test must not time out");
+        let requests = served.expect("mock server succeeded");
+        assert_eq!(requests.len(), 2);
+        assert!(requests[0].starts_with("GET /api/provider/v1/asset/movie/42?"));
+        assert!(requests[1].starts_with("GET /poster_assets/Movies/Title.gif "));
+        let (bytes, mime) = result.expect("fallback download must succeed");
+        assert_eq!(bytes, b"GIF89a");
+        assert_eq!(mime, "image/gif");
+    }
+
+    #[tokio::test]
+    async fn reports_non_image_error_when_fallback_returns_spa_html() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind listener");
+        let cfg = test_config(listener.local_addr().expect("local addr"));
+        let fetcher =
+            PosterizarrImageFetcher::new(cfg.to_runtime_config()).expect("build provider fetcher");
+        let client = http_client(cfg.timeout_ms, &cfg.api_key).expect("build http client");
+
+        let server = serve_requests(&listener, 1, |line, _| {
+            assert!(line.starts_with("GET /poster_assets/Movies/NoId.jpg "));
+            (
+                200,
+                "text/html; charset=utf-8",
+                b"<!doctype html><html></html>".to_vec(),
+            )
+        });
+        let req = AssetDownload {
+            media: MediaType::Movie,
+            kind: "Primary",
+            ids: AssetIds::default(),
+            library: Some("Movies"),
+            encoded_path: "Movies/NoId.jpg",
+        };
+        let (served, result) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(server, download_asset(&cfg, &fetcher, &client, &req))
+        })
+        .await
+        .expect("test must not time out");
+        served.expect("mock server succeeded");
+        assert_eq!(result, Err("Asset response is not an image"));
     }
 }

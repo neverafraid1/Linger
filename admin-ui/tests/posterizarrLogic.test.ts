@@ -5,7 +5,8 @@ import { AVAILABLE_IMAGE_FETCHERS, DEFAULT_IMAGE_FETCHERS } from '../src/types/l
 
 const base = {
   Enabled: true, ServerUrl: 'https://EXAMPLE.com:443/base', HasApiKey: true,
-  TimeoutMs: 5000, AutoDispatch: false, EnableWsSync: false, WsStatus: 'disabled' as const, LastError: null,
+  TimeoutMs: 5000, AutoDispatch: false, DispatchEpisodes: false, EnableWsSync: false,
+  WsStatus: 'disabled' as const, LastError: null,
 }
 
 test('draft key is scoped and saves use the original origin', () => {
@@ -21,6 +22,17 @@ test('draft key is scoped and saves use the original origin', () => {
   for (const raw of ['ftp://host', 'http://user@host', 'https://host?a', 'https://host\n']) {
     assert.equal(originOf(raw), null)
   }
+})
+
+test('DispatchEpisodes defaults false and is sent only on config update', () => {
+  const draft = draftOf(base)
+  assert.equal(draft.DispatchEpisodes, false)
+  assert.equal(updatePayload(base, draft).DispatchEpisodes, false)
+
+  const toggled = editDraft(draft, { AutoDispatch: true, DispatchEpisodes: true })
+  assert.equal(updatePayload(base, toggled).AutoDispatch, true)
+  assert.equal(updatePayload(base, toggled).DispatchEpisodes, true)
+  assert.equal('DispatchEpisodes' in testPayload(base, toggled), false)
 })
 
 test('Posterizarr and Bangumi are available but unchecked by default', () => {

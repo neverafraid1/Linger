@@ -642,9 +642,11 @@ async fn posterizarr_asset_updated_respects_scope_and_lock() -> Result<()> {
         changed(&mut updates, on).await?;
         assert_eq!(f.recv().await?, "connected");
         let request = f.recv().await?;
-        assert_eq!(
-            request["url"],
-            "/poster_assets/Movies/Title%20%26%20Art.png"
+        assert!(
+            request["url"]
+                .as_str()
+                .context("asset URL")?
+                .starts_with("/api/provider/v1/asset/movie/41?")
         );
         assert_eq!(request["authenticated"], true);
         assert!(f.events.try_recv().is_err());

@@ -136,6 +136,9 @@ export default function PosterizarrPage() {
                 <div className="space-y-4">
                   <SwitchRow label="自动请求生成" hint="缺少主图时通知 Posterizarr。强制刷新图片时也会检查背景图。"
                     checked={draft.AutoDispatch} onCheckedChange={AutoDispatch => edit({ AutoDispatch })} />
+                  <SwitchRow label="单集标题卡派单" hint="同时为单集派发制图任务（仅在 Posterizarr 开启 TitleCards 时建议开启）"
+                    disabled={!draft.AutoDispatch}
+                    checked={draft.DispatchEpisodes} onCheckedChange={DispatchEpisodes => edit({ DispatchEpisodes })} />
                   <SwitchRow label="实时同步" hint="通过 WebSocket 接收图片更新，跳过已锁定条目。"
                     checked={draft.EnableWsSync} onCheckedChange={EnableWsSync => edit({ EnableWsSync })} />
                   <div className="flex items-center gap-2 text-xs text-ink-muted" aria-live="polite">

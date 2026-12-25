@@ -22,6 +22,8 @@ pub struct PosterizarrConfigView {
     #[cfg_attr(feature = "ts-bindings", ts(type = "number"))]
     pub timeout_ms: u64,
     pub auto_dispatch: bool,
+    #[serde(default)]
+    pub dispatch_episodes: bool,
     pub enable_ws_sync: bool,
     pub ws_status: PosterizarrWsStatus,
     pub last_error: Option<String>,
@@ -47,6 +49,8 @@ pub struct UpdatePosterizarrConfigPayload {
     pub timeout_ms: Option<u64>,
     #[cfg_attr(feature = "ts-bindings", ts(optional = nullable))]
     pub auto_dispatch: Option<bool>,
+    #[cfg_attr(feature = "ts-bindings", ts(optional = nullable))]
+    pub dispatch_episodes: Option<bool>,
     #[cfg_attr(feature = "ts-bindings", ts(optional = nullable))]
     pub enable_ws_sync: Option<bool>,
 }

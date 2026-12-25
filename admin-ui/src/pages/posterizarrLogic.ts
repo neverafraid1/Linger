@@ -13,8 +13,8 @@ export function originOf(raw: string) {
 }
 
 export function draftOf(config: PosterizarrConfigView) {
-  const { Enabled, ServerUrl, TimeoutMs, AutoDispatch, EnableWsSync } = config
-  return { Enabled, ServerUrl, TimeoutMs, AutoDispatch, EnableWsSync, ApiKey: '', ClearApiKey: false }
+  const { Enabled, ServerUrl, TimeoutMs, AutoDispatch, DispatchEpisodes, EnableWsSync } = config
+  return { Enabled, ServerUrl, TimeoutMs, AutoDispatch, DispatchEpisodes, EnableWsSync, ApiKey: '', ClearApiKey: false }
 }
 
 export type Draft = ReturnType<typeof draftOf>
@@ -33,9 +33,9 @@ export function testPayload(base: PosterizarrConfigView, draft: Draft): Posteriz
 }
 
 export function updatePayload(base: PosterizarrConfigView, draft: Draft): UpdatePosterizarrConfigPayload {
-  const { Enabled, AutoDispatch, EnableWsSync } = draft
+  const { Enabled, AutoDispatch, DispatchEpisodes, EnableWsSync } = draft
   return {
-    ...testPayload(base, draft), Enabled, AutoDispatch, EnableWsSync,
+    ...testPayload(base, draft), Enabled, AutoDispatch, DispatchEpisodes, EnableWsSync,
     ExpectedServerOrigin: originOf(base.ServerUrl) ?? '',
   }
 }
