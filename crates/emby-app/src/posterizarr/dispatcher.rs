@@ -20,7 +20,27 @@ use tokio::sync::{mpsc, watch};
 
 use super::{PosterizarrService, post_arr};
 
-const WINDOW: Duration = Duration::from_secs(60);
+const WINDOW: Duration = Duration::from_secs(120);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum DispatchKey {
+    Movie(i64),
+    Season {
+        series_entity_id: i64,
+        season: i32,
+    },
+    Episode {
+        series_entity_id: i64,
+        season: i32,
+        episode: i32,
+    },
+}
+
+struct DispatchPlan {
+    body: Value,
+    check_key: DispatchKey,
+    record_keys: Vec<DispatchKey>,
+}
 
 pub async fn emit_for_outcome(
     state: &AppState,
@@ -50,15 +70,23 @@ pub async fn emit_for_outcome(
     }
 }
 
-fn admit(seen: &DashMap<i64, Instant>, id: i64, force: bool, now: Instant) -> bool {
+fn admit(
+    seen: &DashMap<DispatchKey, Instant>,
+    check_key: DispatchKey,
+    record_keys: &[DispatchKey],
+    force: bool,
+    now: Instant,
+) -> bool {
     if !force
         && seen
-            .get(&id)
+            .get(&check_key)
             .is_some_and(|last| now.duration_since(*last) < WINDOW)
     {
         return false;
     }
-    seen.insert(id, now);
+    for &key in record_keys {
+        seen.insert(key, now);
+    }
     true
 }
 
@@ -79,15 +107,32 @@ pub async fn run(
                 let Some(event) = event else { break };
                 let cfg = service.config();
                 let start = Instant::now();
-                if !cfg.enabled || !cfg.auto_dispatch || !admit(&seen, event.entity_id, event.force, start) {
+                if !cfg.enabled || !cfg.auto_dispatch {
+                    continue;
+                }
+                let plan = tokio::select! {
+                    _ = stop.changed() => break,
+                    res = payload(&state, &event) => match res {
+                        Ok(plan) => plan,
+                        Err(_) => {
+                            service.record(
+                                "dispatch",
+                                Some(event.item_id),
+                                start,
+                                Some("Item unavailable or ineligible"),
+                            );
+                            continue;
+                        }
+                    }
+                };
+                if !admit(&seen, plan.check_key, &plan.record_keys, event.force, start) {
                     continue;
                 }
                 let dispatch = async {
-                    let body = payload(&state, &event).await.map_err(|_| "Item unavailable or ineligible")?;
                     if !Arc::ptr_eq(&cfg, &service.config()) {
                         return Err("Configuration changed");
                     }
-                    post_arr(&cfg, &body).await
+                    post_arr(&cfg, &plan.body).await
                 };
                 tokio::select! {
                     _ = stop.changed() => break,
@@ -109,7 +154,7 @@ async fn item(state: &AppState, id: Option<i64>, library: i64) -> AppResult<Medi
         .ok_or_else(unavailable)
 }
 
-async fn payload(state: &AppState, event: &PosterizarrDispatchEvent) -> AppResult<Value> {
+async fn payload(state: &AppState, event: &PosterizarrDispatchEvent) -> AppResult<DispatchPlan> {
     let row = item(state, Some(event.item_id), event.library_id).await?;
     let lib = libraries::get_by_id(&state.db, row.library_id)
         .await?
@@ -125,10 +170,15 @@ async fn payload(state: &AppState, event: &PosterizarrDispatchEvent) -> AppResul
         return Err(unavailable());
     }
     if row.r#type == "Movie" {
-        return Ok(json!({
-            "eventType": "Download", "isUpgrade": false, "movie": identity(&row)?,
-            "movieFile": file(&row),
-        }));
+        let key = DispatchKey::Movie(row.entity_id);
+        return Ok(DispatchPlan {
+            body: json!({
+                "eventType": "Download", "isUpgrade": false, "movie": identity(&row)?,
+                "movieFile": file(&row),
+            }),
+            check_key: key,
+            record_keys: vec![key],
+        });
     }
     let episode = representative(state, &row).await?;
     let series_id = if row.r#type == "Series" {
@@ -148,11 +198,29 @@ async fn payload(state: &AppState, event: &PosterizarrDispatchEvent) -> AppResul
             .ok_or_else(unavailable)?,
     };
     let number = episode.index_number.ok_or_else(unavailable)?;
-    Ok(json!({
-        "eventType": "Download", "isUpgrade": false, "series": identity(&series)?,
-        "episodes": [{"id":episode.id, "title":episode.name, "seasonNumber":season, "episodeNumber":number}],
-        "episodeFile": file(&episode),
-    }))
+    let season_key = DispatchKey::Season {
+        series_entity_id: series.entity_id,
+        season,
+    };
+    let episode_key = DispatchKey::Episode {
+        series_entity_id: series.entity_id,
+        season,
+        episode: number,
+    };
+    let check_key = if row.r#type == "Episode" {
+        episode_key
+    } else {
+        season_key
+    };
+    Ok(DispatchPlan {
+        body: json!({
+            "eventType": "Download", "isUpgrade": false, "series": identity(&series)?,
+            "episodes": [{"id":episode.id, "title":episode.name, "seasonNumber":season, "episodeNumber":number}],
+            "episodeFile": file(&episode),
+        }),
+        check_key,
+        record_keys: vec![season_key, episode_key],
+    })
 }
 
 async fn representative(state: &AppState, row: &MediaItemRow) -> AppResult<MediaItemRow> {
@@ -208,14 +276,90 @@ mod tests {
     use super::*;
 
     #[test]
-    fn dedup_is_per_entity_forceable_and_expires() {
+    fn dedup_is_per_target_forceable_and_expires_after_120s() {
         let seen = DashMap::new();
         let now = Instant::now();
-        assert!(admit(&seen, 1, false, now));
-        assert!(!admit(&seen, 1, false, now + Duration::from_secs(59)));
-        assert!(admit(&seen, 2, false, now));
-        assert!(admit(&seen, 1, false, now + WINDOW));
-        assert!(admit(&seen, 1, true, now + WINDOW));
+        let movie_a = DispatchKey::Movie(1);
+        let movie_b = DispatchKey::Movie(2);
+        assert!(admit(&seen, movie_a, &[movie_a], false, now));
+        assert!(!admit(
+            &seen,
+            movie_a,
+            &[movie_a],
+            false,
+            now + Duration::from_secs(119)
+        ));
+        assert!(admit(&seen, movie_b, &[movie_b], false, now));
+        assert!(admit(&seen, movie_a, &[movie_a], false, now + WINDOW));
+        assert!(admit(&seen, movie_a, &[movie_a], true, now + WINDOW));
+    }
+
+    #[test]
+    fn tv_dedup_coalesces_series_season_and_representative_episode_but_keeps_distinct_seasons_and_episodes()
+     {
+        let seen = DashMap::new();
+        let now = Instant::now();
+        let s1 = DispatchKey::Season {
+            series_entity_id: 10,
+            season: 1,
+        };
+        let s2 = DispatchKey::Season {
+            series_entity_id: 10,
+            season: 2,
+        };
+        let s1e1 = DispatchKey::Episode {
+            series_entity_id: 10,
+            season: 1,
+            episode: 1,
+        };
+        let s1e2 = DispatchKey::Episode {
+            series_entity_id: 10,
+            season: 1,
+            episode: 2,
+        };
+
+        // Series dispatch (represented by S01E01) covers Season 1 and S01E01 within 120s.
+        assert!(admit(&seen, s1, &[s1, s1e1], false, now));
+        assert!(!admit(
+            &seen,
+            s1,
+            &[s1, s1e1],
+            false,
+            now + Duration::from_secs(30)
+        ));
+        assert!(!admit(
+            &seen,
+            s1e1,
+            &[s1, s1e1],
+            false,
+            now + Duration::from_secs(30)
+        ));
+        // Distinct season and distinct episode are still admitted.
+        assert!(admit(
+            &seen,
+            s1e2,
+            &[s1, s1e2],
+            false,
+            now + Duration::from_secs(30)
+        ));
+        assert!(admit(
+            &seen,
+            s2,
+            &[s2],
+            false,
+            now + Duration::from_secs(30)
+        ));
+
+        // Reverse order: Episode S01E01 arriving first also suppresses redundant Series/Season 1 dispatch.
+        let seen_rev = DashMap::new();
+        assert!(admit(&seen_rev, s1e1, &[s1, s1e1], false, now));
+        assert!(!admit(
+            &seen_rev,
+            s1,
+            &[s1, s1e1],
+            false,
+            now + Duration::from_secs(30)
+        ));
     }
 
     #[test]
