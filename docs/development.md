@@ -74,5 +74,4 @@ docker build --build-arg BUILD_MODE=debug \
   -t ghcr.io/neverafraid1/linlang:latest .
 ```
 
-发布流程、标签和多架构镜像规则见 [`releasing.md`](releasing.md)。贡献规范见根目录
-`AGENTS.md`。
+贡献规范见根目录 `AGENTS.md`。

@@ -21,6 +21,9 @@ __pycache__/
 # 本地辅助与测试数据
 /.kiro/
 /test-media/
+/docs/roadmap.md
+/docs/releasing.md
+/docs/superpowers/
 # 根目录本地测试媒体
 /*.mkv
 /*.mp4
