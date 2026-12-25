@@ -233,7 +233,7 @@ pub fn movie_release_signature(raw: &str) -> (String, Option<i32>) {
             continue;
         }
         let lower = token.to_ascii_lowercase();
-        if lower == "tmdb" || lower == "imdb" || lower == "tvdb" {
+        if matches!(lower.as_str(), "tmdb" | "imdb" | "tvdb" | "bangumi") {
             break;
         }
         if !title.is_empty()

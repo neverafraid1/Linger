@@ -81,7 +81,7 @@ fn provider_ids(value: &Value) -> HashMap<String, String> {
 fn issue_item(row: MediaItemRow, scrape: EntityScrapeState) -> MetadataIssueItem {
     let provider_ids = provider_ids(&row.provider_ids);
     let has_provider_id = provider_ids.keys().any(|key| {
-        ["Tmdb", "Tvdb", "Imdb"]
+        ["Tmdb", "Tvdb", "Imdb", "Bangumi"]
             .iter()
             .any(|p| key.eq_ignore_ascii_case(p))
     });
