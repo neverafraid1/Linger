@@ -1,4 +1,4 @@
-pub const EMBY_COMPAT_VERSION: &str = "4.9.5.0";
+pub const EMBY_COMPAT_VERSION: &str = "4.10.3.0";
 
 /// Process action requested by an authenticated system-management endpoint.
 ///
