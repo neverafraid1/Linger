@@ -134,6 +134,34 @@ struct HlsOutputInfo {
     completed_successfully: Arc<AtomicBool>,
 }
 
+/// Byte stream backed by a direct-transcode FFmpeg child's stdout.
+/// Dropping the stream cancels the child; `wait_for_unexpected_failure` lets
+/// callers detect an early non-zero exit (excluding cancellation) before
+/// returning HTTP 200 headers.
+pub struct DirectTranscodeStream {
+    inner: CancelOnDropStream<ReaderStream<tokio::process::ChildStdout>>,
+    exit_rx: watch::Receiver<bool>,
+    exit_failed: Arc<AtomicBool>,
+}
+
+impl DirectTranscodeStream {
+    /// Wait briefly for the backing FFmpeg process to finish reaping after
+    /// stdout closes and return `true` only when it exited non-zero without
+    /// being cancelled.
+    pub async fn wait_for_unexpected_failure(&mut self, timeout: Duration) -> bool {
+        let _ = tokio::time::timeout(timeout, self.exit_rx.wait_for(|done| *done)).await;
+        self.exit_failed.load(Ordering::Acquire)
+    }
+}
+
+impl Stream for DirectTranscodeStream {
+    type Item = Result<Bytes, std::io::Error>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        Pin::new(&mut self.inner).poll_next(cx)
+    }
+}
+
 #[derive(Clone)]
 struct HlsSessionInfo {
     storage_id: String,
@@ -141,8 +169,13 @@ struct HlsSessionInfo {
     user_id: String,
     request_meta: HlsRequestMetadata,
     params: TranscodeParams,
+    /// True when this session was started via runtime HW-to-software fallback.
+    /// Subsequent playlist refreshes keep reusing this software session even
+    /// while global hardware acceleration remains enabled.
+    fell_back_to_software: bool,
     playlist_path: PathBuf,
     exit_tx: watch::Sender<bool>,
+    exit_failed: Arc<AtomicBool>,
 }
 
 /// Handle returned when an HLS transcode session starts or is reused.
@@ -152,6 +185,9 @@ struct HlsSessionInfo {
 pub struct HlsSessionHandle {
     pub playlist_path: PathBuf,
     pub exit_rx: watch::Receiver<bool>,
+    /// Set to `true` before `exit_rx` flips when FFmpeg exits non-zero without
+    /// being cancelled.
+    pub exit_failed: Arc<AtomicBool>,
 }
 
 const HLS_IDLE_RETENTION: Duration = Duration::from_secs(30 * 60);
@@ -334,7 +370,7 @@ impl TranscodeManager {
         session_id: String,
         device_id: String,
         item_id: String,
-    ) -> AppResult<impl Stream<Item = Result<Bytes, std::io::Error>> + 'static> {
+    ) -> AppResult<DirectTranscodeStream> {
         let session_lock = self.session_locks.lock_for(session_id.clone());
         let _gate = session_lock.lock().await;
         let permit = self.begin_generation(&session_id, &device_id).await?;
@@ -361,8 +397,9 @@ impl TranscodeManager {
         }
 
         let is_remux_only = is_remux_only_params(&params);
+        let exit_failed = Arc::new(AtomicBool::new(false));
         let _registration = self.lock_registry();
-        let cancel_tx = self.track_child(
+        let (cancel_tx, exit_rx) = self.track_child(
             child,
             TranscodeTaskInfo {
                 session_id,
@@ -373,12 +410,17 @@ impl TranscodeManager {
             },
             None,
             None,
+            Some(Arc::clone(&exit_failed)),
             permit,
         );
 
-        Ok(CancelOnDropStream {
-            inner: ReaderStream::with_capacity(stdout, 256 * 1024),
-            cancel_tx,
+        Ok(DirectTranscodeStream {
+            inner: CancelOnDropStream {
+                inner: ReaderStream::with_capacity(stdout, 256 * 1024),
+                cancel_tx,
+            },
+            exit_rx,
+            exit_failed,
         })
     }
 
@@ -392,6 +434,55 @@ impl TranscodeManager {
         user_id: String,
         request_meta: HlsRequestMetadata,
     ) -> AppResult<HlsSessionHandle> {
+        self.start_hls_inner(
+            params,
+            session_id,
+            device_id,
+            item_id,
+            user_id,
+            request_meta,
+            false,
+        )
+        .await
+    }
+
+    /// Start a single-attempt software fallback HLS transcode after a hardware
+    /// transcode exited unexpectedly before producing a playlist. Marks the
+    /// session so subsequent `main.m3u8` refreshes reuse this software session
+    /// instead of restarting the failing hardware encoder.
+    pub async fn start_hls_software_fallback(
+        &self,
+        mut params: TranscodeParams,
+        session_id: String,
+        device_id: String,
+        item_id: String,
+        user_id: String,
+        request_meta: HlsRequestMetadata,
+    ) -> AppResult<HlsSessionHandle> {
+        params.hw_accel = None;
+        self.start_hls_inner(
+            params,
+            session_id,
+            device_id,
+            item_id,
+            user_id,
+            request_meta,
+            true,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn start_hls_inner(
+        &self,
+        params: TranscodeParams,
+        session_id: String,
+        device_id: String,
+        item_id: String,
+        user_id: String,
+        request_meta: HlsRequestMetadata,
+        fell_back_to_software: bool,
+    ) -> AppResult<HlsSessionHandle> {
         self.ensure_hls_reaper();
         let session_lock = self.session_locks.lock_for(session_id.clone());
         let _gate = session_lock.lock().await;
@@ -402,6 +493,7 @@ impl TranscodeManager {
             item_id,
             user_id,
             request_meta,
+            fell_back_to_software,
         )
         .await
     }
@@ -430,6 +522,9 @@ impl TranscodeManager {
         let mut normalized = candidate_params.clone();
         normalized.input = existing.params.input.clone();
         normalized.source_video_codec = existing.params.source_video_codec.clone();
+        if existing.fell_back_to_software {
+            normalized.hw_accel = existing.params.hw_accel;
+        }
         if existing.params != normalized {
             return None;
         }
@@ -443,6 +538,7 @@ impl TranscodeManager {
         Some(HlsSessionHandle {
             playlist_path: existing.playlist_path.clone(),
             exit_rx: existing.exit_tx.subscribe(),
+            exit_failed: Arc::clone(&existing.exit_failed),
         })
     }
 
@@ -496,6 +592,7 @@ impl TranscodeManager {
         });
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn start_hls_locked(
         &self,
         mut params: TranscodeParams,
@@ -504,11 +601,18 @@ impl TranscodeManager {
         item_id: String,
         user_id: String,
         request_meta: HlsRequestMetadata,
+        fell_back_to_software: bool,
     ) -> AppResult<HlsSessionHandle> {
         if let Some(existing) = self.hls_sessions.get(&session_id)
             && existing.item_id == item_id
             && existing.user_id == user_id
-            && existing.params == params
+            && {
+                let mut normalized = params.clone();
+                if existing.fell_back_to_software {
+                    normalized.hw_accel = existing.params.hw_accel;
+                }
+                existing.params == normalized
+            }
             && let Some(output) = self.hls_outputs.get(&existing.storage_id)
             && output.device_id == device_id
         {
@@ -518,6 +622,7 @@ impl TranscodeManager {
             return Ok(HlsSessionHandle {
                 playlist_path: existing.playlist_path.clone(),
                 exit_rx: existing.exit_tx.subscribe(),
+                exit_failed: Arc::clone(&existing.exit_failed),
             });
         }
 
@@ -583,6 +688,7 @@ impl TranscodeManager {
 
         let playlist = output_dir.join(format!("{storage_id}.m3u8"));
         let (exit_tx, exit_rx) = watch::channel(false);
+        let exit_failed = Arc::new(AtomicBool::new(false));
         self.hls_sessions.insert(
             session_id.clone(),
             HlsSessionInfo {
@@ -591,8 +697,10 @@ impl TranscodeManager {
                 user_id,
                 request_meta,
                 params: session_params,
+                fell_back_to_software,
                 playlist_path: playlist.clone(),
                 exit_tx: exit_tx.clone(),
+                exit_failed: Arc::clone(&exit_failed),
             },
         );
 
@@ -607,12 +715,14 @@ impl TranscodeManager {
             },
             Some(storage_id.clone()),
             Some(exit_tx),
+            Some(Arc::clone(&exit_failed)),
             permit,
         );
 
         Ok(HlsSessionHandle {
             playlist_path: playlist,
             exit_rx,
+            exit_failed,
         })
     }
 
@@ -622,8 +732,9 @@ impl TranscodeManager {
         task: TranscodeTaskInfo,
         hls_storage_id: Option<String>,
         exit_tx: Option<watch::Sender<bool>>,
+        exit_failed: Option<Arc<AtomicBool>>,
         permit: DynamicGatePermit,
-    ) -> watch::Sender<bool> {
+    ) -> (watch::Sender<bool>, watch::Receiver<bool>) {
         let session_id = task.session_id.clone();
         let generation = task.generation;
         let (cancel_tx, mut cancel_rx) = watch::channel(false);
@@ -634,7 +745,7 @@ impl TranscodeManager {
             ProcessControl {
                 generation,
                 cancel_tx: cancel_tx.clone(),
-                exit_rx: proc_exit_rx,
+                exit_rx: proc_exit_rx.clone(),
             },
         ) {
             let _ = previous.cancel_tx.send(true);
@@ -650,20 +761,24 @@ impl TranscodeManager {
         tokio::spawn(async move {
             // Keep the permit until the operating-system child has exited.
             let _permit = permit;
+            let mut was_cancelled = false;
             let status = tokio::select! {
                 status = child.wait() => status,
                 changed = cancel_rx.changed() => {
                     if changed.is_ok()
                         && *cancel_rx.borrow()
-                        && let Err(error) = child.start_kill()
                     {
-                        warn!("FFmpeg [{session_id}] kill error: {error}");
+                        was_cancelled = true;
+                        if let Err(error) = child.start_kill() {
+                            warn!("FFmpeg [{session_id}] kill error: {error}");
+                        }
                     }
                     child.wait().await
                 }
             };
 
             let completed_successfully = status.as_ref().is_ok_and(|status| status.success());
+            let failed_unexpectedly = !was_cancelled && !completed_successfully;
             match status {
                 Ok(status) if !status.success() => {
                     debug!("FFmpeg [{session_id}] exited with status: {status}");
@@ -695,12 +810,15 @@ impl TranscodeManager {
                         .store(chrono::Utc::now().timestamp(), Ordering::Release);
                 }
             }
+            if let Some(flag) = exit_failed {
+                flag.store(failed_unexpectedly, Ordering::Release);
+            }
             if let Some(exit_tx) = exit_tx {
                 let _ = exit_tx.send(true);
             }
             let _ = proc_exit_tx.send(true);
         });
-        cancel_tx
+        (cancel_tx, proc_exit_rx)
     }
 
     /// Cancel a transcode session by session ID.
@@ -1257,6 +1375,7 @@ mod tests {
             test_task("cancel-test"),
             None,
             None,
+            None,
             manager.acquire_transcode_slot().unwrap(),
         );
         assert!(manager.cancel("cancel-test"));
@@ -1281,6 +1400,7 @@ mod tests {
             test_task("short-test"),
             None,
             Some(exit_tx),
+            None,
             manager.acquire_transcode_slot().unwrap(),
         );
         assert!(exit_rx.wait_for(|exited| *exited).await.is_ok());
@@ -1439,8 +1559,10 @@ mod tests {
                 user_id: "user-a".into(),
                 request_meta: request_meta.clone(),
                 params: params.clone(),
+                fell_back_to_software: false,
                 playlist_path: playlist_path.clone(),
                 exit_tx,
+                exit_failed: Arc::new(AtomicBool::new(false)),
             },
         );
 
@@ -1588,8 +1710,10 @@ mod tests {
                 user_id: "user-a".into(),
                 request_meta: HlsRequestMetadata::default(),
                 params: TranscodeParams::default(),
+                fell_back_to_software: false,
                 playlist_path: root.join("playlist.m3u8"),
                 exit_tx,
+                exit_failed: Arc::new(AtomicBool::new(false)),
             },
         );
         let controls = DashMap::new();
@@ -1758,8 +1882,10 @@ mod tests {
                     user_id: "test-user".into(),
                     request_meta: HlsRequestMetadata::default(),
                     params: TranscodeParams::default(),
+                    fell_back_to_software: false,
                     playlist_path: root.join("new/playlist.m3u8"),
                     exit_tx: watch::channel(false).0,
+                    exit_failed: Arc::new(AtomicBool::new(false)),
                 },
             );
             exit_tx.send(true).unwrap();
@@ -1928,6 +2054,69 @@ mod tests {
         manager.stop_all_for_device("device-a").await;
         assert!(!dir_a.exists(), "device-a HLS directory must be cleaned up");
         assert!(dir_b.exists(), "device-b HLS directory must stay intact");
+
+        let _ = tokio::fs::remove_dir_all(root).await;
+    }
+
+    #[tokio::test]
+    async fn software_fallback_hls_session_reuses_under_global_hw_accel_and_distinguishes_cancel() {
+        let root = std::env::temp_dir().join(format!("linlang-hw-fb-{}", Uuid::new_v4()));
+        tokio::fs::create_dir_all(&root).await.unwrap();
+        let manager = TranscodeManager::new("/bin/true", &root);
+        let request_meta = HlsRequestMetadata {
+            requested_item_id: "10".into(),
+            media_source_id: None,
+            access_epoch: 1,
+            catalog_epoch: 1,
+        };
+        let hw_params = TranscodeParams {
+            input: "/media/movie.mkv".into(),
+            video_codec: Some("h264".into()),
+            audio_codec: Some("aac".into()),
+            container: "hls".into(),
+            hls_segment_duration: Some(3),
+            hw_accel: Some(crate::hardware::HardwareAcceleration::Vaapi),
+            ..Default::default()
+        };
+        let mut handle = manager
+            .start_hls_software_fallback(
+                hw_params.clone(),
+                "ps-fb".into(),
+                "dev-1".into(),
+                "10".into(),
+                "user-1".into(),
+                request_meta.clone(),
+            )
+            .await
+            .unwrap();
+        assert!(handle.exit_rx.wait_for(|done| *done).await.is_ok());
+        assert!(!handle.exit_failed.load(Ordering::Acquire));
+
+        // Subsequent playlist refresh still requests global HW accel, yet reuses
+        // the active software fallback session instead of restarting failing HW.
+        let reused = manager
+            .try_reuse_hls_session("ps-fb", "dev-1", "user-1", &request_meta, &hw_params)
+            .expect("software fallback session must reuse when global HW accel stays enabled");
+        assert_eq!(reused.playlist_path, handle.playlist_path);
+
+        // A cancelled child must NOT set `exit_failed` (only unexpected non-zero exits do).
+        let cancel_manager = TranscodeManager::new("/bin/sleep", &root);
+        let mut stream = cancel_manager
+            .start_stream(
+                TranscodeParams::default(),
+                "ps-cancel".into(),
+                "dev-1".into(),
+                "10".into(),
+            )
+            .await
+            .unwrap();
+        assert!(cancel_manager.cancel("ps-cancel"));
+        assert!(
+            !stream
+                .wait_for_unexpected_failure(Duration::from_secs(2))
+                .await,
+            "explicitly cancelled FFmpeg process must not trigger software fallback"
+        );
 
         let _ = tokio::fs::remove_dir_all(root).await;
     }

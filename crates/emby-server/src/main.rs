@@ -297,6 +297,9 @@ async fn load_runtime_config(
         rt.http_proxy = Some(v.clone());
     }
     rt.hardware_acceleration = hardware_preference.to_string();
+    rt.allow_hw_transcode_software_fallback = settings
+        .get("configuration_section_Encoding_AllowHwTranscodeSoftwareFallback")
+        .is_some_and(|v| v == "true");
     rt.enable_subtitle_extraction = settings
         .get("configuration_section_Encoding_EnableSubtitleExtraction")
         .is_some_and(|v| v == "true");

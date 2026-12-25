@@ -225,6 +225,7 @@ async fn test_module11_system_branding_display_environment_middleware_and_ws_con
         cfg_after_enc["HardwareAcceleration"], "vaapi",
         "Saving Encoding section with EnableHardwareEncoding=true must preserve specific HW accel backend 'vaapi'"
     );
+    assert_eq!(cfg_after_enc["AllowHwTranscodeSoftwareFallback"], false);
     assert_eq!(cfg_after_enc["EnableSubtitleExtraction"], false);
     assert_eq!(cfg_after_enc["EnableOnTheFlyAttachmentExtraction"], false);
 
@@ -237,6 +238,7 @@ async fn test_module11_system_branding_display_environment_middleware_and_ws_con
         .json()
         .await
         .unwrap();
+    assert_eq!(enc_default["AllowHwTranscodeSoftwareFallback"], false);
     assert_eq!(enc_default["EnableSubtitleExtraction"], false);
     assert_eq!(enc_default["EnableOnTheFlyAttachmentExtraction"], false);
 
@@ -244,6 +246,7 @@ async fn test_module11_system_branding_display_environment_middleware_and_ws_con
         .post("/System/Configuration")
         .header("X-Emby-Token", &admin_token)
         .json(&json!({
+            "AllowHwTranscodeSoftwareFallback": true,
             "EnableSubtitleExtraction": true,
             "EnableOnTheFlyAttachmentExtraction": true
         }))
@@ -260,6 +263,7 @@ async fn test_module11_system_branding_display_environment_middleware_and_ws_con
         .json()
         .await
         .unwrap();
+    assert_eq!(enc_enabled["AllowHwTranscodeSoftwareFallback"], true);
     assert_eq!(enc_enabled["EnableSubtitleExtraction"], true);
     assert_eq!(enc_enabled["EnableOnTheFlyAttachmentExtraction"], true);
 
@@ -267,6 +271,7 @@ async fn test_module11_system_branding_display_environment_middleware_and_ws_con
         .post("/System/Configuration/Encoding")
         .header("X-Emby-Token", &admin_token)
         .json(&json!({
+            "AllowHwTranscodeSoftwareFallback": false,
             "EnableSubtitleExtraction": false,
             "EnableOnTheFlyAttachmentExtraction": false
         }))
@@ -283,6 +288,7 @@ async fn test_module11_system_branding_display_environment_middleware_and_ws_con
         .json()
         .await
         .unwrap();
+    assert_eq!(cfg_disabled["AllowHwTranscodeSoftwareFallback"], false);
     assert_eq!(cfg_disabled["EnableSubtitleExtraction"], false);
     assert_eq!(cfg_disabled["EnableOnTheFlyAttachmentExtraction"], false);
 

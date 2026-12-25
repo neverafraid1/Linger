@@ -214,6 +214,8 @@ pub struct RuntimeConfig {
     pub http_proxy: Option<String>,
     /// 硬件转码偏好: none / auto / vaapi / qsv / nvenc
     pub hardware_acceleration: String,
+    /// 硬解转码在首片/首字节前非零退出时自动回退软件转码（默认关闭，防止低功耗设备 CPU 飙升）
+    pub allow_hw_transcode_software_fallback: bool,
     /// 允许服务端实时提取本地视频内嵌字幕（默认关闭，保护网盘挂载与降低 I/O）
     pub enable_subtitle_extraction: bool,
     /// 允许服务端实时提取本地视频内嵌字体等附件（默认关闭）
@@ -257,6 +259,7 @@ impl Default for RuntimeConfig {
             metadata_country_code: None,
             http_proxy: None,
             hardware_acceleration: "none".to_string(),
+            allow_hw_transcode_software_fallback: false,
             enable_subtitle_extraction: false,
             enable_on_the_fly_attachment_extraction: false,
             client_network: None,

@@ -270,6 +270,12 @@ impl PostScan {
             if needs_media_info {
                 let source =
                     emby_media::strm::MediaSource::from_resolved_strm_target(path.to_owned());
+                if !source.is_remote()
+                    && super::path_backed_off(&self.scan.protection, Path::new(path))
+                {
+                    debug!("Skipping media probe for '{name}' during mount probe backoff");
+                    return;
+                }
                 let known_sibling_sidecar = queued
                     .sibling_sidecar_checked
                     .then_some(queued.mediainfo_sidecar_path.as_deref());
@@ -307,7 +313,16 @@ impl PostScan {
                         }
                     }
                     Ok(None) => {}
-                    Err(e) => warn!("Probe failed for '{name}': {e}"),
+                    Err(e) => {
+                        if !source.is_remote() && emby_media::probe::is_probe_timeout_error(&e) {
+                            let root = super::scan_root_for_path(
+                                &self.scan.library_paths,
+                                Path::new(path),
+                            );
+                            super::record_mount_failure(&self.scan.protection, root);
+                        }
+                        warn!("Probe failed for '{name}': {e}");
+                    }
                 }
             }
         }

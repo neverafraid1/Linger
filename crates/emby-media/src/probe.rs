@@ -17,6 +17,17 @@ use crate::strm::MediaSource;
 use crate::strm::redact_media_url;
 
 const MAX_MEDIAINFO_SIDECAR_BYTES: u64 = 4 * 1024 * 1024;
+/// Maximum wall-clock duration allowed for an in-process libavformat probe
+/// (covers both local/FUSE/SMB mounts and remote URLs via `AVIOInterruptCB`).
+pub const MEDIA_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Returns `true` when `error` originated from our probe interrupt timeout.
+pub fn is_probe_timeout_error(error: &AppError) -> bool {
+    matches!(
+        error,
+        AppError::MediaProbeError { reason, .. } if reason.contains("timed out")
+    )
+}
 
 /// Extracted media information from a probe operation.
 #[derive(Debug, Clone)]
@@ -408,7 +419,16 @@ fn apply_video_range_classification(ms: &mut MediaStream, dovi_profile: Option<u
 
 /// Synchronous probe implementation — runs in a blocking thread.
 fn probe_sync(input: &str, force_direct_http: bool) -> AppResult<ProbeResult> {
+    probe_sync_with_timeout(input, force_direct_http, MEDIA_PROBE_TIMEOUT)
+}
+
+fn probe_sync_with_timeout(
+    input: &str,
+    force_direct_http: bool,
+    timeout: std::time::Duration,
+) -> AppResult<ProbeResult> {
     use ffmpeg_next as ffmpeg;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     let error_path = if force_direct_http {
         redact_media_url(input)
@@ -422,6 +442,21 @@ fn probe_sync(input: &str, force_direct_http: bool) -> AppResult<ProbeResult> {
         reason: format!("ffmpeg init failed: {e}"),
     })?;
 
+    // Attach an `AVIOInterruptCB` deadline to every probe (local, FUSE, SMB,
+    // and remote HTTP/RTSP) so a stalled mount or unresponsive remote endpoint
+    // aborts cleanly and releases both the blocking thread and probe permit.
+    let deadline = std::time::Instant::now() + timeout;
+    let timed_out = Arc::new(AtomicBool::new(false));
+    let timed_out_cb = Arc::clone(&timed_out);
+    let interrupt = move || {
+        if std::time::Instant::now() >= deadline {
+            timed_out_cb.store(true, Ordering::Relaxed);
+            true
+        } else {
+            false
+        }
+    };
+
     let context = if force_direct_http {
         let mut options = ffmpeg::Dictionary::new();
         options.set("http_proxy", "");
@@ -434,13 +469,23 @@ fn probe_sync(input: &str, force_direct_http: bool) -> AppResult<ProbeResult> {
         } else if matches!(media_protocol_for_input(input), MediaProtocol::Rtsp) {
             options.set("timeout", REMOTE_IO_TIMEOUT_MICROS);
         }
-        ffmpeg::format::input_with_dictionary(&input, options)
+        ffmpeg::format::input_with_interrupt_and_dictionary(&input, interrupt, options)
     } else {
-        ffmpeg::format::input(&input)
+        ffmpeg::format::input_with_interrupt(&input, interrupt)
     }
-    .map_err(|e| AppError::MediaProbeError {
-        path: error_path,
-        reason: format!("Cannot open media: {e}"),
+    .map_err(|e| {
+        let reason = if timed_out.load(Ordering::Relaxed) {
+            format!(
+                "Media probe timed out after {}s ({e})",
+                timeout.as_secs().max(1)
+            )
+        } else {
+            format!("Cannot open media: {e}")
+        };
+        AppError::MediaProbeError {
+            path: error_path,
+            reason,
+        }
     })?;
 
     let mut streams: Vec<MediaStream> = Vec::new();
@@ -1635,6 +1680,55 @@ mod tests {
         assert!(
             parsed.is_complete_for_playback(),
             "Remote probe result with valid AV streams must not be rejected just because HEAD/size/bitrate is absent"
+        );
+    }
+
+    #[tokio::test]
+    async fn probe_interrupt_callback_aborts_stalled_remote_and_expired_local_probes() {
+        // 1. Remote stalled HTTP endpoint: accepts TCP connection, never sends bytes.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let stall_server = tokio::spawn(async move {
+            if let Ok((_socket, _)) = listener.accept().await {
+                tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+            }
+        });
+        let started = std::time::Instant::now();
+        let url = format!("http://{addr}/stalled.mkv");
+        let err = tokio::task::spawn_blocking(move || {
+            probe_sync_with_timeout(&url, true, std::time::Duration::from_millis(200))
+        })
+        .await
+        .unwrap()
+        .unwrap_err();
+        stall_server.abort();
+        assert!(
+            is_probe_timeout_error(&err),
+            "expected probe timeout error, got: {err}"
+        );
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "interrupt callback should abort promptly, elapsed: {:?}",
+            started.elapsed()
+        );
+
+        // 2. Local file with zero deadline hits `input_with_interrupt` immediately.
+        let temp_file = std::env::temp_dir().join(format!(
+            "linlang-probe-timeout-{}.bin",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::write(&temp_file, vec![0_u8; 64 * 1024]).unwrap();
+        let path_str = temp_file.to_string_lossy().into_owned();
+        let local_err = tokio::task::spawn_blocking(move || {
+            probe_sync_with_timeout(&path_str, false, std::time::Duration::ZERO)
+        })
+        .await
+        .unwrap()
+        .unwrap_err();
+        let _ = std::fs::remove_file(&temp_file);
+        assert!(
+            is_probe_timeout_error(&local_err),
+            "expected local probe timeout error, got: {local_err}"
         );
     }
 }

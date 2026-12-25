@@ -51,7 +51,7 @@ type NumericSettingKey =
 
 type SettingsDraft = Partial<Pick<ServerConfiguration,
   | NumericSettingKey | 'ServerName' | 'LogLevel' | 'PreferredMetadataLanguage' | 'MetadataCountryCode'
-  | 'DatabaseMaxConnections' | 'HardwareAcceleration' | 'EnableSubtitleExtraction' | 'EnableOnTheFlyAttachmentExtraction'
+  | 'DatabaseMaxConnections' | 'HardwareAcceleration' | 'AllowHwTranscodeSoftwareFallback' | 'EnableSubtitleExtraction' | 'EnableOnTheFlyAttachmentExtraction'
   | 'EnableLanDiscovery' | 'LanDiscoveryAdvertiseUrl'
   | 'OpenSubtitlesUsername' | 'HttpProxy'
 >>
@@ -544,6 +544,12 @@ export default function ServerSettingsPage() {
                 </div>
 
                 <div className="border-t border-[var(--border)] pt-4 space-y-3">
+                  <SwitchRow
+                    label="硬解失败时自动回退软件转码"
+                    hint="默认关闭。开启后，仅当硬件转码进程在输出首个切片或首块数据前异常退出时，自动以软件转码单次重试（不影响全局硬件加速设置）；低功耗 NAS 建议保持关闭，避免 4K 软编打满 CPU。"
+                    checked={Boolean(merged.AllowHwTranscodeSoftwareFallback)}
+                    onCheckedChange={value => update('AllowHwTranscodeSoftwareFallback', value)}
+                  />
                   <SwitchRow
                     label="允许服务端实时提取内嵌字幕"
                     hint="默认关闭。第三方原生播放器直连播放可自行读取内嵌字幕，无需开启；仅在浏览器播放或转码本地硬盘视频时按需开启。网盘挂载建议保持关闭，远程 .strm 始终禁用服务端抽取（外挂字幕不受影响）。"

@@ -654,22 +654,99 @@ async fn stream_item(
     let tm = std::sync::Arc::clone(&state.transcode_manager);
     let content_type_owned = content_type.to_string();
     let id_owned = item_id.to_string();
+    let allow_hw_fallback = params.hw_accel.is_some()
+        && state
+            .runtime_config
+            .read()
+            .await
+            .allow_hw_transcode_software_fallback;
 
-    let stream_result = tm
-        .start_stream(params, session_id, device_id, id_owned)
-        .await;
-
-    match stream_result {
-        Ok(stream) => {
-            let body = Body::from_stream(stream);
-            Response::builder()
-                .status(StatusCode::OK)
-                .header(header::CONTENT_TYPE, content_type_owned)
-                .header(header::TRANSFER_ENCODING, "chunked")
-                .body(body)
-                .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
-        }
+    match start_transcode_stream_body(
+        &tm,
+        params,
+        session_id,
+        device_id,
+        id_owned,
+        allow_hw_fallback,
+    )
+    .await
+    {
+        Ok(body) => Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, content_type_owned)
+            .header(header::TRANSFER_ENCODING, "chunked")
+            .body(body)
+            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response()),
         Err(e) => e.into_response(),
+    }
+}
+
+async fn start_transcode_stream_body(
+    tm: &emby_media::transcode::TranscodeManager,
+    params: TranscodeParams,
+    session_id: String,
+    device_id: String,
+    item_id: String,
+    allow_hw_fallback: bool,
+) -> AppResult<Body> {
+    use futures_util::StreamExt;
+
+    if !allow_hw_fallback || params.hw_accel.is_none() {
+        let stream = tm
+            .start_stream(params, session_id, device_id, item_id)
+            .await?;
+        return Ok(Body::from_stream(stream));
+    }
+
+    let hw_accel = params.hw_accel;
+    let mut sw_params = params.clone();
+    sw_params.hw_accel = None;
+    let mut stream = tm
+        .start_stream(
+            params,
+            session_id.clone(),
+            device_id.clone(),
+            item_id.clone(),
+        )
+        .await?;
+
+    let mut first_chunk: Option<Result<bytes::Bytes, std::io::Error>> = None;
+    while let Some(item) = stream.next().await {
+        match item {
+            Ok(bytes) if bytes.is_empty() => continue,
+            other => {
+                first_chunk = Some(other);
+                break;
+            }
+        }
+    }
+
+    match first_chunk {
+        Some(Ok(bytes)) => {
+            let combined =
+                futures_util::stream::once(async move { Ok::<_, std::io::Error>(bytes) })
+                    .chain(stream);
+            Ok(Body::from_stream(combined))
+        }
+        None | Some(Err(_)) => {
+            if stream
+                .wait_for_unexpected_failure(std::time::Duration::from_millis(500))
+                .await
+            {
+                tracing::warn!(
+                    session_id = %session_id,
+                    item_id = %item_id,
+                    ?hw_accel,
+                    "Hardware direct transcode exited before producing output; retrying once with software encoding"
+                );
+                let fallback = tm
+                    .start_stream(sw_params, session_id, device_id, item_id)
+                    .await?;
+                Ok(Body::from_stream(fallback))
+            } else {
+                Ok(Body::from_stream(stream))
+            }
+        }
     }
 }
 
@@ -1067,6 +1144,20 @@ fn normalized_media_source_id(q: &StreamQuery) -> Option<String> {
         .map(str::to_owned)
 }
 
+fn hls_playlist_ok_response(
+    content: &str,
+    auth: &AuthenticatedUser,
+    media_source_id: Option<&str>,
+) -> Response {
+    let token = query_token(auth);
+    let content = rewrite_hls_playlist_urls(content, &token, media_source_id);
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "application/vnd.apple.mpegurl")
+        .body(Body::from(content))
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
 async fn hls_playlist_response(
     handle: emby_media::transcode::HlsSessionHandle,
     session_id: &str,
@@ -1081,15 +1172,7 @@ async fn hls_playlist_response(
     )
     .await
     {
-        Ok(content) => {
-            let token = query_token(auth);
-            let content = rewrite_hls_playlist_urls(&content, &token, media_source_id);
-            Response::builder()
-                .status(StatusCode::OK)
-                .header(header::CONTENT_TYPE, "application/vnd.apple.mpegurl")
-                .body(Body::from(content))
-                .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
-        }
+        Ok(content) => hls_playlist_ok_response(&content, auth, media_source_id),
         Err(error) => {
             tracing::warn!(
                 session_id = %session_id,
@@ -1100,6 +1183,92 @@ async fn hls_playlist_response(
             );
             (StatusCode::SERVICE_UNAVAILABLE, "Playlist not ready yet").into_response()
         }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn start_hls_playlist_with_optional_fallback(
+    tm: &emby_media::transcode::TranscodeManager,
+    params: TranscodeParams,
+    session_id: String,
+    device_id: String,
+    item_id: String,
+    user_id: String,
+    request_meta: emby_media::transcode::HlsRequestMetadata,
+    auth: &AuthenticatedUser,
+    media_source_id: Option<&str>,
+    allow_hw_fallback: bool,
+) -> Response {
+    let fallback_params = (allow_hw_fallback && params.hw_accel.is_some()).then(|| params.clone());
+    match tm
+        .start_hls(
+            params,
+            session_id.clone(),
+            device_id.clone(),
+            item_id.clone(),
+            user_id.clone(),
+            request_meta.clone(),
+        )
+        .await
+    {
+        Ok(handle) => {
+            match wait_for_playlist(
+                &handle.playlist_path,
+                handle.exit_rx,
+                std::time::Duration::from_secs(12),
+            )
+            .await
+            {
+                Ok(content) => hls_playlist_ok_response(&content, auth, media_source_id),
+                Err(error) => {
+                    if let Some(hw_params) = fallback_params
+                        && handle
+                            .exit_failed
+                            .load(std::sync::atomic::Ordering::Acquire)
+                    {
+                        tracing::warn!(
+                            session_id = %session_id,
+                            item_id = %item_id,
+                            hw_accel = ?hw_params.hw_accel,
+                            %error,
+                            "Hardware HLS transcode exited before playlist became ready; retrying once with software encoding"
+                        );
+                        return match tm
+                            .start_hls_software_fallback(
+                                hw_params,
+                                session_id.clone(),
+                                device_id,
+                                item_id.clone(),
+                                user_id,
+                                request_meta,
+                            )
+                            .await
+                        {
+                            Ok(sw_handle) => {
+                                hls_playlist_response(
+                                    sw_handle,
+                                    &session_id,
+                                    &item_id,
+                                    auth,
+                                    media_source_id,
+                                )
+                                .await
+                            }
+                            Err(e) => e.into_response(),
+                        };
+                    }
+                    tracing::warn!(
+                        session_id = %session_id,
+                        item_id = %item_id,
+                        playlist = %handle.playlist_path.display(),
+                        %error,
+                        "HLS playlist did not become ready"
+                    );
+                    (StatusCode::SERVICE_UNAVAILABLE, "Playlist not ready yet").into_response()
+                }
+            }
+        }
+        Err(e) => e.into_response(),
     }
 }
 
@@ -1217,30 +1386,25 @@ async fn hls_media_playlist(
         catalog_epoch,
     };
 
-    match state
-        .transcode_manager
-        .start_hls(
-            params,
-            session_id.clone(),
-            device_id,
-            item_id.to_string(),
-            user_id_str,
-            request_meta,
-        )
-        .await
-    {
-        Ok(handle) => {
-            hls_playlist_response(
-                handle,
-                &session_id,
-                &item_id.to_string(),
-                &auth,
-                q.media_source_id.as_deref(),
-            )
+    let allow_hw_fallback = params.hw_accel.is_some()
+        && state
+            .runtime_config
+            .read()
             .await
-        }
-        Err(e) => e.into_response(),
-    }
+            .allow_hw_transcode_software_fallback;
+    start_hls_playlist_with_optional_fallback(
+        &state.transcode_manager,
+        params,
+        session_id,
+        device_id,
+        item_id.to_string(),
+        user_id_str,
+        request_meta,
+        &auth,
+        q.media_source_id.as_deref(),
+        allow_hw_fallback,
+    )
+    .await
 }
 
 async fn hls_master_head(
@@ -2846,6 +3010,144 @@ mod tests {
         assert_eq!(seg_resp.status(), StatusCode::OK);
         let seg_bytes = to_bytes(seg_resp.into_body(), 4096).await.unwrap();
         assert_eq!(&seg_bytes[..], b"ts-bytes");
+
+        let _ = tokio::fs::remove_dir_all(&root).await;
+    }
+
+    #[tokio::test]
+    async fn opt_in_hw_transcode_software_fallback_recovers_direct_stream_and_hls() {
+        use axum::body::to_bytes;
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = std::env::temp_dir().join(format!("linlang-hw-fb-api-{}", uuid::Uuid::new_v4()));
+        tokio::fs::create_dir_all(&root).await.unwrap();
+        let fake_ffmpeg = root.join("fake-ffmpeg.sh");
+        let script = r#"#!/bin/sh
+for arg in "$@"; do
+  case "$arg" in
+    *vaapi*|*qsv*|*cuda*|*nvenc*)
+      echo "simulated hardware encoder failure" >&2
+      exit 1
+      ;;
+  esac
+done
+# Last argument is either pipe:1 (direct stream) or <dir>/<storage>.m3u8 (HLS).
+for last in "$@"; do :; done
+case "$last" in
+  *.m3u8)
+    printf '#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-ENDLIST\n' > "$last"
+    exit 0
+    ;;
+  *)
+    printf 'software-stream-ok'
+    exit 0
+    ;;
+esac
+"#;
+        tokio::fs::write(&fake_ffmpeg, script).await.unwrap();
+        let mut perms = tokio::fs::metadata(&fake_ffmpeg)
+            .await
+            .unwrap()
+            .permissions();
+        perms.set_mode(0o755);
+        tokio::fs::set_permissions(&fake_ffmpeg, perms)
+            .await
+            .unwrap();
+
+        let tm = emby_media::transcode::TranscodeManager::new(&fake_ffmpeg, &root);
+        let auth = hls_auth();
+
+        // 1. Direct stream: disabled -> no fallback (empty body); enabled -> falls back once to software.
+        let direct_hw = TranscodeParams {
+            input: "/media/movie.mkv".into(),
+            video_codec: Some("h264".into()),
+            audio_codec: Some("aac".into()),
+            container: "mp4".into(),
+            hw_accel: Some(emby_media::hardware::HardwareAcceleration::Vaapi),
+            ..Default::default()
+        };
+        let body_disabled = start_transcode_stream_body(
+            &tm,
+            direct_hw.clone(),
+            "direct-off".into(),
+            "dev".into(),
+            "1".into(),
+            false,
+        )
+        .await
+        .unwrap();
+        assert!(
+            to_bytes(body_disabled, 4096).await.unwrap().is_empty(),
+            "disabled fallback must not retry software transcode"
+        );
+        let body_enabled = start_transcode_stream_body(
+            &tm,
+            direct_hw,
+            "direct-on".into(),
+            "dev".into(),
+            "1".into(),
+            true,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            &to_bytes(body_enabled, 4096).await.unwrap()[..],
+            b"software-stream-ok"
+        );
+
+        // 2. HLS: disabled -> 503; enabled -> retries once with software and returns 200 #EXTM3U.
+        let hls_hw = TranscodeParams {
+            input: "/media/movie.mkv".into(),
+            video_codec: Some("h264".into()),
+            audio_codec: Some("aac".into()),
+            container: "hls".into(),
+            hls_segment_duration: Some(3),
+            hw_accel: Some(emby_media::hardware::HardwareAcceleration::Vaapi),
+            ..Default::default()
+        };
+        let meta = emby_media::transcode::HlsRequestMetadata {
+            requested_item_id: "1".into(),
+            media_source_id: None,
+            access_epoch: 0,
+            catalog_epoch: 0,
+        };
+        let resp_disabled = start_hls_playlist_with_optional_fallback(
+            &tm,
+            hls_hw.clone(),
+            "hls-off".into(),
+            "dev".into(),
+            "1".into(),
+            auth.user_id.to_string(),
+            meta.clone(),
+            &auth,
+            None,
+            false,
+        )
+        .await;
+        assert_eq!(resp_disabled.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+        let resp_enabled = start_hls_playlist_with_optional_fallback(
+            &tm,
+            hls_hw,
+            "hls-on".into(),
+            "dev".into(),
+            "1".into(),
+            auth.user_id.to_string(),
+            meta,
+            &auth,
+            None,
+            true,
+        )
+        .await;
+        assert_eq!(resp_enabled.status(), StatusCode::OK);
+        let playlist = String::from_utf8(
+            to_bytes(resp_enabled.into_body(), 4096)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(playlist.contains("#EXTM3U"));
 
         let _ = tokio::fs::remove_dir_all(&root).await;
     }

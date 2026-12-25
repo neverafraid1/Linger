@@ -1023,6 +1023,10 @@ async fn get_configuration(
         "DatabaseMaxConnectionsEnvOverride": database_max_connections_env_override().is_some(),
         "HardwareAcceleration": resolved_hardware_acceleration_setting(&db_settings),
         "EnableHardwareEncoding": resolved_hardware_acceleration_setting(&db_settings) != "none",
+        "AllowHwTranscodeSoftwareFallback": bool_setting(
+            "configuration_section_Encoding_AllowHwTranscodeSoftwareFallback",
+            false,
+        ),
         "EnableSubtitleExtraction": bool_setting(
             "configuration_section_Encoding_EnableSubtitleExtraction",
             false,
@@ -1312,6 +1316,16 @@ async fn update_configuration(
             None
         };
 
+    let hw_software_fallback_update = body
+        .get("AllowHwTranscodeSoftwareFallback")
+        .and_then(Value::as_bool);
+    if let Some(enabled) = hw_software_fallback_update {
+        db_updates.push((
+            "configuration_section_Encoding_AllowHwTranscodeSoftwareFallback",
+            Some(if enabled { "true" } else { "false" }.to_string()),
+        ));
+    }
+
     let subtitle_extraction_update = body
         .get("EnableSubtitleExtraction")
         .and_then(Value::as_bool);
@@ -1507,6 +1521,9 @@ async fn update_configuration(
         if let Some(v) = hardware_acceleration_update {
             rt.hardware_acceleration = v.to_string();
         }
+        if let Some(v) = hw_software_fallback_update {
+            rt.allow_hw_transcode_software_fallback = v;
+        }
         if let Some(v) = subtitle_extraction_update {
             rt.enable_subtitle_extraction = v;
         }
@@ -1595,6 +1612,7 @@ fn config_section_defaults(key: &str) -> Option<Value> {
             "ThrottlingMethod": "ByStreamBufferSize",
             "H264Crf": 23,
             "EnableHardwareEncoding": false,
+            "AllowHwTranscodeSoftwareFallback": false,
             "EnableSubtitleExtraction": false,
             "EnableOnTheFlyAttachmentExtraction": false,
             "CodecConfigurations": [],
@@ -1687,6 +1705,7 @@ async fn update_config_section(
 
     let mut updates = Vec::new();
     let mut hardware_encoding_toggle: Option<bool> = None;
+    let mut hw_software_fallback_toggle: Option<bool> = None;
     let mut subtitle_extraction_toggle: Option<bool> = None;
     let mut attachment_extraction_toggle: Option<bool> = None;
     for (field, value) in body {
@@ -1702,6 +1721,9 @@ async fn update_config_section(
             match (field.as_str(), value.as_bool()) {
                 ("EnableHardwareEncoding", Some(enabled)) => {
                     hardware_encoding_toggle = Some(enabled);
+                }
+                ("AllowHwTranscodeSoftwareFallback", Some(enabled)) => {
+                    hw_software_fallback_toggle = Some(enabled);
                 }
                 ("EnableSubtitleExtraction", Some(enabled)) => {
                     subtitle_extraction_toggle = Some(enabled);
@@ -1747,12 +1769,16 @@ async fn update_config_section(
         .collect();
     emby_db::repo::settings::apply_batch(&state.db, &refs).await?;
     if effective_hw_preference.is_some()
+        || hw_software_fallback_toggle.is_some()
         || subtitle_extraction_toggle.is_some()
         || attachment_extraction_toggle.is_some()
     {
         let mut rt = state.runtime_config.write().await;
         if let Some(ref preference) = effective_hw_preference {
             rt.hardware_acceleration = preference.clone();
+        }
+        if let Some(enabled) = hw_software_fallback_toggle {
+            rt.allow_hw_transcode_software_fallback = enabled;
         }
         if let Some(enabled) = subtitle_extraction_toggle {
             rt.enable_subtitle_extraction = enabled;

@@ -550,6 +550,7 @@ export interface ServerConfiguration extends Partial<MetadataProviderSettings> {
   DatabaseMaxConnectionsEnvOverride?: boolean
   HardwareAcceleration?: string
   EnableHardwareEncoding?: boolean
+  AllowHwTranscodeSoftwareFallback?: boolean
   EnableSubtitleExtraction?: boolean
   EnableOnTheFlyAttachmentExtraction?: boolean
   EnableLanDiscovery?: boolean
