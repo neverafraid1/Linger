@@ -49,3 +49,23 @@ export function expiredCleanupCutoff(persistedSettings: PlaybackStatsSettings, n
   const cutoff = new Date(now - persistedSettings.RetentionDays * 86_400_000)
   return cutoff.toISOString().slice(0, 19).replace('T', ' ')
 }
+
+export function methodLabel(method: string): string {
+  if (method === 'DirectPlay') return '直接播放'
+  if (method === 'DirectStream') return '直接串流'
+  if (method.startsWith('Transcode')) return '转码播放'
+  return method || '未知'
+}
+
+export function aggregatePlaybackMethods(
+  items: ReadonlyArray<{ Label: string; Count: number }>,
+): Array<{ Label: string; Count: number }> {
+  const totals = new Map<string, number>()
+  for (const item of items) {
+    const label = methodLabel(item.Label)
+    totals.set(label, (totals.get(label) ?? 0) + item.Count)
+  }
+  return Array.from(totals, ([Label, Count]) => ({ Label, Count })).sort(
+    (a, b) => b.Count - a.Count,
+  )
+}

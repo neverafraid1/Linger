@@ -26,3 +26,46 @@ export function invalidateViewCache(prefixes: string[]): void {
 export function clearViewCache(): void {
   store.clear()
 }
+
+export function invalidateDashboardCache(): void {
+  deleteCachedView('page:dashboard')
+}
+
+export function invalidateUserMediaStateCaches(): void {
+  invalidateViewCache(['page:home', 'page:media:'])
+}
+
+export function invalidateLibraryRelatedCaches(): void {
+  invalidateViewCache([
+    'page:collections',
+    'page:enhancements',
+    'page:media:',
+    'page:home',
+    'page:metadata:',
+    'page:dashboard',
+  ])
+}
+
+export function invalidateCoverTargetCaches(): void {
+  invalidateViewCache([
+    'page:collections',
+    'page:libraries',
+    'page:media:',
+    'page:home',
+  ])
+}
+
+export function invalidateMigrationCaches(): void {
+  invalidateViewCache([
+    'page:libraries',
+    'page:external-lists',
+    'page:collections',
+    'page:playlists',
+    'page:users',
+    'page:home',
+    'page:media:',
+    'page:dashboard',
+    'page:metadata:',
+    'page:enhancements',
+  ])
+}

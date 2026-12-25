@@ -552,8 +552,21 @@ export default function MetadataManagerPage() {
 
   useEffect(() => {
     if (!rowsCurrent || loading || !list.PendingQueueCount || identifying || editingId) return
-    const timer = window.setTimeout(() => { void load() }, 15_000)
-    return () => window.clearTimeout(timer)
+    const tick = () => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return
+      void load()
+    }
+    const timer = window.setInterval(tick, 15_000)
+    const onVisibilityChange = () => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'visible') {
+        void load()
+      }
+    }
+    document.addEventListener('visibilitychange', onVisibilityChange)
+    return () => {
+      window.clearInterval(timer)
+      document.removeEventListener('visibilitychange', onVisibilityChange)
+    }
   }, [list, rowsCurrent, loading, identifying, editingId, load])
 
   async function retryIssues(filter: 'failed' | 'no_match') {

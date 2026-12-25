@@ -44,7 +44,13 @@ import { AlertBanner, Badge, LoadingState, PageHeader, SectionCard, SectionNav }
 import { Select } from '../components/ui/select'
 import { SwitchRow } from '../components/ui/switch'
 import { formatBytes } from '../lib/format'
-import { deleteCachedView, getCachedView, setCachedView } from '../lib/viewCache'
+import {
+  clearViewCache,
+  deleteCachedView,
+  getCachedView,
+  invalidateDashboardCache,
+  setCachedView,
+} from '../lib/viewCache'
 import { cn } from '../lib/utils'
 
 const SETTINGS_CACHE_KEY = 'page:settings'
@@ -200,10 +206,14 @@ export default function ServerSettingsPage() {
   const [serverControlBusy, setServerControlBusy] = useState(false)
   const [backups, setBackups] = useState<BackupListResponse | null>(null)
   const [backupBusy, setBackupBusy] = useState(false)
+  const [downloadingBackup, setDownloadingBackup] = useState<string | null>(null)
   const loadSeqRef = useRef(0)
+  const editVersionRef = useRef(0)
+  const restoringBackupRef = useRef(false)
 
-  async function load() {
+  async function load(options?: { force?: boolean }) {
     const seq = ++loadSeqRef.current
+    const editVersionAtStart = editVersionRef.current
     setLoading(true)
     setError('')
     try {
@@ -225,7 +235,12 @@ export default function ServerSettingsPage() {
         metadataLanguages: languages,
         metadataCountries: countries,
       })
-      setServerCfg(snapshot)
+      setServerCfg(current => {
+        if (!current || options?.force || editVersionRef.current === editVersionAtStart) {
+          return snapshot
+        }
+        return current
+      })
     } catch (reason) {
       if (seq === loadSeqRef.current) {
         setError(reason instanceof Error ? reason.message : '加载失败')
@@ -241,6 +256,10 @@ export default function ServerSettingsPage() {
   }, [])
 
   const isBackupRunning = Boolean(backups?.Status.Running)
+  const isRestoreOperation = backups?.Status.Operation === 'restore'
+  if (isBackupRunning && isRestoreOperation) {
+    restoringBackupRef.current = true
+  }
 
   useEffect(() => {
     if (section !== 'backup') return
@@ -260,6 +279,7 @@ export default function ServerSettingsPage() {
     let disposed = false
     let timer: number | undefined
     let consecutiveFailures = 0
+    let sawRestartDisconnect = false
     const MAX_RESTART_POLL_RETRIES = 30
     const poll = async () => {
       try {
@@ -268,15 +288,33 @@ export default function ServerSettingsPage() {
         consecutiveFailures = 0
         setError('')
         setBackups(response)
-        if (response.Status.Running) timer = window.setTimeout(() => void poll(), 1500)
+        if (response.Status.Running) {
+          if (response.Status.Operation === 'restore') {
+            restoringBackupRef.current = true
+          }
+          timer = window.setTimeout(() => void poll(), 1500)
+        } else if (
+          restoringBackupRef.current ||
+          sawRestartDisconnect ||
+          response.Status.Operation === 'restore'
+        ) {
+          restoringBackupRef.current = false
+          clearViewCache()
+          editVersionRef.current += 1
+          setDraft({})
+          setCredentials({})
+          await load({ force: true })
+        }
       } catch (reason) {
         if (disposed) return
         consecutiveFailures += 1
+        sawRestartDisconnect = true
         if (consecutiveFailures <= MAX_RESTART_POLL_RETRIES) {
           // Restore closes the pool and restarts the server; keep polling until
           // the restarted process comes back online.
           timer = window.setTimeout(() => void poll(), 2000)
         } else {
+          restoringBackupRef.current = false
           setError(reason instanceof Error ? reason.message : '无法读取备份状态')
           setBackups(current => (current ? { ...current, Status: { ...current.Status, Running: false } } : current))
         }
@@ -290,6 +328,7 @@ export default function ServerSettingsPage() {
   }, [section, isBackupRunning])
 
   function update<K extends keyof SettingsDraft>(key: K, value: SettingsDraft[K]) {
+    editVersionRef.current += 1
     setDraft(current => {
       const next = { ...current, [key]: value }
       // While a save is in flight the previous server value can itself be a new edit.
@@ -301,6 +340,7 @@ export default function ServerSettingsPage() {
   function updateTrackPreferences(
     updater: (current: PlaybackTrackPreferences) => PlaybackTrackPreferences,
   ) {
+    editVersionRef.current += 1
     setDraft(current => {
       const base = normalizePlaybackTrackPreferences(serverCfg?.PlaybackTrackPreferences)
       const currentPrefs = current.PlaybackTrackPreferences
@@ -316,6 +356,7 @@ export default function ServerSettingsPage() {
   }
 
   function updateCredential(key: CredentialKey, value: string) {
+    editVersionRef.current += 1
     setCredentials(current => {
       const next = { ...current }
       if (value) next[key] = value
@@ -333,16 +374,27 @@ export default function ServerSettingsPage() {
       toast.error('请填写有效凭据，留空可保留原值')
       return
     }
+    const editVersionAtSubmit = editVersionRef.current
+    loadSeqRef.current += 1
     setSaving(true)
     setError('')
     try {
       await api.updateServerConfiguration({ ...submitted, ...submittedCredentials })
       deleteCachedView(SETTINGS_CACHE_KEY)
+      if ('ServerName' in submitted) {
+        invalidateDashboardCache()
+      }
       setServerCfg(current => current && { ...current, ...submitted })
-      setDraft(current => removeSavedFields(current, submitted))
-      setCredentials(current => removeSavedFields(current, submittedCredentials))
+      setDraft(current =>
+        editVersionRef.current === editVersionAtSubmit ? {} : removeSavedFields(current, submitted),
+      )
+      setCredentials(current =>
+        editVersionRef.current === editVersionAtSubmit
+          ? {}
+          : removeSavedFields(current, submittedCredentials),
+      )
       toast.success('设置已保存')
-      await load()
+      await load({ force: editVersionRef.current === editVersionAtSubmit })
     } catch (reason) {
       toast.error(reason instanceof Error ? reason.message : '保存失败')
     } finally {
@@ -358,13 +410,15 @@ export default function ServerSettingsPage() {
     })
     if (!ok) return
     const submitted = { [provider]: credentials[provider] }
+    const editVersionAtSubmit = editVersionRef.current
+    loadSeqRef.current += 1
     setSaving(true)
     try {
       await api.updateServerConfiguration({ [provider]: '' })
       deleteCachedView(SETTINGS_CACHE_KEY)
       setCredentials(current => removeSavedFields(current, submitted))
       toast.success('已清除凭据')
-      await load()
+      await load({ force: editVersionRef.current === editVersionAtSubmit })
     } catch (reason) {
       toast.error(reason instanceof Error ? reason.message : '操作失败')
     } finally {
@@ -400,12 +454,24 @@ export default function ServerSettingsPage() {
     setBackupBusy(true)
     try {
       const status = await api.startBackup()
-      setBackups(current => (current ? { ...current, Status: status } : { Directory: '', Backups: [], Status: status }))
+      setBackups(current => (current ? { ...current, Status: status } : { Backups: [], Status: status }))
       toast.info('已开始创建备份')
     } catch (reason) {
       toast.error(reason instanceof Error ? reason.message : '无法创建备份')
     } finally {
       setBackupBusy(false)
+    }
+  }
+
+  async function handleDownloadBackup(name: string) {
+    if (downloadingBackup !== null) return
+    setDownloadingBackup(name)
+    try {
+      await api.downloadBackup(name)
+    } catch (reason) {
+      toast.error(reason instanceof Error ? reason.message : '下载失败')
+    } finally {
+      setDownloadingBackup(null)
     }
   }
 
@@ -435,10 +501,12 @@ export default function ServerSettingsPage() {
     if (!ok) return
     setBackupBusy(true)
     try {
+      restoringBackupRef.current = true
       const status = await api.restoreBackup(name)
-      setBackups(current => (current ? { ...current, Status: status } : { Directory: '', Backups: [], Status: status }))
+      setBackups(current => (current ? { ...current, Status: status } : { Backups: [], Status: status }))
       toast.info('已开始恢复，完成后将自动重启')
     } catch (reason) {
+      restoringBackupRef.current = false
       toast.error(reason instanceof Error ? reason.message : '恢复失败')
     } finally {
       setBackupBusy(false)
@@ -489,6 +557,7 @@ export default function ServerSettingsPage() {
         <SectionNav items={SECTIONS} value={section} onChange={setSection} />
 
         <form onSubmit={handleSave} className="space-y-4">
+          <fieldset disabled={saving} className="contents">
           {section === 'general' && (
             <>
               <SectionCard title="服务器" icon={<Server className="h-4 w-4" />}>
@@ -954,14 +1023,11 @@ export default function ServerSettingsPage() {
                           <Button
                             variant="ghost"
                             size="sm"
-                            onClick={() =>
-                              void api.downloadBackup(backup.Name).catch(reason =>
-                                toast.error(reason instanceof Error ? reason.message : '下载失败'),
-                              )
-                            }
+                            disabled={downloadingBackup !== null || backupBusy || backups.Status.Running}
+                            onClick={() => void handleDownloadBackup(backup.Name)}
                           >
                             <Download className="h-3.5 w-3.5" />
-                            下载
+                            {downloadingBackup === backup.Name ? '下载中...' : '下载'}
                           </Button>
                           <Button
                             variant="danger-subtle"
@@ -987,6 +1053,7 @@ export default function ServerSettingsPage() {
               </Button>
             </div>
           )}
+          </fieldset>
         </form>
       </div>
     </div>

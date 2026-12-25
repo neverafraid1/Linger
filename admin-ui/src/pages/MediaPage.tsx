@@ -30,7 +30,7 @@ import { Button, RefreshButton } from '../components/ui/button'
 import { Input } from '../components/ui/input'
 import { AlertBanner, Badge, Card, EmptyState, LoadingState, PageHeader, Pagination } from '../components/ui/primitives'
 import { Select } from '../components/ui/select'
-import { getCachedView, setCachedView } from '../lib/viewCache'
+import { getCachedView, invalidateUserMediaStateCaches, setCachedView } from '../lib/viewCache'
 import { cn } from '../lib/utils'
 
 type Library = Pick<ApiLibrary, 'Id' | 'Name' | 'CollectionType'>
@@ -623,6 +623,8 @@ export default function MediaPage() {
       const error = typeof event.Data?.Error === 'string' ? event.Data.Error : ''
       if (status === 'Failed') toast.error(error || '元数据刷新失败')
       else toast.success('元数据刷新完成')
+      viewSnapshots.current.clear()
+      invalidateUserMediaStateCaches()
       if (showLibrarySections) {
         loadLibrarySections()
       } else {
@@ -637,6 +639,8 @@ export default function MediaPage() {
     try {
       const recursive = item.Type === 'Series' || item.Type === 'Season'
       await api.refreshItemMetadata(item.Id, replaceAll, recursive)
+      viewSnapshots.current.clear()
+      invalidateUserMediaStateCaches()
       toast.info(replaceAll ? '重新刮削请求已提交' : '刷新元数据请求已提交')
     } catch (e) {
       pendingContextRefreshes.current.delete(item.Id)
@@ -654,6 +658,8 @@ export default function MediaPage() {
         await api.setPlayed(item.Id, !item.UserData?.Played)
         toast.success(item.UserData?.Played ? '已标记为未播放' : '已标记为已播放')
       }
+      viewSnapshots.current.clear()
+      invalidateUserMediaStateCaches()
       if (activeBrowseKeyRef.current !== browseViewKey) return
       if (showLibrarySections) loadLibrarySections()
       else loadItems(page)
@@ -700,6 +706,7 @@ export default function MediaPage() {
   }
 
   function handleRefresh() {
+    viewSnapshots.current.clear()
     if (navigationError) {
       setNavigationAttempt(attempt => attempt + 1)
     } else if (showLibrarySections) {
@@ -707,6 +714,12 @@ export default function MediaPage() {
     } else {
       loadItems(page)
     }
+  }
+
+  function handleDetailRefresh() {
+    viewSnapshots.current.clear()
+    invalidateUserMediaStateCaches()
+    handleRefresh()
   }
 
   const isAdmin = api.getCachedUserSummary()?.isAdmin === true
@@ -1003,7 +1016,7 @@ export default function MediaPage() {
           initialItem={detailModal.item}
           initialTab={detailModal.tab}
           onClose={closeItemDetail}
-          onRefresh={handleRefresh}
+          onRefresh={handleDetailRefresh}
         />
       )}
     </div>

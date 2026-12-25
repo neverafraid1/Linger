@@ -20,6 +20,7 @@ import {
   X,
 } from 'lucide-react'
 import { createSingleFlightPoller } from '../lib/singleFlightPoller'
+import { invalidateMigrationCaches } from '../lib/viewCache'
 import {
   api,
   type EmbyImportFailureItem,
@@ -255,6 +256,7 @@ export default function EmbyMigrationPage() {
   const [loadingJobs, setLoadingJobs] = useState(true)
   const [cancellingJobIds, setCancellingJobIds] = useState<Set<string>>(new Set())
   const knownJobIdsRef = useRef<Set<string>>(new Set())
+  const activeJobIdsRef = useRef<Set<string>>(new Set())
   const syncRequestSeqRef = useRef(0)
 
   // Clear in-memory API key on unmount.
@@ -269,6 +271,19 @@ export default function EmbyMigrationPage() {
     try {
       const result = await api.getEmbyImportJobs()
       if (seq !== syncRequestSeqRef.current) return
+      const prevActive = activeJobIdsRef.current
+      let completedTransition = false
+      for (const id of prevActive) {
+        const found = result.find(j => j.Id === id)
+        if (!found || isMigrationJobFinished(found)) {
+          completedTransition = true
+          break
+        }
+      }
+      activeJobIdsRef.current = new Set(result.filter(isMigrationJobActive).map(entry => entry.Id))
+      if (completedTransition) {
+        invalidateMigrationCaches()
+      }
       knownJobIdsRef.current = new Set(result.map(entry => entry.Id))
       setJobs(result)
       setCancellingJobIds(prev => {
@@ -326,7 +341,11 @@ export default function EmbyMigrationPage() {
           current.map(entry => (entry.Id === jobId ? applyMigrationProgressEvent(entry, data) : entry)),
         )
       }
-      if (done) syncRequestSeqRef.current++
+      if (done) {
+        activeJobIdsRef.current.delete(jobId)
+        invalidateMigrationCaches()
+        syncRequestSeqRef.current++
+      }
       if (done || !isKnown) {
         syncJobs()
       }
@@ -538,6 +557,7 @@ export default function EmbyMigrationPage() {
       }
       syncRequestSeqRef.current++
       knownJobIdsRef.current.add(accepted.Id)
+      activeJobIdsRef.current.add(accepted.Id)
       syncJobs()
       setJobs(curr => [optimisticJob, ...curr.filter(j => j.Id !== accepted.Id)])
       setActiveJobId(accepted.Id)

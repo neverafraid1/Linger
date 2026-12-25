@@ -86,6 +86,7 @@ function makeGlobalConfig(
         IsCustom: false,
         IsLatinOnly: false,
         Available: true,
+        FileName: null,
       },
       {
         Id: 'lxgw_wenkai',
@@ -93,6 +94,7 @@ function makeGlobalConfig(
         IsCustom: false,
         IsLatinOnly: false,
         Available: true,
+        FileName: null,
       },
       {
         Id: 'source_han_serif',
@@ -100,6 +102,7 @@ function makeGlobalConfig(
         IsCustom: false,
         IsLatinOnly: false,
         Available: true,
+        FileName: null,
       },
       {
         Id: 'montserrat_bold',
@@ -107,6 +110,7 @@ function makeGlobalConfig(
         IsCustom: false,
         IsLatinOnly: true,
         Available: true,
+        FileName: null,
       },
       {
         Id: 'custom_brand',
@@ -177,8 +181,8 @@ test('createCoverDraft applies 16:9 library defaults, 2:3 collection defaults, a
   const libDraft = createCoverDraft(libraryTarget, globalConfig)
   assert.equal(libDraft.aspectRatio, 'landscape_16x9')
   assert.equal(libDraft.template, 'layered_fan')
-  assert.equal(libDraft.title, '科幻电影')
-  assert.equal(libDraft.subtitle, 'SCI-FI MOVIES')
+  assert.equal(libDraft.title, '')
+  assert.equal(libDraft.subtitle, '')
   assert.equal(libDraft.font, 'lxgw_wenkai')
   assert.equal(libDraft.englishFont, 'montserrat_bold')
   assert.equal(libDraft.selectionMode, 'recently_added')
@@ -196,8 +200,8 @@ test('createCoverDraft applies 16:9 library defaults, 2:3 collection defaults, a
   })
   const colDraft = createCoverDraft(collectionTarget, globalConfig)
   assert.equal(colDraft.aspectRatio, 'portrait_2x3')
-  assert.equal(colDraft.title, '宫崎骏动画')
-  assert.equal(colDraft.subtitle, 'COLLECTION')
+  assert.equal(colDraft.title, '')
+  assert.equal(colDraft.subtitle, '')
   assert.equal(colDraft.excluded, true)
 
   const overriddenTarget = makeTarget({
@@ -239,9 +243,10 @@ test('createCoverDraft applies 16:9 library defaults, 2:3 collection defaults, a
   assert.equal(defaultAspectRatioForKind('collection'), 'portrait_2x3')
 })
 
-test('buildPreviewPayload and buildTargetConfigPatch serialize cleanly with color mode and seed handling', () => {
+test('buildPreviewPayload and buildTargetConfigPatch preserve null inheritance and serialize explicit overrides cleanly', () => {
   const globalConfig = makeGlobalConfig()
-  const baseDraft = createCoverDraft(makeTarget(), globalConfig)
+  const baseTarget = makeTarget()
+  const baseDraft = createCoverDraft(baseTarget, globalConfig)
 
   const autoPayload = buildPreviewPayload(
     {
@@ -287,24 +292,85 @@ test('buildPreviewPayload and buildTargetConfigPatch serialize cleanly with colo
   assert.equal(customPayload.OutputFormat, 'webp')
   assert.equal(customPayload.RandomSeed, 0)
 
-  const patch = buildTargetConfigPatch({
-    ...baseDraft,
-    title: '  精选片库  ',
-    subtitle: '   ',
-    colorMode: 'custom',
-    bgColor: '182235',
-    pinnedItemIds: ['1', ' 2 ', '1'],
-    excludedItemIds: ['9'],
-    excluded: true,
+  // Toggling Excluded alone must NOT lock null-inherited fields into hardcoded overrides.
+  const excludedOnlyPatch = buildTargetConfigPatch(
+    {
+      ...baseDraft,
+      excluded: true,
+    },
+    baseTarget,
+    globalConfig,
+  )
+  assert.deepEqual(excludedOnlyPatch, {
+    Template: null,
+    AspectRatio: null,
+    Title: null,
+    Subtitle: null,
+    Font: null,
+    EnglishFont: null,
+    SelectionMode: null,
+    ColorMode: null,
+    BgColor: null,
+    PinnedItemIds: [],
+    ExcludedItemIds: [],
+    Excluded: true,
   })
-  assert.deepEqual(patch, {
-    Template: 'diagonal_collage',
-    AspectRatio: 'landscape_16x9',
+
+  // Global custom color mode also stays null-inherited unless colorMode/bgColor is edited.
+  const customGlobal = makeGlobalConfig({
+    DefaultColorMode: 'custom',
+    DefaultBgColor: '#2B1420',
+  })
+  const customGlobalDraft = createCoverDraft(baseTarget, customGlobal)
+  assert.deepEqual(
+    buildTargetConfigPatch({ ...customGlobalDraft, excluded: true }, baseTarget, customGlobal),
+    {
+      Template: null,
+      AspectRatio: null,
+      Title: null,
+      Subtitle: null,
+      Font: null,
+      EnglishFont: null,
+      SelectionMode: null,
+      ColorMode: null,
+      BgColor: null,
+      PinnedItemIds: [],
+      ExcludedItemIds: [],
+      Excluded: true,
+    },
+  )
+  const changedCustomBgPatch = buildTargetConfigPatch(
+    { ...customGlobalDraft, bgColor: '#122925' },
+    baseTarget,
+    customGlobal,
+  )
+  assert.equal(changedCustomBgPatch.ColorMode, 'custom')
+  assert.equal(changedCustomBgPatch.BgColor, '#122925')
+
+  // Changing specific fields writes overrides only for modified fields while keeping others null.
+  const partialOverridePatch = buildTargetConfigPatch(
+    {
+      ...baseDraft,
+      title: '  精选片库  ',
+      subtitle: '   ',
+      template: 'hero_backdrop',
+      colorMode: 'custom',
+      bgColor: '182235',
+      pinnedItemIds: ['1', ' 2 ', '1'],
+      excludedItemIds: ['9'],
+      excluded: true,
+    },
+    baseTarget,
+    globalConfig,
+  )
+  assert.deepEqual(partialOverridePatch, {
+    Template: 'hero_backdrop',
+    AspectRatio: null,
     Title: '精选片库',
     Subtitle: null,
-    Font: 'smiley_sans',
-    EnglishFont: 'montserrat_bold',
-    SelectionMode: 'top_rated',
+    Font: null,
+    EnglishFont: null,
+    SelectionMode: null,
     ColorMode: 'custom',
     BgColor: '#182235',
     PinnedItemIds: ['1', '2'],
@@ -312,12 +378,38 @@ test('buildPreviewPayload and buildTargetConfigPatch serialize cleanly with colo
     Excluded: true,
   })
 
-  const autoPatch = buildTargetConfigPatch({
-    ...baseDraft,
-    colorMode: 'auto_palette',
-    bgColor: '#182235',
+  // Explicitly configured non-null fields on target.Config remain preserved unless cleared.
+  const explicitTarget = makeTarget({
+    Config: makeTargetConfig({
+      Template: 'diagonal_collage',
+      AspectRatio: 'landscape_16x9',
+      Title: '旧标题',
+      Font: 'smiley_sans',
+      EnglishFont: 'montserrat_bold',
+      SelectionMode: 'top_rated',
+      ColorMode: 'auto_palette',
+    }),
   })
-  assert.equal(autoPatch.BgColor, null)
+  const explicitDraft = createCoverDraft(explicitTarget, globalConfig)
+  const explicitSavedPatch = buildTargetConfigPatch(
+    { ...explicitDraft, title: '   ' },
+    explicitTarget,
+    globalConfig,
+  )
+  assert.deepEqual(explicitSavedPatch, {
+    Template: 'diagonal_collage',
+    AspectRatio: 'landscape_16x9',
+    Title: null,
+    Subtitle: null,
+    Font: 'smiley_sans',
+    EnglishFont: 'montserrat_bold',
+    SelectionMode: 'top_rated',
+    ColorMode: 'auto_palette',
+    BgColor: null,
+    PinnedItemIds: [],
+    ExcludedItemIds: [],
+    Excluded: false,
+  })
 
   assert.deepEqual(updateExcludedTargetKeys(['library:1'], 'library:2', true), [
     'library:1',

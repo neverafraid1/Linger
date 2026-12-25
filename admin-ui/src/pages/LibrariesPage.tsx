@@ -51,7 +51,12 @@ import {
 import { Field, Input } from '../components/ui/input'
 import { SwitchRow } from '../components/ui/switch'
 import { AlertBanner, Badge, Card, EmptyState, LoadingState, PageHeader, SectionCard } from '../components/ui/primitives'
-import { deleteCachedView, getCachedView, invalidateViewCache, setCachedView } from '../lib/viewCache'
+import {
+  deleteCachedView,
+  getCachedView,
+  invalidateLibraryRelatedCaches as invalidateLibraryCaches,
+  setCachedView,
+} from '../lib/viewCache'
 import { cn } from '../lib/utils'
 import { applyLibraryPathChange, libraryFolderState, type LibraryPathChange } from './librariesPathLogic'
 import { formatVirtualLibrarySummary, virtualCollectionTypeLabel } from './virtualLibraryLogic'
@@ -772,7 +777,7 @@ export default function LibrariesPage() {
   const coverInputs = useRef<Record<string, HTMLInputElement | null>>({})
 
   const invalidateLibraryRelatedCaches = useCallback(() => {
-    invalidateViewCache(['page:enhancements', 'page:media:', 'page:home', 'page:metadata:', 'page:dashboard'])
+    invalidateLibraryCaches()
   }, [])
 
   const loadLibraries = useCallback(async () => {

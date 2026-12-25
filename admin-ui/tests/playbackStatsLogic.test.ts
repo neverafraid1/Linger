@@ -2,6 +2,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import type { PlaybackStatsSettings } from '../src/api.js'
 import {
+  aggregatePlaybackMethods,
   expiredCleanupCutoff,
   playbackSettingsDraft,
   playbackSettingsState,
@@ -78,4 +79,19 @@ test('refresh and save own mutually exclusive settings indicators', () => {
     return [state.settingsLoading, state.savingSettings, state.settingsBusy]
   })
   assert.deepEqual(states, [[true, false, true], [false, true, true], [false, false, false]])
+})
+
+test('aggregatePlaybackMethods merges multiple Transcode* methods under a single unique label sorted descending', () => {
+  const aggregated = aggregatePlaybackMethods([
+    { Label: 'DirectPlay', Count: 10 },
+    { Label: 'TranscodeVideo', Count: 8 },
+    { Label: 'DirectStream', Count: 4 },
+    { Label: 'TranscodeAudio', Count: 5 },
+    { Label: 'TranscodeRemux', Count: 2 },
+  ])
+  assert.deepEqual(aggregated, [
+    { Label: '转码播放', Count: 15 },
+    { Label: '直接播放', Count: 10 },
+    { Label: '直接串流', Count: 4 },
+  ])
 })

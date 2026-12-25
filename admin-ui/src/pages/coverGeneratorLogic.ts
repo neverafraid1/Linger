@@ -1,145 +1,51 @@
-export type CoverTemplate = 'diagonal_collage' | 'layered_fan' | 'hero_backdrop' | 'grid_collage'
-export type CoverAspectRatio = 'landscape_16x9' | 'portrait_2x3'
-export type CoverSelectionMode = 'top_rated' | 'recently_added' | 'random'
-export type CoverColorMode = 'auto_palette' | 'custom'
-export type CoverImageFormat = 'jpeg' | 'webp'
-export type CoverTargetKind = 'library' | 'collection'
+import type {
+  CoverAspectRatioDto,
+  CoverBatchGenerateRequest,
+  CoverBatchGenerateResponse,
+  CoverBatchItemResultDto,
+  CoverColorModeDto,
+  CoverFontInfoDto,
+  CoverGenerateRequest,
+  CoverGenerateResponse,
+  CoverGeneratorConfigResponse,
+  CoverImageFormatDto,
+  CoverPreviewRequest,
+  CoverSelectionModeDto,
+  CoverTargetConfigDto,
+  CoverTargetConfigPatchDto,
+  CoverTargetKindDto,
+  CoverTargetSummaryDto,
+  CoverTemplateDto,
+  UpdateCoverGeneratorConfigRequest,
+} from '../api/generated'
 
-export type CoverFontInfo = {
-  Id: string
-  Name: string
-  IsCustom: boolean
-  IsLatinOnly: boolean
-  Available: boolean
-  FileName?: string | null
+export type {
+  CoverBatchGenerateRequest,
+  CoverBatchGenerateResponse,
+  CoverGenerateRequest,
+  CoverGenerateResponse,
+  CoverGeneratorConfigResponse,
+  CoverTargetConfigDto,
+  CoverTargetSummaryDto,
 }
 
-export type CoverTargetConfigDto = {
-  Template?: CoverTemplate | null
-  AspectRatio?: CoverAspectRatio | null
-  Title?: string | null
-  Subtitle?: string | null
-  Font?: string | null
-  EnglishFont?: string | null
-  SelectionMode?: CoverSelectionMode | null
-  ColorMode?: CoverColorMode | null
-  BgColor?: string | null
-  PinnedItemIds: string[]
-  ExcludedItemIds: string[]
-  LastGeneratedTag?: string | null
-  LastGeneratedAt?: string | null
-  Excluded: boolean
-}
-
-export type CoverTargetSummaryDto = {
-  TargetKey: string // "library:12" | "collection:45"
-  Kind: CoverTargetKind
-  Id: string
-  Name: string
-  CollectionType?: string | null
-  IsVirtual: boolean
-  DefaultAspectRatio: CoverAspectRatio
-  DefaultSubtitle: string
-  HasPrimaryImage: boolean
-  IsGeneratedCover: boolean
-  HasManualCover: boolean
-  CurrentImageTag?: string | null
-  Config: CoverTargetConfigDto
-}
-
-export type CoverGeneratorConfigResponse = {
-  DefaultTemplate: CoverTemplate
-  DefaultFont: string
-  DefaultEnglishFont: string
-  DefaultSelectionMode: CoverSelectionMode
-  DefaultColorMode: CoverColorMode
-  DefaultBgColor: string
-  DefaultOutputFormat: CoverImageFormat
-  RespectManualCovers: boolean
-  ExcludedTargetKeys: string[]
-  Fonts: CoverFontInfo[]
-  Targets: CoverTargetSummaryDto[]
-}
-
-export type CoverPreviewPayload = {
-  TargetKey: string
-  Template?: CoverTemplate
-  AspectRatio?: CoverAspectRatio
-  Title?: string
-  Subtitle?: string
-  Font?: string
-  EnglishFont?: string
-  SelectionMode?: CoverSelectionMode
-  ColorMode?: CoverColorMode
-  BgColor?: string
-  OutputFormat?: CoverImageFormat
-  PinnedItemIds?: string[]
-  ExcludedItemIds?: string[]
-  RandomSeed?: number
-}
-
-export type CoverGenerateResponse = {
-  TargetKey: string
-  ImageTag: string
-  Width: number
-  Height: number
-  PaletteHex: string
-}
-
-export type CoverBatchGenerateRequest = {
-  TargetKeys?: string[]
-  Force?: boolean
-}
-
-export type CoverBatchGenerateResultItem = {
-  TargetKey: string
-  Name: string
-  Status: 'generated' | 'skipped_manual' | 'skipped_excluded' | 'failed'
-  ImageTag?: string | null
-  Error?: string | null
-}
-
-export type CoverBatchGenerateResponse = {
-  Generated: number
-  SkippedManual: number
-  SkippedExcluded: number
-  Failed: number
-  Results: CoverBatchGenerateResultItem[]
-}
-
-export type CoverTargetConfigPatch = {
-  Template: CoverTemplate
-  AspectRatio: CoverAspectRatio
-  Title: string | null
-  Subtitle: string | null
-  Font: string | null
-  EnglishFont: string | null
-  SelectionMode: CoverSelectionMode
-  ColorMode: CoverColorMode
-  BgColor: string | null
-  PinnedItemIds: string[]
-  ExcludedItemIds: string[]
-  Excluded: boolean
-}
-
-export type CoverGeneratorConfigUpdateRequest = {
-  DefaultTemplate?: CoverTemplate
-  DefaultFont?: string
-  DefaultEnglishFont?: string
-  DefaultSelectionMode?: CoverSelectionMode
-  DefaultColorMode?: CoverColorMode
-  DefaultBgColor?: string
-  DefaultOutputFormat?: CoverImageFormat
-  RespectManualCovers?: boolean
-  ExcludedTargetKeys?: string[]
-  Targets?: Record<string, CoverTargetConfigPatch>
-}
+export type CoverTemplate = CoverTemplateDto
+export type CoverAspectRatio = CoverAspectRatioDto
+export type CoverSelectionMode = CoverSelectionModeDto
+export type CoverColorMode = CoverColorModeDto
+export type CoverImageFormat = CoverImageFormatDto
+export type CoverTargetKind = CoverTargetKindDto
+export type CoverFontInfo = CoverFontInfoDto
+export type CoverPreviewPayload = CoverPreviewRequest
+export type CoverBatchGenerateResultItem = CoverBatchItemResultDto
+export type CoverTargetConfigPatch = CoverTargetConfigPatchDto
+export type CoverGeneratorConfigUpdateRequest = UpdateCoverGeneratorConfigRequest
 
 export interface CoverGeneratorApiAdapter {
   getConfig: () => Promise<CoverGeneratorConfigResponse>
   saveConfig: (patch: CoverGeneratorConfigUpdateRequest) => Promise<CoverGeneratorConfigResponse | void>
   previewCover: (payload: CoverPreviewPayload, signal?: AbortSignal) => Promise<Blob>
-  generateCover: (payload: CoverPreviewPayload & { SaveConfig?: boolean }) => Promise<CoverGenerateResponse>
+  generateCover: (payload: CoverGenerateRequest) => Promise<CoverGenerateResponse>
   generateBatch: (request: CoverBatchGenerateRequest) => Promise<CoverBatchGenerateResponse>
   uploadFont: (file: File) => Promise<CoverFontInfo>
   deleteFont: (fontId: string) => Promise<void>
@@ -393,8 +299,8 @@ export function createCoverDraft(
     kind: target.Kind,
     template: cfg.Template ?? globalConfig.DefaultTemplate,
     aspectRatio: cfg.AspectRatio ?? fallbackAspect,
-    title: cfg.Title ?? target.Name,
-    subtitle: cfg.Subtitle ?? target.DefaultSubtitle,
+    title: cfg.Title ?? '',
+    subtitle: cfg.Subtitle ?? '',
     font: cfg.Font ?? globalConfig.DefaultFont,
     englishFont: cfg.EnglishFont ?? globalConfig.DefaultEnglishFont,
     selectionMode: cfg.SelectionMode ?? globalConfig.DefaultSelectionMode,
@@ -448,19 +354,56 @@ export function buildPreviewPayload(
   return payload
 }
 
-export function buildTargetConfigPatch(draft: CoverDraft): CoverTargetConfigPatch {
-  const normalizedColor = draft.colorMode === 'custom' ? normalizeHexColor(draft.bgColor) : null
+export function buildTargetConfigPatch(
+  draft: CoverDraft,
+  target: CoverTargetSummaryDto,
+  globalConfig: CoverGeneratorConfigResponse,
+): CoverTargetConfigPatch {
+  const cfg = target.Config
+  const fallbackAspect = target.DefaultAspectRatio || defaultAspectRatioForKind(target.Kind)
+  const trimmedFont = draft.font.trim()
+  const trimmedEnglishFont = draft.englishFont.trim()
+  const defaultBg =
+    normalizeHexColor(globalConfig.DefaultBgColor) ?? DEFAULT_COVER_BG_COLOR
+  const rawCustomColor = draft.colorMode === 'custom' ? normalizeHexColor(draft.bgColor) : null
+  const customBgInherited =
+    draft.colorMode === 'custom' &&
+    cfg.ColorMode === null &&
+    cfg.BgColor === null &&
+    globalConfig.DefaultColorMode === 'custom' &&
+    rawCustomColor === defaultBg
+
+  const colorModeInherited =
+    cfg.ColorMode === null &&
+    draft.colorMode === globalConfig.DefaultColorMode &&
+    (draft.colorMode !== 'custom' || customBgInherited)
 
   return {
-    Template: draft.template,
-    AspectRatio: draft.aspectRatio,
+    Template:
+      cfg.Template === null && draft.template === globalConfig.DefaultTemplate
+        ? null
+        : draft.template,
+    AspectRatio:
+      cfg.AspectRatio === null && draft.aspectRatio === fallbackAspect
+        ? null
+        : draft.aspectRatio,
     Title: draft.title.trim() || null,
     Subtitle: draft.subtitle.trim() || null,
-    Font: draft.font.trim() || null,
-    EnglishFont: draft.englishFont.trim() || null,
-    SelectionMode: draft.selectionMode,
-    ColorMode: draft.colorMode,
-    BgColor: normalizedColor,
+    Font:
+      !trimmedFont || (cfg.Font === null && trimmedFont === globalConfig.DefaultFont)
+        ? null
+        : trimmedFont,
+    EnglishFont:
+      !trimmedEnglishFont ||
+      (cfg.EnglishFont === null && trimmedEnglishFont === globalConfig.DefaultEnglishFont)
+        ? null
+        : trimmedEnglishFont,
+    SelectionMode:
+      cfg.SelectionMode === null && draft.selectionMode === globalConfig.DefaultSelectionMode
+        ? null
+        : draft.selectionMode,
+    ColorMode: colorModeInherited ? null : draft.colorMode,
+    BgColor: draft.colorMode === 'custom' && !customBgInherited ? rawCustomColor : null,
     PinnedItemIds: dedupeIds(draft.pinnedItemIds),
     ExcludedItemIds: dedupeIds(draft.excludedItemIds),
     Excluded: Boolean(draft.excluded),

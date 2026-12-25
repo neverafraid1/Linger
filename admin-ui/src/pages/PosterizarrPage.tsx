@@ -1,12 +1,14 @@
-import { useEffect, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { History, ImagePlus } from 'lucide-react'
 import { api, ApiError, type PosterizarrConfigView, type PosterizarrLogEntry } from '../api'
+import { useFeedback } from '../components/Feedback'
 import { Button } from '../components/ui/button'
 import { Field, Input, NumericInput } from '../components/ui/input'
 import { AlertBanner, Badge, LoadingState, PageHeader, SectionCard } from '../components/ui/primitives'
 import { Switch, SwitchRow } from '../components/ui/switch'
 import { formatDateTime } from '../lib/format'
-import { draftOf, editDraft, originOf, testPayload, updatePayload, type Draft } from './posterizarrLogic'
+import { createSingleFlightPoller } from '../lib/singleFlightPoller'
+import { draftOf, editDraft, isConfigStale, originOf, testPayload, updatePayload, type Draft } from './posterizarrLogic'
 
 const statusText = { disabled: '已停用', disconnected: '连接断开', connecting: '正在连接', connected: '已连接' }
 const client = api.posterizarr
@@ -42,61 +44,109 @@ function HistoryTable({ logs }: { logs: PosterizarrLogEntry[] }) {
 }
 
 export default function PosterizarrPage() {
+  const { toast } = useFeedback()
   const [live, setLive] = useState<PosterizarrConfigView>()
   const [form, setForm] = useState<{ base: PosterizarrConfigView, draft: Draft }>()
   const [logs, setLogs] = useState<PosterizarrLogEntry[]>([])
-  const [failed, setFailed] = useState(false)
+  const [pollError, setPollError] = useState('')
+  const [actionError, setActionError] = useState('')
   const [busy, setBusy] = useState<'test' | 'save'>()
   const [feedback, setFeedback] = useState('')
 
-  useEffect(() => {
-    if (busy) return
-    let active = true
-    let timer: number
-    async function poll() {
-      try {
-        const [view, rows] = await Promise.all([client.getConfig(), client.getLogs()])
-        if (!active) return
-        setLive(view)
-        setLogs(rows)
-        setFailed(false)
-      } catch {
-        if (active) setFailed(true)
-      } finally {
-        if (active) timer = window.setTimeout(poll, 5000)
-      }
-    }
-    void poll()
-    return () => { active = false; window.clearTimeout(timer) }
-  }, [busy])
+  const busyRef = useRef(busy)
+  busyRef.current = busy
+  const saveSeqRef = useRef(0)
 
-  if (!live) return failed ? <AlertBanner>配置加载失败，正在重试…</AlertBanner> : <LoadingState />
+  const readState = useCallback(async () => {
+    const seq = saveSeqRef.current
+    try {
+      const [view, rows] = await Promise.all([client.getConfig(), client.getLogs()])
+      setLogs(rows)
+      setPollError('')
+      if (seq === saveSeqRef.current && busyRef.current !== 'save') {
+        setLive(view)
+      }
+    } catch (error) {
+      const message = error instanceof Error && error.message ? error.message : '请求失败，请检查配置。'
+      setPollError(message)
+    }
+  }, [])
+
+  const poller = useMemo(() => createSingleFlightPoller(readState, 5000), [readState])
+
+  useEffect(() => {
+    poller.start()
+    return () => {
+      poller.stop()
+      saveSeqRef.current += 1
+    }
+  }, [poller])
+
+  const shouldPoll = !live || live.Enabled || live.WsStatus === 'connecting'
+  useEffect(() => {
+    poller.setPolling(shouldPoll)
+  }, [poller, shouldPoll])
+
+  if (!live) {
+    return pollError ? (
+      <AlertBanner tone="error">{`配置加载失败（${pollError}），正在重试…`}</AlertBanner>
+    ) : (
+      <LoadingState />
+    )
+  }
+
   const base = form?.base ?? live
   const draft = form?.draft ?? draftOf(live)
   const changed = originOf(draft.ServerUrl) !== originOf(base.ServerUrl)
-  const stale = originOf(base.ServerUrl) !== originOf(live.ServerUrl)
+  const stale = isConfigStale(base, live)
   const invalid = originOf(draft.ServerUrl) === null || (draft.Enabled && !draft.ServerUrl.trim())
   const clearing = base.HasApiKey && !draft.ApiKey.trim() && (draft.ClearApiKey || changed)
+
   function edit(fields: Partial<Draft>) {
     setFeedback('')
+    setActionError('')
     setForm({ base, draft: editDraft(draft, fields) })
   }
+
   async function submit(action: 'test' | 'save') {
     if (busy || stale || invalid) return
     setBusy(action)
     setFeedback('')
+    setActionError('')
+    if (action === 'save') saveSeqRef.current += 1
     try {
       if (action === 'test') {
         const result = await client.testConnection(testPayload(base, draft))
-        setFeedback(result.Ok ? '连接成功，耗时 ' + result.LatencyMs + ' ms' : result.Error || '连接失败')
+        if (result.Ok) {
+          const msg = '连接成功，耗时 ' + result.LatencyMs + ' ms'
+          setFeedback(msg)
+          toast.success(msg)
+        } else {
+          const msg = result.Error || '连接失败'
+          setActionError(msg)
+          setFeedback(msg)
+          toast.error(msg)
+        }
+        poller.refresh()
       } else {
         const next = await client.updateConfig(updatePayload(base, draft))
+        saveSeqRef.current += 1
         setLive(next)
         setForm(undefined)
         setFeedback('配置已保存')
+        toast.success('配置已保存')
+        poller.refresh()
       }
     } catch (error) {
-      setFeedback(error instanceof ApiError && error.status === 409 ? '服务器地址已变更，请重新加载配置。' : '请求失败，请检查配置。')
+      const message =
+        error instanceof ApiError && error.status === 409
+          ? '配置已被其他管理员修改，请重新加载配置。'
+          : error instanceof Error && error.message
+            ? error.message
+            : '请求失败，请检查配置。'
+      setActionError(message)
+      setFeedback(message)
+      toast.error(message)
     } finally {
       setBusy(undefined)
     }
@@ -106,8 +156,9 @@ export default function PosterizarrPage() {
     <div>
       <PageHeader title="Posterizarr" />
       <div className="space-y-4">
-        {failed && <AlertBanner>状态刷新失败，正在重试…</AlertBanner>}
-        {stale && <AlertBanner>服务器地址已被其他管理员修改，请放弃草稿后重新填写。</AlertBanner>}
+        {pollError && <AlertBanner tone="error">{`状态刷新失败：${pollError}`}</AlertBanner>}
+        {actionError && <AlertBanner tone="error">{actionError}</AlertBanner>}
+        {stale && <AlertBanner tone="error">配置已被其他管理员修改，请放弃草稿后重新填写。</AlertBanner>}
         <form onSubmit={event => { event.preventDefault(); void submit('save') }}>
           <fieldset disabled={!!busy}>
             <SectionCard title="海报与背景图" icon={<ImagePlus className="h-4 w-4" />}
@@ -150,7 +201,7 @@ export default function PosterizarrPage() {
               </div>
               <div className="flex flex-wrap items-center justify-end gap-3 border-t border-line pt-4">
                 <span role="status" className="mr-auto text-xs text-ink-muted">{feedback}</span>
-                {form && <Button type="button" variant="ghost" onClick={() => { setForm(undefined); setFeedback('') }}>放弃草稿</Button>}
+                {form && <Button type="button" variant="ghost" onClick={() => { setForm(undefined); setFeedback(''); setActionError('') }}>放弃草稿</Button>}
                 <Button type="button" disabled={stale || invalid || !draft.ServerUrl.trim()} onClick={() => void submit('test')}>
                   {busy === 'test' ? '测试中…' : '测试连接'}
                 </Button>

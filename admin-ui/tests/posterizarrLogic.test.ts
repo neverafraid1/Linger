@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { draftOf, editDraft, originOf, testPayload, updatePayload } from '../src/pages/posterizarrLogic.js'
+import { draftOf, editDraft, isConfigStale, originOf, testPayload, updatePayload } from '../src/pages/posterizarrLogic.js'
 import { AVAILABLE_IMAGE_FETCHERS, DEFAULT_IMAGE_FETCHERS } from '../src/types/library.js'
 
 const base = {
@@ -46,4 +46,15 @@ test('Posterizarr and Bangumi are available but unchecked by default', () => {
       assert.deepEqual(AVAILABLE_IMAGE_FETCHERS[lib][kind], expected)
     }
   }
+})
+
+test('isConfigStale detects concurrent changes across all persisted config fields and ignores runtime status', () => {
+  assert.equal(isConfigStale(base, { ...base, WsStatus: 'connected', LastError: 'transient' }), false)
+  assert.equal(isConfigStale(base, { ...base, ServerUrl: 'https://EXAMPLE.com:443/other' }), true)
+  assert.equal(isConfigStale(base, { ...base, TimeoutMs: 10_000 }), true)
+  assert.equal(isConfigStale(base, { ...base, AutoDispatch: true }), true)
+  assert.equal(isConfigStale(base, { ...base, DispatchEpisodes: true }), true)
+  assert.equal(isConfigStale(base, { ...base, EnableWsSync: true }), true)
+  assert.equal(isConfigStale(base, { ...base, Enabled: false }), true)
+  assert.equal(isConfigStale(base, { ...base, HasApiKey: false }), true)
 })

@@ -39,7 +39,9 @@ import { SwitchRow } from '../components/ui/switch'
 import { formatBytes, formatDateTime } from '../lib/format'
 import { cn } from '../lib/utils'
 import {
+  aggregatePlaybackMethods,
   expiredCleanupCutoff,
+  methodLabel,
   playbackSettingsDraft,
   playbackSettingsState,
   settingsDiffer,
@@ -87,13 +89,6 @@ function methodBadgeTone(method: string): 'success' | 'warning' | 'accent' | 'ne
   if (method === 'DirectStream') return 'accent'
   if (method.startsWith('Transcode')) return 'warning'
   return 'neutral'
-}
-
-function methodLabel(method: string): string {
-  if (method === 'DirectPlay') return '直接播放'
-  if (method === 'DirectStream') return '直接串流'
-  if (method.startsWith('Transcode')) return '转码播放'
-  return method || '未知'
 }
 
 export default function PlaybackStatsPage() {
@@ -657,7 +652,7 @@ export default function PlaybackStatsPage() {
                     <div>
                       <div className="mb-2 text-xs font-semibold text-ink-muted">播放方式</div>
                       <BreakdownList
-                        items={summary.ByMethod.map(i => ({ ...i, Label: methodLabel(i.Label) }))}
+                        items={aggregatePlaybackMethods(summary.ByMethod)}
                         totalOverride={summary.Totals.TotalPlays}
                         emptyText="暂无数据"
                       />

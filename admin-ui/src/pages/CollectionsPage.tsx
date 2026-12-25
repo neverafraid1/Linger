@@ -11,7 +11,7 @@ import { AlertBanner, Badge, Card, EmptyState, LoadingState, PageHeader, Paginat
 import { itemImageUrl } from '../lib/format'
 import { PAGE_SIZE, useCachedPage } from '../lib/useCachedPage'
 import { useSelectedItems } from '../lib/useSelectedItems'
-import { invalidateViewCache } from '../lib/viewCache'
+import { invalidateCoverTargetCaches, invalidateViewCache } from '../lib/viewCache'
 import { cn } from '../lib/utils'
 
 const COLLECTIONS_CACHE_KEY = 'page:collections'
@@ -317,8 +317,11 @@ export default function CollectionsPage() {
           targetName={coverModalTarget.name}
           apiAdapter={api.coverGenerator}
           onClose={() => setCoverModalTarget(null)}
+          onSaved={() => {
+            invalidateCoverTargetCaches()
+          }}
           onApplied={() => {
-            invalidateViewCache(['page:collections', 'page:media:', 'page:home'])
+            invalidateCoverTargetCaches()
             load(collectionPage)
           }}
         />
@@ -328,8 +331,11 @@ export default function CollectionsPage() {
         <BatchCoverGeneratorModal
           apiAdapter={api.coverGenerator}
           onClose={() => setShowBatchCovers(false)}
+          onSaved={() => {
+            invalidateCoverTargetCaches()
+          }}
           onCompleted={() => {
-            invalidateViewCache(['page:collections', 'page:media:', 'page:home'])
+            invalidateCoverTargetCaches()
             load(collectionPage)
           }}
           onCustomizeTarget={targetKey => {

@@ -34,6 +34,7 @@ import {
 } from '../components/ui/primitives'
 import { SwitchRow } from '../components/ui/switch'
 import { formatDateTime } from '../lib/format'
+import { invalidateUserMediaStateCaches } from '../lib/viewCache'
 import { cn } from '../lib/utils'
 
 interface Props {
@@ -354,12 +355,21 @@ export default function ScrobbleProviderPage({ provider }: Props) {
   }
 
   function handleImport(forceFull: boolean) {
-    return runSync(setSyncingImport, () => api.importScrobble(provider, forceFull), report => {
-      const msg = report.SkippedUnchanged
-        ? '远端记录无变化，无需更新'
-        : `导入完成：已看电影 ${report.MoviesMarked}、剧集 ${report.EpisodesMarked}、续播 ${report.ProgressUpdated}`
-      return report.Unmarked > 0 ? `${msg}、改为未看 ${report.Unmarked}` : msg
-    }, '从云端拉取失败')
+    return runSync(
+      setSyncingImport,
+      async () => {
+        const report = await api.importScrobble(provider, forceFull)
+        invalidateUserMediaStateCaches()
+        return report
+      },
+      report => {
+        const msg = report.SkippedUnchanged
+          ? '远端记录无变化，无需更新'
+          : `导入完成：已看电影 ${report.MoviesMarked}、剧集 ${report.EpisodesMarked}、续播 ${report.ProgressUpdated}`
+        return report.Unmarked > 0 ? `${msg}、改为未看 ${report.Unmarked}` : msg
+      },
+      '从云端拉取失败',
+    )
   }
 
   function handleExport() {

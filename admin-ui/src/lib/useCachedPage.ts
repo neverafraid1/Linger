@@ -1,5 +1,5 @@
-import { useCallback, useEffect, useState } from 'react'
-import { getCachedView, setCachedView } from './viewCache'
+import { useCallback, useEffect, useRef, useState } from 'react'
+import { deleteCachedView, getCachedView, setCachedView } from './viewCache'
 
 export const PAGE_SIZE = 50
 
@@ -32,13 +32,16 @@ export function useCachedPage<T>({
   const [loading, setLoading] = useState(!cached)
   const [hasLoaded, setHasLoaded] = useState(Boolean(cached))
   const [error, setError] = useState('')
+  const loadSeqRef = useRef(0)
 
-  // Apply every response in completion order. Only the first page is cached.
+  // Only apply the latest in-flight page load. Only the first page is cached.
   const load = useCallback((nextPage = 0) => {
+    const seq = ++loadSeqRef.current
     setLoading(true)
     setError('')
     fetchPage(nextPage * PAGE_SIZE, PAGE_SIZE)
       .then(result => {
+        if (seq !== loadSeqRef.current) return
         const list = fallbackItems ? result.Items || [] : result.Items
         const count = fallbackTotal ? result.TotalRecordCount || 0 : result.TotalRecordCount
         setItems(list)
@@ -46,13 +49,30 @@ export function useCachedPage<T>({
         setTotal(count)
         setPage(nextPage)
         setHasLoaded(true)
-        if (nextPage === 0) setCachedView(cacheKey, { items: list, total: count })
+        if (nextPage === 0) {
+          setCachedView(cacheKey, { items: list, total: count })
+        } else {
+          const cachedFirstPage = getCachedView<PageSnapshot<T>>(cacheKey)
+          if (cachedFirstPage && count !== cachedFirstPage.total) {
+            deleteCachedView(cacheKey)
+          }
+        }
       })
-      .catch(err => setError(err instanceof Error ? err.message : errorMessage))
-      .finally(() => setLoading(false))
+      .catch(err => {
+        if (seq !== loadSeqRef.current) return
+        setError(err instanceof Error ? err.message : errorMessage)
+      })
+      .finally(() => {
+        if (seq === loadSeqRef.current) setLoading(false)
+      })
   }, [cacheKey, fetchPage, errorMessage, fallbackItems, fallbackTotal, onItems])
 
-  useEffect(() => { load() }, [load])
+  useEffect(() => {
+    load()
+    return () => {
+      loadSeqRef.current += 1
+    }
+  }, [load])
 
   function replaceItems(next: T[]) {
     setItems(next)

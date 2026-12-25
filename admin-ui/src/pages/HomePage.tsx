@@ -216,6 +216,7 @@ export default function HomePage() {
   )
 
   const hero = resume[0] || latest[0] || movies[0] || series[0]
+  const heroBackdrop = hero ? backdropUrl(hero, 1800) : null
 
   if (!hasLoaded && refreshing) return <LoadingState />
   if (!hasLoaded && error) return <AlertBanner tone="error">{error}</AlertBanner>
@@ -228,7 +229,7 @@ export default function HomePage() {
       {hero && (
         <section
           className="relative min-h-[300px] sm:min-h-[340px] overflow-hidden rounded-2xl border border-line bg-surface bg-cover bg-center"
-          style={backdropUrl(hero, 1800) ? { backgroundImage: `url(${backdropUrl(hero, 1800)})` } : undefined}
+          style={heroBackdrop ? { backgroundImage: `url("${heroBackdrop}")` } : undefined}
         >
           <div className="absolute inset-0 bg-gradient-to-r from-slate-950/90 via-slate-950/60 to-slate-950/15" />
           <div className="absolute inset-0 bg-gradient-to-t from-slate-950/80 via-transparent to-transparent" />

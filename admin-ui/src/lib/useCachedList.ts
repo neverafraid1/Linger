@@ -13,9 +13,14 @@ export function useCachedList<T>(cacheKey: string, { fetchList, fetchPage }: Lis
   const [error, setError] = useState('')
   const loadSeqRef = useRef(0)
 
-  const load = useCallback(async () => {
+  const load = useCallback(async (options?: { silent?: boolean } | { preventDefault(): void }) => {
     const seq = ++loadSeqRef.current
-    setLoading(true)
+    const silent =
+      typeof options === 'object' &&
+      options !== null &&
+      'silent' in options &&
+      options.silent === true
+    if (!silent) setLoading(true)
     setError('')
     try {
       // Avoid an extra await before the sequence check when a revocation races a page load.

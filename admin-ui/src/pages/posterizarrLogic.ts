@@ -39,3 +39,16 @@ export function updatePayload(base: PosterizarrConfigView, draft: Draft): Update
     ExpectedServerOrigin: originOf(base.ServerUrl) ?? '',
   }
 }
+
+export function isConfigStale(base: PosterizarrConfigView, live: PosterizarrConfigView): boolean {
+  return (
+    base.Enabled !== live.Enabled ||
+    base.ServerUrl.trim() !== live.ServerUrl.trim() ||
+    originOf(base.ServerUrl) !== originOf(live.ServerUrl) ||
+    base.HasApiKey !== live.HasApiKey ||
+    base.TimeoutMs !== live.TimeoutMs ||
+    base.AutoDispatch !== live.AutoDispatch ||
+    base.DispatchEpisodes !== live.DispatchEpisodes ||
+    base.EnableWsSync !== live.EnableWsSync
+  )
+}

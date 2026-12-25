@@ -41,6 +41,17 @@ export default function DashboardPage() {
     let disposed = false
     let timer: number | undefined
 
+    function scheduleNext(nextFull: boolean) {
+      if (disposed) return
+      timer = window.setTimeout(() => {
+        if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
+          scheduleNext(nextFull)
+          return
+        }
+        void refresh(nextFull)
+      }, 30_000)
+    }
+
     async function refresh(full: boolean) {
       const [sessionResult, taskResult, systemResult, countResult, logResult] = await Promise.allSettled([
         api.getSessions(),
@@ -71,7 +82,7 @@ export default function DashboardPage() {
         setRefreshing(false)
       }
       setSnapshot(current => ({ ...current, ...patch }))
-      timer = window.setTimeout(() => void refresh(unavailable.length > 0), 30_000)
+      scheduleNext(unavailable.length > 0)
     }
 
     setRefreshing(true)

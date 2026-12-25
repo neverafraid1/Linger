@@ -111,14 +111,30 @@ export default function ScheduledTasksPage() {
     if (!hasRunningTasks) return
     let disposed = false
     let timer: number | undefined
-    const refresh = async () => {
-      await load()
-      if (!disposed) timer = window.setTimeout(() => void refresh(), 2000)
+    const schedule = () => {
+      if (disposed) return
+      timer = window.setTimeout(() => void refresh(), 2000)
     }
-    timer = window.setTimeout(() => void refresh(), 2000)
+    const refresh = async () => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
+        schedule()
+        return
+      }
+      await load({ silent: true })
+      schedule()
+    }
+    const onVisibilityChange = () => {
+      if (!disposed && typeof document !== 'undefined' && document.visibilityState === 'visible') {
+        if (timer !== undefined) window.clearTimeout(timer)
+        void refresh()
+      }
+    }
+    schedule()
+    document.addEventListener('visibilitychange', onVisibilityChange)
     return () => {
       disposed = true
       if (timer !== undefined) window.clearTimeout(timer)
+      document.removeEventListener('visibilitychange', onVisibilityChange)
     }
   }, [hasRunningTasks, load])
 

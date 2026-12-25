@@ -89,3 +89,59 @@ test('periodic polling waits for a slow read to finish and stops cleanly', async
   assert.equal(calls, 2)
   poller.stop()
 })
+
+test('visibility-aware polling pauses interval ticks while hidden and triggers an immediate tick when visible', async () => {
+  const listeners = new Set<() => void>()
+  const mockDoc = {
+    visibilityState: 'visible' as 'visible' | 'hidden',
+    addEventListener(event: string, cb: () => void) {
+      if (event === 'visibilitychange') listeners.add(cb)
+    },
+    removeEventListener(event: string, cb: () => void) {
+      if (event === 'visibilitychange') listeners.delete(cb)
+    },
+  }
+  const originalDescriptor = Object.getOwnPropertyDescriptor(globalThis, 'document')
+  Object.defineProperty(globalThis, 'document', {
+    value: mockDoc,
+    configurable: true,
+    writable: true,
+  })
+
+  const wait = (ms = 20) => new Promise<void>(resolve => setTimeout(resolve, ms))
+
+  try {
+    let calls = 0
+    const poller = createSingleFlightPoller(async () => {
+      calls += 1
+    }, 5)
+
+    poller.start()
+    poller.setPolling(true)
+    await wait(3)
+    assert.ok(calls >= 1)
+
+    // Hide the document: pending timer should be cancelled and no further ticks fire.
+    mockDoc.visibilityState = 'hidden'
+    for (const cb of listeners) cb()
+    const callsAtHide = calls
+    await wait(25)
+    assert.equal(calls, callsAtHide)
+
+    // Return to visible: triggers an immediate single-flight tick and resumes polling.
+    mockDoc.visibilityState = 'visible'
+    for (const cb of listeners) cb()
+    assert.equal(calls, callsAtHide + 1)
+    await wait(20)
+    assert.ok(calls > callsAtHide + 1)
+
+    poller.stop()
+    assert.equal(listeners.size, 0)
+  } finally {
+    if (originalDescriptor) {
+      Object.defineProperty(globalThis, 'document', originalDescriptor)
+    } else {
+      delete (globalThis as { document?: unknown }).document
+    }
+  }
+})

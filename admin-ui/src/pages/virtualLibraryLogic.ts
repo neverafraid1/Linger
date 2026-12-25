@@ -36,6 +36,7 @@ export const DEFAULT_VIRTUAL_LIBRARY_CONFIG: VirtualLibraryConfig = {
   RandomPickEvery: 'none',
   MaxItems: null,
   PinnedItemIds: [],
+  ExternalListId: null,
 }
 
 export const FALLBACK_VIRTUAL_LIBRARY_TEMPLATES: VirtualLibraryTemplate[] = [
@@ -172,6 +173,7 @@ export function normalizeVirtualLibraryConfig(
     Studios: [...(config?.Studios ?? [])],
     People: [...(config?.People ?? [])],
     PinnedItemIds: [...(config?.PinnedItemIds ?? [])],
+    ExternalListId: config?.ExternalListId ?? null,
   }
 }
 
@@ -517,6 +519,7 @@ export function buildVirtualLibraryConfig(
       RandomPickEvery: draft.randomPickEvery,
       MaxItems: maxItems,
       PinnedItemIds: parseIdTokens(draft.pinnedItemIdsText),
+      ExternalListId: null,
     },
   }
 }

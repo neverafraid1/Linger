@@ -7,6 +7,15 @@ import type {
   CloudDriveConfigView,
   CloudDrivePathMapping,
   CloudDriveTestResult,
+  CoverBatchGenerateRequest,
+  CoverBatchGenerateResponse,
+  CoverFontInfoDto,
+  CoverFontUploadResponse,
+  CoverGenerateRequest,
+  CoverGenerateResponse,
+  CoverGeneratorConfigResponse,
+  CoverPreviewRequest,
+  CreateExternalListRequest,
   DirectLinkCacheClearResult,
   DirectLinkConfigView,
   DirectLinkLogEntry,
@@ -23,6 +32,13 @@ import type {
   EmbyMigrationPreviewRequest,
   EmbyMigrationRequest,
   EnhancementsPayload,
+  ExternalListDto,
+  ExternalListListResponse,
+  ExternalListOutputModeDto,
+  ExternalListPresetDto,
+  ExternalListPresetsResponse,
+  ExternalListProviderDto,
+  ExternalListSyncResponse,
   MetadataIssuePage,
   MetadataIssueQuery,
   MetadataProviderSettings,
@@ -46,28 +62,34 @@ import type {
   ScrobbleProviderId,
   ScrobbleStatus,
   UpdateCloudDriveConfigPayload,
+  UpdateCoverGeneratorConfigRequest,
   UpdateDirectLinkConfigPayload,
   UpdateEnhancementsRequest,
+  UpdateExternalListRequest,
   UpdateMetadataProviderSettingsPayload,
   UpdatePlaybackStatsSettingsPayload,
   UploadedBackup,
+  UpsertVirtualLibraryRequest,
   UserNotificationInfo,
+  VirtualHdrFilterDto,
+  VirtualLibraryConfigDto,
+  VirtualLibraryDto,
+  VirtualLibraryListResponse,
+  VirtualLibraryModeDto,
+  VirtualLibraryPreviewRequest,
+  VirtualLibraryPreviewResponse,
+  VirtualLibraryTemplateDto,
+  VirtualLibraryTemplatesResponse,
+  VirtualRandomPickEveryDto,
+  VirtualResolutionFilterDto,
+  VirtualWatchedFilterDto,
   WebhookDeliveryRecord,
   WebhookTestResult,
 } from './api/generated'
 import { closeSocket } from './lib/closeSocket'
 import { buildSubtitleUploadPayload } from './lib/subtitleUpload'
 import { clearViewCache } from './lib/viewCache'
-import type {
-  CoverBatchGenerateRequest as UiCoverBatchGenerateRequest,
-  CoverBatchGenerateResponse as UiCoverBatchGenerateResponse,
-  CoverFontInfo,
-  CoverGenerateResponse as UiCoverGenerateResponse,
-  CoverGeneratorApiAdapter,
-  CoverGeneratorConfigResponse as UiCoverGeneratorConfigResponse,
-  CoverGeneratorConfigUpdateRequest,
-  CoverPreviewPayload,
-} from './pages/coverGeneratorLogic'
+import type { CoverGeneratorApiAdapter } from './pages/coverGeneratorLogic'
 import type { LibraryOptions } from './types/library'
 
 export type * from './api/generated'
@@ -293,159 +315,18 @@ interface InitialSetupStatus {
   NeedsInitialAdmin: boolean
 }
 
-export type VirtualLibraryMode = 'rules' | 'taste_recommend' | 'external_list'
-export type VirtualResolutionFilter = 'any' | '4k' | 'hd'
-export type VirtualHdrFilter = 'any' | 'hdr' | 'dolby_vision' | 'hdr10'
-export type VirtualWatchedFilter = 'any' | 'unplayed' | 'played' | 'favorite'
-export type VirtualRandomPickEvery = 'none' | 'day' | 'week'
-
-export interface VirtualLibraryConfig {
-  Mode: VirtualLibraryMode
-  SourceLibraryIds: string[]
-  Genres: string[]
-  ExcludeGenres: string[]
-  Tags: string[]
-  ExcludeTags: string[]
-  MinYear?: number | null
-  MaxYear?: number | null
-  MinCommunityRating?: number | null
-  MaxCommunityRating?: number | null
-  MinRuntimeMinutes?: number | null
-  MaxRuntimeMinutes?: number | null
-  ProductionLocations: string[]
-  Studios: string[]
-  People: string[]
-  Resolution: VirtualResolutionFilter
-  HdrMode: VirtualHdrFilter
-  AddedWithinDays?: number | null
-  WatchedFilter: VirtualWatchedFilter
-  TasteSeedDays: number
-  DefaultSortBy: string
-  DefaultSortOrder: string
-  RandomPickEvery: VirtualRandomPickEvery
-  MaxItems?: number | null
-  PinnedItemIds: string[]
-  ExternalListId?: string | null
-}
-
-export interface VirtualLibrary {
-  Id: string
-  Name: string
-  CollectionType: string
-  PrimaryImageTag?: string | null
-  CreatedAt: string
-  Config: VirtualLibraryConfig
-}
-
-export interface UpsertVirtualLibraryRequest {
-  Name: string
-  CollectionType: string
-  Config: VirtualLibraryConfig
-}
-
-export interface VirtualLibraryPreviewRequest {
-  CollectionType: string
-  Config: VirtualLibraryConfig
-  Limit?: number | null
-}
-
-export interface VirtualLibraryPreviewItem {
-  Id: string
-  Name: string
-  Type: string
-  ProductionYear?: number | null
-  CommunityRating?: number | null
-  RunTimeMinutes?: number | null
-  PrimaryImageTag?: string | null
-}
-
-export interface VirtualLibraryPreviewResponse {
-  TotalRecordCount: number
-  Items: VirtualLibraryPreviewItem[]
-}
-
-export interface VirtualLibraryTemplate {
-  Id: string
-  Name: string
-  Description: string
-  CollectionType: string
-  Config: VirtualLibraryConfig
-}
-
-export type ExternalListProvider = 'mdblist' | 'tmdb_list'
-export type ExternalListOutputMode = 'virtual_library' | 'collection'
-
-export interface ExternalList {
-  Id: string
-  Name: string
-  Provider: ExternalListProvider
-  SourceUrl: string
-  SourceListId: string
-  OutputMode: ExternalListOutputMode
-  TargetLibraryId?: string | null
-  TargetCollectionId?: string | null
-  ShowMissingItems: boolean
-  CollectionType: string
-  SourceLibraryIds: string[]
-  PinnedItemIds: string[]
-  MaxItems?: number | null
-  AutoRefreshHours: number
-  Enabled: boolean
-  LastSyncedAt?: string | null
-  LastSyncStatus: string
-  LastError?: string | null
-  TotalEntries: number
-  MatchedEntries: number
-  CreatedAt: string
-}
-
-export interface CreateExternalListRequest {
-  Name: string
-  Provider: ExternalListProvider
-  SourceUrl: string
-  SourceListId: string
-  OutputMode: ExternalListOutputMode
-  ShowMissingItems: boolean
-  CollectionType: string
-  SourceLibraryIds: string[]
-  PinnedItemIds: string[]
-  MaxItems?: number | null
-  AutoRefreshHours: number
-  Enabled: boolean
-  SyncNow: boolean
-}
-
-export interface UpdateExternalListRequest {
-  Name: string
-  Provider: ExternalListProvider
-  SourceUrl: string
-  SourceListId: string
-  ShowMissingItems: boolean
-  CollectionType: string
-  SourceLibraryIds: string[]
-  PinnedItemIds: string[]
-  MaxItems?: number | null
-  AutoRefreshHours: number
-  Enabled: boolean
-}
-
-export interface ExternalListSyncResponse {
-  List: ExternalList
-  TotalEntries: number
-  MatchedEntries: number
-  SyncedCollectionItems?: number | null
-}
-
-export interface ExternalListPreset {
-  Id: string
-  Name: string
-  Description: string
-  Provider: ExternalListProvider
-  SourceUrl: string
-  SourceListId: string
-  CollectionType: string
-  ShowMissingItems: boolean
-}
+export type VirtualLibraryMode = VirtualLibraryModeDto
+export type VirtualResolutionFilter = VirtualResolutionFilterDto
+export type VirtualHdrFilter = VirtualHdrFilterDto
+export type VirtualWatchedFilter = VirtualWatchedFilterDto
+export type VirtualRandomPickEvery = VirtualRandomPickEveryDto
+export type VirtualLibraryConfig = VirtualLibraryConfigDto
+export type VirtualLibrary = VirtualLibraryDto
+export type VirtualLibraryTemplate = VirtualLibraryTemplateDto
+export type ExternalListProvider = ExternalListProviderDto
+export type ExternalListOutputMode = ExternalListOutputModeDto
+export type ExternalList = ExternalListDto
+export type ExternalListPreset = ExternalListPresetDto
 
 export interface Library {
   Id: string
@@ -1171,9 +1052,9 @@ export const api = {
   },
 
   // 虚拟媒体库
-  getVirtualLibraries: noBody<{ Items: VirtualLibrary[] }>('GET', '/Linlang/VirtualLibraries'),
+  getVirtualLibraries: noBody<VirtualLibraryListResponse>('GET', '/Linlang/VirtualLibraries'),
 
-  getVirtualLibraryTemplates: noBody<{ Items: VirtualLibraryTemplate[] }>('GET', '/Linlang/VirtualLibraries/Templates'),
+  getVirtualLibraryTemplates: noBody<VirtualLibraryTemplatesResponse>('GET', '/Linlang/VirtualLibraries/Templates'),
 
   createVirtualLibrary: postBody<UpsertVirtualLibraryRequest, VirtualLibrary>('/Linlang/VirtualLibraries'),
 
@@ -1188,9 +1069,9 @@ export const api = {
   previewVirtualLibrary: postBody<VirtualLibraryPreviewRequest, VirtualLibraryPreviewResponse>('/Linlang/VirtualLibraries/Preview'),
 
   // 外部榜单
-  getExternalLists: noBody<{ Items: ExternalList[] }>('GET', '/Linlang/ExternalLists'),
+  getExternalLists: noBody<ExternalListListResponse>('GET', '/Linlang/ExternalLists'),
 
-  getExternalListPresets: noBody<{ Items: ExternalListPreset[] }>('GET', '/Linlang/ExternalLists/Presets'),
+  getExternalListPresets: noBody<ExternalListPresetsResponse>('GET', '/Linlang/ExternalLists/Presets'),
 
   createExternalList: postBody<CreateExternalListRequest, ExternalList>('/Linlang/ExternalLists'),
 
@@ -1211,11 +1092,11 @@ export const api = {
 
   // 媒体库与合集封面生成器
   coverGenerator: {
-    getConfig: noBody<UiCoverGeneratorConfigResponse>('GET', '/Linlang/CoverGenerator/Config'),
+    getConfig: noBody<CoverGeneratorConfigResponse>('GET', '/Linlang/CoverGenerator/Config'),
 
-    saveConfig: postBody<CoverGeneratorConfigUpdateRequest, UiCoverGeneratorConfigResponse>('/Linlang/CoverGenerator/Config'),
+    saveConfig: postBody<UpdateCoverGeneratorConfigRequest, CoverGeneratorConfigResponse>('/Linlang/CoverGenerator/Config'),
 
-    async previewCover(payload: CoverPreviewPayload, signal?: AbortSignal): Promise<Blob> {
+    async previewCover(payload: CoverPreviewRequest, signal?: AbortSignal): Promise<Blob> {
       const res = await authenticatedFetch('/Linlang/CoverGenerator/Preview', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -1225,18 +1106,18 @@ export const api = {
       return res.blob()
     },
 
-    generateCover: postBody<CoverPreviewPayload & { SaveConfig?: boolean }, UiCoverGenerateResponse>('/Linlang/CoverGenerator/Generate'),
+    generateCover: postBody<CoverGenerateRequest, CoverGenerateResponse>('/Linlang/CoverGenerator/Generate'),
 
-    generateBatch: postBody<UiCoverBatchGenerateRequest, UiCoverBatchGenerateResponse>('/Linlang/CoverGenerator/GenerateBatch'),
+    generateBatch: postBody<CoverBatchGenerateRequest, CoverBatchGenerateResponse>('/Linlang/CoverGenerator/GenerateBatch'),
 
-    async uploadFont(file: File): Promise<CoverFontInfo> {
+    async uploadFont(file: File): Promise<CoverFontInfoDto> {
       const form = new FormData()
       form.append('file', file, file.name)
       const res = await authenticatedFetch('/Linlang/CoverGenerator/Fonts', {
         method: 'POST',
         body: form,
       })
-      const data = (await res.json()) as { Font: CoverFontInfo }
+      const data = (await res.json()) as CoverFontUploadResponse
       return data.Font
     },
 
@@ -1742,6 +1623,6 @@ export const api = {
     document.body.appendChild(link)
     link.click()
     link.remove()
-    window.setTimeout(() => URL.revokeObjectURL(url), 1000)
+    window.setTimeout(() => URL.revokeObjectURL(url), 60_000)
   },
 }

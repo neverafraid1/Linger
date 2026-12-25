@@ -585,7 +585,7 @@ export default function ItemDetailModal({
             {backdropUrl && (
               <div
                 className="relative h-40 shrink-0 bg-cover bg-center"
-                style={{ backgroundImage: `url(${backdropUrl})` }}
+                style={{ backgroundImage: `url("${backdropUrl}")` }}
               >
                 <div className="absolute inset-0 bg-gradient-to-b from-slate-950/20 via-transparent to-surface" />
               </div>
@@ -809,8 +809,14 @@ export default function ItemDetailModal({
                     {isAdmin && (
                       <label className="inline-flex h-8 items-center gap-1.5 rounded-md border border-line-strong bg-subtle px-3 text-xs font-medium text-ink cursor-pointer hover:bg-muted-bg">
                         <Upload className="h-3.5 w-3.5" />
-                        上传 SRT
-                        <input type="file" accept=".srt,application/x-subrip,text/plain" hidden onChange={handleSubtitleUpload} disabled={subtitleBusy} />
+                        上传字幕
+                        <input
+                          type="file"
+                          accept=".srt,.ass,.ssa,.vtt,.webvtt,.sub,.smi,.ttml,application/x-subrip,text/vtt,text/plain"
+                          hidden
+                          onChange={handleSubtitleUpload}
+                          disabled={subtitleBusy}
+                        />
                       </label>
                     )}
                   </div>

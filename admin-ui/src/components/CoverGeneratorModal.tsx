@@ -774,13 +774,16 @@ export function CoverGeneratorModal({
   }
 
   async function persistConfig(currentDraft: CoverDraft) {
+    if (!config || !target) {
+      throw new Error('封面配置尚未就绪')
+    }
     if (currentDraft.colorMode === 'custom') {
       const checked = validateHexColor(currentDraft.bgColor)
       if (!checked.ok) {
         throw new Error(checked.error)
       }
     }
-    const targetPatch = buildTargetConfigPatch(currentDraft)
+    const targetPatch = buildTargetConfigPatch(currentDraft, target, config)
     const updated = await apiAdapter.saveConfig({
       Targets: {
         [currentDraft.targetKey]: targetPatch,
@@ -1126,7 +1129,10 @@ export function CoverGeneratorModal({
                     </div>
                   </Field>
 
-                  <Field label="输出格式">
+                  <Field
+                    label="输出格式"
+                    hint="本次预览与立即生成使用（定时/批量刷新跟随全局默认格式）"
+                  >
                     <div className="grid grid-cols-2 gap-2">
                       {COVER_IMAGE_FORMATS.map(fmt => {
                         const active = draft.outputFormat === fmt.value
