@@ -4,6 +4,7 @@ pub mod cache;
 pub mod chinese;
 pub mod concurrency;
 pub mod config;
+pub mod cover_generator;
 pub mod error;
 pub mod jobs;
 pub mod library_options;

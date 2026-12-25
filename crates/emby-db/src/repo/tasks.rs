@@ -17,6 +17,7 @@ pub const TRAKT_IMPORT_TASK_KEY: &str = "TraktImportPlaystates";
 pub const TRAKT_EXPORT_TASK_KEY: &str = "TraktExportPlaystates";
 pub const CLEAN_PLAYBACK_REPORTING_TASK_KEY: &str = "CleanPlaybackReportingHistory";
 pub const REFRESH_EXTERNAL_LISTS_TASK_KEY: &str = "RefreshExternalLists";
+pub const REFRESH_LIBRARY_COVERS_TASK_KEY: &str = "RefreshLibraryCovers";
 
 const REFRESH_LIBRARY_TASK_ID: &str = "e5f76bba9f97427ebaa36e0467770001";
 const INTRO_MARKERS_TASK_ID: &str = "e5f76bba9f97427ebaa36e0467770002";
@@ -28,6 +29,7 @@ const TRAKT_IMPORT_TASK_ID: &str = "e5f76bba9f97427ebaa36e0467770007";
 const TRAKT_EXPORT_TASK_ID: &str = "e5f76bba9f97427ebaa36e0467770008";
 const CLEAN_PLAYBACK_REPORTING_TASK_ID: &str = "e5f76bba9f97427ebaa36e0467770009";
 const REFRESH_EXTERNAL_LISTS_TASK_ID: &str = "e5f76bba9f97427ebaa36e0467770010";
+const REFRESH_LIBRARY_COVERS_TASK_ID: &str = "e5f76bba9f97427ebaa36e0467770011";
 const CATCH_UP_DEFAULT_INTERVAL_TICKS: i64 = 432_000_000_000; // 12 hours
 const TICKS_PER_HOUR: i64 = 36_000_000_000;
 const TICKS_PER_DAY: i64 = 864_000_000_000;
@@ -60,7 +62,7 @@ struct BuiltinTask {
     default_triggers: fn() -> Value,
 }
 
-const BUILTIN_TASKS: [BuiltinTask; 10] = [
+const BUILTIN_TASKS: [BuiltinTask; 11] = [
     BuiltinTask {
         id: REFRESH_LIBRARY_TASK_ID,
         key: REFRESH_LIBRARY_TASK_KEY,
@@ -140,6 +142,14 @@ const BUILTIN_TASKS: [BuiltinTask; 10] = [
         description: "按配置周期自动拉取 MDBList 与 TMDB 外部榜单并同步关联虚拟库或合集。",
         category: "媒体库",
         default_triggers: hourly_triggers,
+    },
+    BuiltinTask {
+        id: REFRESH_LIBRARY_COVERS_TASK_ID,
+        key: REFRESH_LIBRARY_COVERS_TASK_KEY,
+        name: "刷新媒体库与合集封面",
+        description: "为未排除的媒体库和合集重新生成静态艺术封面（自动跳过手动上传的封面）。",
+        category: "媒体库",
+        default_triggers: no_triggers,
     },
 ];
 
@@ -923,6 +933,14 @@ mod tests {
             builtin_task_triggers(external_lists),
             interval_triggers(TICKS_PER_HOUR)
         );
+
+        let library_covers = BUILTIN_TASKS
+            .iter()
+            .find(|task| task.key == REFRESH_LIBRARY_COVERS_TASK_KEY)
+            .expect("library covers refresh task exists");
+        assert_eq!(library_covers.name, "刷新媒体库与合集封面");
+        assert_eq!(library_covers.category, "媒体库");
+        assert_eq!(builtin_task_triggers(library_covers), json!([]));
     }
 
     #[test]

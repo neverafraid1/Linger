@@ -2,6 +2,7 @@ pub mod artifacts;
 pub mod bif;
 pub mod chapters;
 pub mod command;
+pub mod cover_generator;
 pub mod hardware;
 pub mod probe;
 pub mod process;

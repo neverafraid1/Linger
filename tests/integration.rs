@@ -65,3 +65,5 @@ mod playback_track_preferences_test;
 mod virtual_libraries_test;
 // External lists (MDBList & TMDB List), full-chart virtual items, and smart collection BoxSets
 mod external_lists_test;
+// Pure-Rust library & collection cover generator (templates, fonts, batch, manual-cover protection)
+mod cover_generator_test;

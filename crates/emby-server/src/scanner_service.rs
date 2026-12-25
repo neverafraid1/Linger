@@ -499,6 +499,48 @@ async fn run_refresh_external_lists_task(state: AppState, task_key: String) -> R
     Ok(())
 }
 
+async fn run_refresh_library_covers_task(state: AppState, task_key: String) -> Result<(), String> {
+    let Some((cancel_rx, _cancel_guard)) = register_task_unless_cancelling(&state, &task_key).await
+    else {
+        return Ok(());
+    };
+    let outcome = emby_app::cover_generator::generate_batch_covers(
+        &state,
+        None,
+        false,
+        Some(cancel_rx.clone()),
+        Some(&task_key),
+    )
+    .await
+    .map_err(|err| format!("Failed to refresh library and collection covers: {err}"))?;
+    if *cancel_rx.borrow() {
+        return Ok(());
+    }
+    if outcome.failed > 0 {
+        warn!(
+            generated = outcome.generated,
+            skipped_manual = outcome.skipped_manual,
+            skipped_excluded = outcome.skipped_excluded,
+            failed = outcome.failed,
+            "Finished scheduled library and collection cover refresh with failures"
+        );
+    } else if outcome.generated > 0 {
+        info!(
+            generated = outcome.generated,
+            skipped_manual = outcome.skipped_manual,
+            skipped_excluded = outcome.skipped_excluded,
+            "Finished scheduled library and collection cover refresh"
+        );
+    }
+    if outcome.generated == 0 && outcome.failed > 0 {
+        return Err(format!(
+            "Failed to generate all {} cover target(s)",
+            outcome.failed
+        ));
+    }
+    Ok(())
+}
+
 fn dispatch_scheduled_task(
     state: &AppState,
     key: String,
@@ -642,6 +684,14 @@ fn dispatch_scheduled_task(
             state.clone(),
             key,
             run_refresh_external_lists_task(task_state, task_key),
+        );
+    } else if key == emby_db::repo::tasks::REFRESH_LIBRARY_COVERS_TASK_KEY {
+        let task_state = state.clone();
+        let task_key = key.clone();
+        spawn_supervised_scheduled_task(
+            state.clone(),
+            key,
+            run_refresh_library_covers_task(task_state, task_key),
         );
     } else {
         spawn_supervised_scheduled_task(state.clone(), key, async {

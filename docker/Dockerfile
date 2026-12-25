@@ -131,6 +131,50 @@ FROM ${FFMPEG_RUNTIME_IMAGE} AS ffmpeg-runtime
 
 FROM pgvector/pgvector:pg18-trixie AS postgres-tools
 
+# ============================================================
+# Stage 3: Bundled SIL OFL 1.1 cover generator fonts
+# ============================================================
+FROM debian:trixie-slim AS fonts-assets
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates \
+    curl \
+    unzip \
+    && rm -rf /var/lib/apt/lists/* \
+    && mkdir -p /app/fonts/licenses \
+    && curl -fsSL --retry 4 --retry-delay 2 --retry-all-errors --connect-timeout 15 \
+        "https://github.com/atelier-anchor/smiley-sans/releases/download/v2.0.1/smiley-sans-v2.0.1.zip" \
+        -o /tmp/smiley-sans.zip \
+    && unzip -j -o /tmp/smiley-sans.zip "SmileySans-Oblique.ttf" -d /app/fonts \
+    && rm -f /tmp/smiley-sans.zip \
+    && curl -fsSL --retry 4 --retry-delay 2 --retry-all-errors --connect-timeout 15 \
+        "https://github.com/lxgw/LxgwWenKai/releases/download/v1.330/LXGWWenKai-Bold.ttf" \
+        -o /app/fonts/LXGWWenKai-Bold.ttf \
+    && curl -fsSL --retry 4 --retry-delay 2 --retry-all-errors --connect-timeout 15 \
+        "https://raw.githubusercontent.com/notofonts/noto-cjk/Serif2.003/Serif/OTF/SimplifiedChinese/NotoSerifCJKsc-Bold.otf" \
+        -o /app/fonts/NotoSerifCJKsc-Bold.otf \
+    && curl -fsSL --retry 4 --retry-delay 2 --retry-all-errors --connect-timeout 15 \
+        "https://raw.githubusercontent.com/JulietaUla/Montserrat/v7.222/fonts/ttf/Montserrat-Bold.ttf" \
+        -o /app/fonts/Montserrat-Bold.ttf \
+    && printf '%s\n' \
+        'b447d7e781f08bc95c4c9f23ba71ed2b8ebb639aa7184485c71c4ca5afcd25c4  /app/fonts/SmileySans-Oblique.ttf' \
+        '7a356605eb36c92e29cc64090e2856e4675694572a2ae4da84adbadffecae907  /app/fonts/LXGWWenKai-Bold.ttf' \
+        '8af07d4b6c2e82bcc72a30e066eaf295f11b9424f4aad2eaa9fe0e9c3b38fc73  /app/fonts/NotoSerifCJKsc-Bold.otf' \
+        '4e6d93bc38122c371acb8dc0dbefbf2649c235191e1be136bb5720546d719808  /app/fonts/Montserrat-Bold.ttf' \
+        | sha256sum -c - \
+    && curl -fsSL --retry 4 --retry-delay 2 --retry-all-errors --connect-timeout 15 \
+        "https://raw.githubusercontent.com/atelier-anchor/smiley-sans/v2.0.1/LICENSE" \
+        -o /app/fonts/licenses/SmileySans-OFL.txt \
+    && curl -fsSL --retry 4 --retry-delay 2 --retry-all-errors --connect-timeout 15 \
+        "https://raw.githubusercontent.com/lxgw/LxgwWenKai/v1.330/OFL.txt" \
+        -o /app/fonts/licenses/LXGWWenKai-OFL.txt \
+    && curl -fsSL --retry 4 --retry-delay 2 --retry-all-errors --connect-timeout 15 \
+        "https://raw.githubusercontent.com/notofonts/noto-cjk/Serif2.003/Serif/LICENSE" \
+        -o /app/fonts/licenses/NotoSerifCJKsc-OFL.txt \
+    && curl -fsSL --retry 4 --retry-delay 2 --retry-all-errors --connect-timeout 15 \
+        "https://raw.githubusercontent.com/JulietaUla/Montserrat/v7.222/OFL.txt" \
+        -o /app/fonts/licenses/Montserrat-OFL.txt
+
 
 # ============================================================
 # Stage 4: Runtime
@@ -227,12 +271,15 @@ RUN printf '%s\n' \
 # Copy the bundled Web UI. The server exposes it at /web/.
 COPY --from=web-assets --chown=linlang:linlang /web /app/web
 
+# Copy the bundled SIL OFL 1.1 cover generator fonts.
+COPY --from=fonts-assets --chown=linlang:linlang /app/fonts /app/fonts
+
 # License text is part of the distribution. Documentation and source files are
 # intentionally omitted from the runtime image.
 COPY --chown=linlang:linlang LICENSE /usr/share/doc/linlang/LICENSE
 
 # Create data directories
-RUN mkdir -p /data/config /data/cache /data/transcodes /data/images \
+RUN mkdir -p /data/config /data/cache /data/transcodes /data/images /data/fonts \
     && chown -R linlang:linlang /data
 
 USER linlang
@@ -246,6 +293,7 @@ ENV CACHE_DIR=/data/cache
 ENV CONFIG_DIR=/data/config
 ENV DATA_DIR=/data
 ENV WEB_DIR=/app/web
+ENV LINLANG_FONTS_DIR=/app/fonts
 ENV FFMPEG_PATH=/usr/local/bin/ffmpeg
 ENV FFPROBE_PATH=/usr/local/bin/ffprobe
 

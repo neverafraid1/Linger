@@ -5,6 +5,7 @@ use serde_json::Value;
 
 pub mod backups;
 pub mod clouddrive;
+pub mod cover_generator;
 pub mod direct_link;
 pub mod enhancements;
 pub mod external_lists;
@@ -18,6 +19,7 @@ pub mod webhooks_and_metadata;
 
 pub use backups::*;
 pub use clouddrive::*;
+pub use cover_generator::*;
 pub use direct_link::*;
 pub use enhancements::*;
 pub use external_lists::*;
@@ -175,6 +177,26 @@ fn export_bindings() -> Result<(), Box<dyn std::error::Error>> {
         ExternalListSyncResponse,
         ExternalListPresetDto,
         ExternalListPresetsResponse,
+        CoverTemplateDto,
+        CoverAspectRatioDto,
+        CoverSelectionModeDto,
+        CoverColorModeDto,
+        CoverImageFormatDto,
+        CoverTargetKindDto,
+        CoverBatchItemStatusDto,
+        CoverFontInfoDto,
+        CoverTargetConfigDto,
+        CoverTargetSummaryDto,
+        CoverGeneratorConfigResponse,
+        CoverTargetConfigPatchDto,
+        UpdateCoverGeneratorConfigRequest,
+        CoverPreviewRequest,
+        CoverGenerateRequest,
+        CoverGenerateResponse,
+        CoverBatchGenerateRequest,
+        CoverBatchItemResultDto,
+        CoverBatchGenerateResponse,
+        CoverFontUploadResponse,
     );
 
     let mut modules = Vec::new();

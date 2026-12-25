@@ -1,11 +1,14 @@
-import { useCallback, useState } from 'react'
-import { Film, Layers, Plus, X } from 'lucide-react'
+import { useCallback, useEffect, useState } from 'react'
+import { Film, Layers, Plus, WandSparkles, X } from 'lucide-react'
 import { api, type BaseItem } from '../api'
+import CoverGeneratorModal, { BatchCoverGeneratorModal } from '../components/CoverGeneratorModal'
 import MediaPickerModal from '../components/MediaPickerModal'
 import ItemThumbnail from '../components/ItemThumbnail'
+import SafeImage from '../components/SafeImage'
 import { useFeedback } from '../components/Feedback'
 import { Button, DeleteIconButton, RefreshButton } from '../components/ui/button'
 import { AlertBanner, Badge, Card, EmptyState, LoadingState, PageHeader, Pagination } from '../components/ui/primitives'
+import { itemImageUrl } from '../lib/format'
 import { PAGE_SIZE, useCachedPage } from '../lib/useCachedPage'
 import { useSelectedItems } from '../lib/useSelectedItems'
 import { invalidateViewCache } from '../lib/viewCache'
@@ -19,6 +22,30 @@ export default function CollectionsPage() {
   const canManageItems = selected?.CanDelete === true
   const [showAddItems, setShowAddItems] = useState(false)
   const [pendingCollectionName, setPendingCollectionName] = useState<string | null>(null)
+  const [coverModalTarget, setCoverModalTarget] = useState<{ key: string; name?: string } | null>(null)
+  const [showBatchCovers, setShowBatchCovers] = useState(false)
+  const [isAdmin, setIsAdmin] = useState<boolean>(() => api.getCachedUserSummary()?.isAdmin === true)
+
+  useEffect(() => {
+    const cached = api.getCachedUserSummary()
+    if (cached) {
+      setIsAdmin(cached.isAdmin)
+      return
+    }
+    const userId = api.getCurrentUserId()
+    if (!userId) return
+    let cancelled = false
+    void api.getUser(userId)
+      .then(user => {
+        if (!cancelled) setIsAdmin(user.Policy?.IsAdministrator === true)
+      })
+      .catch(() => {
+        if (!cancelled) setIsAdmin(false)
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [])
 
   const reconcileSelection = useCallback((list: BaseItem[]) => {
     setSelected(current => list.find(entry => entry.Id === current?.Id) ?? current)
@@ -98,6 +125,12 @@ export default function CollectionsPage() {
         actions={
           <>
             <RefreshButton onClick={() => load(collectionPage)} spinning={loading} disabled={loading} />
+            {isAdmin && (
+              <Button variant="secondary" onClick={() => setShowBatchCovers(true)}>
+                <WandSparkles className="h-4 w-4" />
+                批量生成封面
+              </Button>
+            )}
             <Button variant="primary" onClick={() => void startCreateCollection()}>
               <Plus className="h-4 w-4" />
               新建合集
@@ -127,7 +160,21 @@ export default function CollectionsPage() {
                       active ? 'bg-accent-soft' : 'hover:bg-subtle/60',
                     )}
                   >
-                    <Layers className={cn('h-4 w-4 shrink-0', active ? 'text-accent' : 'text-ink-faint')} />
+                    {collection.ImageTags?.Primary ? (
+                      <div className="h-11 w-7 shrink-0 overflow-hidden rounded-md border border-line bg-subtle">
+                        <SafeImage
+                          src={itemImageUrl(collection.Id, 'Primary', {
+                            tag: collection.ImageTags.Primary,
+                            maxWidth: 120,
+                          })}
+                          alt={collection.Name}
+                          className="h-full w-full object-cover"
+                          fallback={<Layers className={cn('h-4 w-4', active ? 'text-accent' : 'text-ink-faint')} />}
+                        />
+                      </div>
+                    ) : (
+                      <Layers className={cn('h-4 w-4 shrink-0', active ? 'text-accent' : 'text-ink-faint')} />
+                    )}
                     <div className="min-w-0 flex-1">
                       <div className={cn('truncate text-sm font-medium', active ? 'text-accent' : 'text-ink')}>
                         {collection.Name}
@@ -170,12 +217,24 @@ export default function CollectionsPage() {
                   <h2 className="text-base font-semibold text-ink truncate">{selected.Name}</h2>
                   <Badge>{itemTotal}</Badge>
                 </div>
-                {canManageItems && (
-                  <Button variant="secondary" size="sm" onClick={() => setShowAddItems(true)} disabled={itemsLoading}>
-                    <Plus className="h-3.5 w-3.5" />
-                    添加媒体
-                  </Button>
-                )}
+                <div className="flex items-center gap-1.5 shrink-0">
+                  {isAdmin && (
+                    <Button
+                      variant="secondary"
+                      size="sm"
+                      onClick={() => setCoverModalTarget({ key: `collection:${selected.Id}`, name: selected.Name })}
+                    >
+                      <WandSparkles className="h-3.5 w-3.5" />
+                      生成封面
+                    </Button>
+                  )}
+                  {canManageItems && (
+                    <Button variant="secondary" size="sm" onClick={() => setShowAddItems(true)} disabled={itemsLoading}>
+                      <Plus className="h-3.5 w-3.5" />
+                      添加媒体
+                    </Button>
+                  )}
+                </div>
               </div>
 
               <Card className={cn('divide-y divide-line overflow-hidden transition-opacity duration-150', itemsLoading && items.length > 0 && 'opacity-60')}>
@@ -248,6 +307,35 @@ export default function CollectionsPage() {
           submitLabel="创建合集"
           onClose={() => setPendingCollectionName(null)}
           onSubmit={finishCreateCollection}
+        />
+      )}
+
+      {isAdmin && coverModalTarget && (
+        <CoverGeneratorModal
+          key={coverModalTarget.key}
+          targetKey={coverModalTarget.key}
+          targetName={coverModalTarget.name}
+          apiAdapter={api.coverGenerator}
+          onClose={() => setCoverModalTarget(null)}
+          onApplied={() => {
+            invalidateViewCache(['page:collections', 'page:media:', 'page:home'])
+            load(collectionPage)
+          }}
+        />
+      )}
+
+      {isAdmin && showBatchCovers && (
+        <BatchCoverGeneratorModal
+          apiAdapter={api.coverGenerator}
+          onClose={() => setShowBatchCovers(false)}
+          onCompleted={() => {
+            invalidateViewCache(['page:collections', 'page:media:', 'page:home'])
+            load(collectionPage)
+          }}
+          onCustomizeTarget={targetKey => {
+            setShowBatchCovers(false)
+            setCoverModalTarget({ key: targetKey })
+          }}
         />
       )}
     </div>

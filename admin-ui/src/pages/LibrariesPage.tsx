@@ -20,6 +20,7 @@ import {
   Sparkles,
   Trash2,
   Tv,
+  WandSparkles,
   X,
 } from 'lucide-react'
 import { createSingleFlightPoller } from '../lib/singleFlightPoller'
@@ -32,6 +33,7 @@ import {
   DEFAULT_TYPE_OPTIONS,
   type LibraryOptions,
 } from '../types/library'
+import CoverGeneratorModal, { BatchCoverGeneratorModal } from '../components/CoverGeneratorModal'
 import ExternalListModal from '../components/ExternalListModal'
 import LibraryOptionsEditor from '../components/LibraryOptionsEditor'
 import VirtualLibraryModal from '../components/VirtualLibraryModal'
@@ -741,6 +743,8 @@ export default function LibrariesPage() {
   const [syncingListIds, setSyncingListIds] = useState<Record<string, boolean>>({})
   const navigate = useNavigate()
   const [showCreate, setShowCreate] = useState(false)
+  const [coverModalTarget, setCoverModalTarget] = useState<{ key: string; name?: string } | null>(null)
+  const [showBatchCovers, setShowBatchCovers] = useState(false)
   const [virtualModal, setVirtualModal] = useState<VirtualLibraryModalState | null>(null)
   const [externalListModal, setExternalListModal] = useState<ExternalListModalState | null>(null)
   const [editor, setEditor] = useState<LibraryEditor | null>(null)
@@ -1119,6 +1123,10 @@ export default function LibrariesPage() {
                 <RefreshCw className={cn('h-4 w-4', scanning && 'animate-spin')} />
                 扫描全部
               </Button>
+              <Button variant="secondary" onClick={() => setShowBatchCovers(true)}>
+                <WandSparkles className="h-4 w-4" />
+                批量生成封面
+              </Button>
               <Button variant="secondary" onClick={() => setExternalListModal({ mode: 'create' })}>
                 <Globe className="h-4 w-4" />
                 新建外部榜单
@@ -1401,6 +1409,14 @@ export default function LibrariesPage() {
                           </Button>
                         </>
                       )}
+                      <Button
+                        variant="secondary"
+                        size="sm"
+                        onClick={() => setCoverModalTarget({ key: `library:${lib.Id}`, name: lib.Name })}
+                      >
+                        <WandSparkles className="h-3.5 w-3.5" />
+                        生成封面
+                      </Button>
                       <DropdownMenu>
                         <DropdownMenuTrigger asChild>
                           <Button variant="ghost" size="icon-sm" aria-label="更多操作">
@@ -1641,6 +1657,37 @@ export default function LibrariesPage() {
           onClose={() => setEditor(null)}
           onSave={handleSaveOptions}
           saving={savingOptions || loading}
+        />
+      )}
+
+      {coverModalTarget && (
+        <CoverGeneratorModal
+          key={coverModalTarget.key}
+          targetKey={coverModalTarget.key}
+          targetName={coverModalTarget.name}
+          apiAdapter={api.coverGenerator}
+          onClose={() => setCoverModalTarget(null)}
+          onApplied={() => {
+            invalidateLibraryRelatedCaches()
+            deleteCachedView(LIBRARIES_CACHE_KEY)
+            void loadLibraries()
+          }}
+        />
+      )}
+
+      {showBatchCovers && (
+        <BatchCoverGeneratorModal
+          apiAdapter={api.coverGenerator}
+          onClose={() => setShowBatchCovers(false)}
+          onCompleted={() => {
+            invalidateLibraryRelatedCaches()
+            deleteCachedView(LIBRARIES_CACHE_KEY)
+            void loadLibraries()
+          }}
+          onCustomizeTarget={targetKey => {
+            setShowBatchCovers(false)
+            setCoverModalTarget({ key: targetKey })
+          }}
         />
       )}
     </div>

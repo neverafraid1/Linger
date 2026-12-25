@@ -58,6 +58,16 @@ import type {
 import { closeSocket } from './lib/closeSocket'
 import { buildSubtitleUploadPayload } from './lib/subtitleUpload'
 import { clearViewCache } from './lib/viewCache'
+import type {
+  CoverBatchGenerateRequest as UiCoverBatchGenerateRequest,
+  CoverBatchGenerateResponse as UiCoverBatchGenerateResponse,
+  CoverFontInfo,
+  CoverGenerateResponse as UiCoverGenerateResponse,
+  CoverGeneratorApiAdapter,
+  CoverGeneratorConfigResponse as UiCoverGeneratorConfigResponse,
+  CoverGeneratorConfigUpdateRequest,
+  CoverPreviewPayload,
+} from './pages/coverGeneratorLogic'
 import type { LibraryOptions } from './types/library'
 
 export type * from './api/generated'
@@ -1198,6 +1208,42 @@ export const api = {
   async syncExternalList(id: string): Promise<ExternalListSyncResponse> {
     return request('POST', `/Linlang/ExternalLists/${encodeURIComponent(id)}/Sync`)
   },
+
+  // 媒体库与合集封面生成器
+  coverGenerator: {
+    getConfig: noBody<UiCoverGeneratorConfigResponse>('GET', '/Linlang/CoverGenerator/Config'),
+
+    saveConfig: postBody<CoverGeneratorConfigUpdateRequest, UiCoverGeneratorConfigResponse>('/Linlang/CoverGenerator/Config'),
+
+    async previewCover(payload: CoverPreviewPayload, signal?: AbortSignal): Promise<Blob> {
+      const res = await authenticatedFetch('/Linlang/CoverGenerator/Preview', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+        signal,
+      })
+      return res.blob()
+    },
+
+    generateCover: postBody<CoverPreviewPayload & { SaveConfig?: boolean }, UiCoverGenerateResponse>('/Linlang/CoverGenerator/Generate'),
+
+    generateBatch: postBody<UiCoverBatchGenerateRequest, UiCoverBatchGenerateResponse>('/Linlang/CoverGenerator/GenerateBatch'),
+
+    async uploadFont(file: File): Promise<CoverFontInfo> {
+      const form = new FormData()
+      form.append('file', file, file.name)
+      const res = await authenticatedFetch('/Linlang/CoverGenerator/Fonts', {
+        method: 'POST',
+        body: form,
+      })
+      const data = (await res.json()) as { Font: CoverFontInfo }
+      return data.Font
+    },
+
+    async deleteFont(fontId: string): Promise<void> {
+      await request<void>('DELETE', `/Linlang/CoverGenerator/Fonts/${encodeURIComponent(fontId)}`)
+    },
+  } satisfies CoverGeneratorApiAdapter,
 
   async getItemImages(id: string): Promise<Array<{ ImageType: string; ImageIndex?: number; Width?: number; Height?: number }>> {
     return request('GET', `/Items/${id}/Images`)

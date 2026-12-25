@@ -85,6 +85,8 @@ quick-xml = { version = "0.41", features = ["serialize"] }
 # Image processing
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
 fast_image_resize = { version = "6.2.0", default-features = false, features = ["image"] }
+tiny-skia = "0.11"
+fontdue = "0.9"
 mimalloc = { version = "0.1", default-features = false }
 libc = "0.2"
 
@@ -151,3 +153,12 @@ opt-level = 3
 
 [profile.dev.package.fast_image_resize]
 opt-level = 3
+
+[profile.dev.package.tiny-skia]
+opt-level = 2
+
+[profile.dev.package.tiny-skia-path]
+opt-level = 2
+
+[profile.dev.package.fontdue]
+opt-level = 2

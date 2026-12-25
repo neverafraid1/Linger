@@ -6,6 +6,7 @@ pub mod backup;
 pub mod browse;
 pub mod clouddrive;
 pub mod collections;
+pub mod cover_generator;
 pub mod devices;
 pub mod direct_link;
 pub mod display;
