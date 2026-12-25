@@ -2408,17 +2408,34 @@ async fn incremental_candidate(
 }
 
 /// Reduce filesystem changes to the smallest set of containing directories.
+#[cfg(test)]
 pub(crate) async fn incremental_scan_targets_async(
     library_paths: &[PathBuf],
     changed_paths: &HashSet<PathBuf>,
     protection: &SharedMountProtection,
 ) -> Vec<ScanTarget> {
+    let roots = collect_incremental_roots(library_paths, protection).await;
+    incremental_scan_targets_for_roots(&roots, changed_paths, protection).await
+}
+
+async fn collect_incremental_roots<'a>(
+    library_paths: &'a [PathBuf],
+    protection: &SharedMountProtection,
+) -> Vec<IncrementalRoot<'a>> {
     let mut roots = Vec::with_capacity(library_paths.len());
     for root in library_paths {
         if let Some(root) = incremental_root(root, protection).await {
             roots.push(root);
         }
     }
+    roots
+}
+
+async fn incremental_scan_targets_for_roots(
+    roots: &[IncrementalRoot<'_>],
+    changed_paths: &HashSet<PathBuf>,
+    protection: &SharedMountProtection,
+) -> Vec<ScanTarget> {
     if roots.is_empty() {
         return Vec::new();
     }
@@ -2426,7 +2443,7 @@ pub(crate) async fn incremental_scan_targets_async(
     let mut shallow_candidates = std::collections::HashSet::new();
 
     for path in changed_paths {
-        match incremental_candidate(&roots, path, protection).await {
+        match incremental_candidate(roots, path, protection).await {
             Some(ScanTarget::ShallowDir(dir)) => {
                 shallow_candidates.insert(dir);
             }
@@ -2455,6 +2472,58 @@ pub(crate) async fn incremental_scan_targets_async(
     targets.retain(|target| !path_backed_off(protection, target.path()));
     targets.sort_by(|a, b| a.path().cmp(b.path()));
     targets
+}
+
+/// Rebase watcher-reported sidecar paths onto the configured library root spelling
+/// so symlinked library roots match discovered local sidecar paths identically.
+async fn rebase_changed_sidecars_for_roots(
+    roots: &[IncrementalRoot<'_>],
+    changed_sidecars: &HashSet<PathBuf>,
+    protection: &SharedMountProtection,
+) -> HashSet<PathBuf> {
+    let mut rebased = HashSet::with_capacity(changed_sidecars.len());
+    for path in changed_sidecars {
+        if roots.iter().any(|r| path.starts_with(r.path)) {
+            rebased.insert(path.clone());
+            continue;
+        }
+        let Some(file_name) = path.file_name() else {
+            rebased.insert(path.clone());
+            continue;
+        };
+        let parent = path.parent().unwrap_or(path);
+        let root = roots
+            .iter()
+            .filter(|r| {
+                path.starts_with(r.path)
+                    || r.canonical.as_ref().is_some_and(|p| path.starts_with(p))
+            })
+            .max_by_key(|r| r.path.components().count())
+            .map_or(path.as_path(), |r| r.path);
+        let canonical_parent = canonicalize_existing_ancestor(parent, root, protection)
+            .await
+            .ok()
+            .flatten();
+        if let Some(rebased_dir) = roots
+            .iter()
+            .filter_map(|r| {
+                rebase_watcher_directory_with_canonical(
+                    r.path,
+                    r.canonical.as_deref(),
+                    parent,
+                    canonical_parent.as_deref(),
+                )
+                .map(|dir| (r, dir))
+            })
+            .max_by_key(|(r, _)| r.path.components().count())
+            .map(|(_, dir)| dir)
+        {
+            rebased.insert(rebased_dir.join(file_name));
+        } else {
+            rebased.insert(path.clone());
+        }
+    }
+    rebased
 }
 
 #[cfg(test)]
@@ -2882,9 +2951,10 @@ async fn scan_single_library(
     }
 
     let effective_options = effective_library_options(&lib.options, &lib.r#type);
-    let scan_targets = match incremental_paths {
+    let (scan_targets, rebased_sidecars) = match incremental_paths {
         Some(paths) => {
-            let resolved = incremental_scan_targets_async(&library_paths, paths, protection).await;
+            let roots = collect_incremental_roots(&library_paths, protection).await;
+            let resolved = incremental_scan_targets_for_roots(&roots, paths, protection).await;
             if resolved.is_empty() {
                 debug!(
                     library = %lib.name,
@@ -2893,12 +2963,20 @@ async fn scan_single_library(
                 );
                 return Ok(());
             }
-            resolved
+            let sidecars = if changed_sidecars.is_empty() {
+                HashSet::new()
+            } else {
+                rebase_changed_sidecars_for_roots(&roots, changed_sidecars, protection).await
+            };
+            (resolved, sidecars)
         }
-        None => minimize_scan_candidates(library_paths.iter().cloned().collect())
-            .into_iter()
-            .map(ScanTarget::RecursiveDir)
-            .collect(),
+        None => (
+            minimize_scan_candidates(library_paths.iter().cloned().collect())
+                .into_iter()
+                .map(ScanTarget::RecursiveDir)
+                .collect(),
+            HashSet::new(),
+        ),
     };
 
     let scan = LibraryScan::new(
@@ -2910,11 +2988,7 @@ async fn scan_single_library(
         skip_enrichment,
         cancel_rx.clone(),
         is_incremental_scan,
-        if is_incremental_scan {
-            changed_sidecars.clone()
-        } else {
-            HashSet::new()
-        },
+        rebased_sidecars,
         protection,
     )
     .await;

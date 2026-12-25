@@ -84,6 +84,7 @@ impl PostScan {
         let state = &self.scan.state;
         let cancel_rx = &self.scan.cancel_rx;
         let lock = crate::metadata_resume::LIBRARY_SCRAPES.lock_for(self.scan.lib.id);
+        let mut persisted_scrapes = false;
         let guard = if self.scan.refresh_metadata {
             let Some(guard) = until_cancelled(cancel_rx.as_ref(), lock.lock()).await else {
                 return Ok(());
@@ -95,14 +96,21 @@ impl PostScan {
                 cancel_rx.as_ref(),
             )
             .await?;
-            state.notify_scrape_queue();
+            persisted_scrapes = true;
             Some(guard)
         } else {
             None
         };
         self.process_hierarchy(&work.hierarchy_items).await;
-        self.process_media(work.media_items, work.spool).await?;
+        let media_result = self.process_media(work.media_items, work.spool).await;
         drop(guard);
+        if persisted_scrapes {
+            // Wake the event-driven resume worker AFTER releasing `LIBRARY_SCRAPES`
+            // so any remaining queued items are resumed immediately without hitting
+            // the lock and sleeping through a busy-retry interval.
+            state.notify_scrape_queue();
+        }
+        media_result?;
         if self.metadata_updated.load(Ordering::Relaxed) {
             items::refresh_library_item_counts(&state.db, self.scan.lib.id).await?;
         }
@@ -366,7 +374,9 @@ impl PostScan {
         let scrape_mode = if queued.local_sidecar_only {
             scrape_opts.reuse_existing_canonical = false;
             scrape_opts.save_local_metadata = false;
-            scrape_opts.replace_metadata = queued.nfo_path.is_some();
+            // Keep `replace_metadata = false` so partial NFO edits update present
+            // fields without wiping previously scraped TMDB cast/genres/studios/tags.
+            scrape_opts.replace_metadata = false;
             if queued.nfo_path.is_none() {
                 scrape_opts.read_local_metadata = false;
             }

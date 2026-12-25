@@ -728,7 +728,7 @@ async fn start_transcode_stream_body(
                     .chain(stream);
             Ok(Body::from_stream(combined))
         }
-        None | Some(Err(_)) => {
+        None => {
             if stream
                 .wait_for_unexpected_failure(std::time::Duration::from_millis(500))
                 .await
@@ -745,6 +745,31 @@ async fn start_transcode_stream_body(
                 Ok(Body::from_stream(fallback))
             } else {
                 Ok(Body::from_stream(stream))
+            }
+        }
+        Some(Err(err)) => {
+            if stream
+                .wait_for_unexpected_failure(std::time::Duration::from_millis(500))
+                .await
+            {
+                tracing::warn!(
+                    session_id = %session_id,
+                    item_id = %item_id,
+                    ?hw_accel,
+                    %err,
+                    "Hardware direct transcode errored before producing output; retrying once with software encoding"
+                );
+                let fallback = tm
+                    .start_stream(sw_params, session_id, device_id, item_id)
+                    .await?;
+                Ok(Body::from_stream(fallback))
+            } else {
+                let failed =
+                    futures_util::stream::once(
+                        async move { Err::<bytes::Bytes, std::io::Error>(err) },
+                    )
+                    .chain(stream);
+                Ok(Body::from_stream(failed))
             }
         }
     }
@@ -1326,14 +1351,51 @@ async fn hls_media_playlist(
                 &request_meta,
                 &candidate_params,
             ) {
-                return hls_playlist_response(
-                    handle,
-                    &candidate.session_id,
-                    &request_meta.requested_item_id,
-                    &auth,
-                    q.media_source_id.as_deref(),
+                match wait_for_playlist(
+                    &handle.playlist_path,
+                    handle.exit_rx,
+                    std::time::Duration::from_secs(12),
                 )
-                .await;
+                .await
+                {
+                    Ok(content) => {
+                        return hls_playlist_ok_response(
+                            &content,
+                            &auth,
+                            q.media_source_id.as_deref(),
+                        );
+                    }
+                    Err(error) => {
+                        let allow_hw_fallback = candidate_params.hw_accel.is_some()
+                            && state
+                                .runtime_config
+                                .read()
+                                .await
+                                .allow_hw_transcode_software_fallback;
+                        if allow_hw_fallback
+                            && handle
+                                .exit_failed
+                                .load(std::sync::atomic::Ordering::Acquire)
+                        {
+                            tracing::debug!(
+                                session_id = %candidate.session_id,
+                                item_id = %request_meta.requested_item_id,
+                                %error,
+                                "Hardware HLS session failed during fast-path reuse; falling through for software fallback"
+                            );
+                        } else {
+                            tracing::warn!(
+                                session_id = %candidate.session_id,
+                                item_id = %request_meta.requested_item_id,
+                                playlist = %handle.playlist_path.display(),
+                                %error,
+                                "HLS playlist did not become ready"
+                            );
+                            return (StatusCode::SERVICE_UNAVAILABLE, "Playlist not ready yet")
+                                .into_response();
+                        }
+                    }
+                }
             }
         }
     }
@@ -2934,9 +2996,10 @@ mod tests {
         let default_h264 = configured_software_encoder_settings(&state, "h264")
             .await
             .unwrap();
-        state
-            .software_encoder_settings
-            .insert("V-E-libx264", default_h264.clone());
+        state.software_encoder_settings.insert(
+            "V-E-libx264",
+            (state.global_cache_epoch(), default_h264.clone()),
+        );
 
         let mut params = TranscodeParams {
             input: "/media/movie.mkv".into(),

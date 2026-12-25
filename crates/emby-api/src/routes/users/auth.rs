@@ -529,20 +529,31 @@ pub(super) async fn authenticate_user_by_id(
     let uid = parse_user_uuid(&user_id)?;
     let (remote_end_point, rate_limit_ip) =
         resolve_login_client(&state, &headers, connect_info).await;
-    let account_key = uid.simple().to_string();
+    let fallback_account_key = uid.simple().to_string();
     if let Some(ip) = rate_limit_ip
-        && let Err(retry_after) = state.login_rate_limiter.check(ip, &account_key)
+        && let Err(retry_after) = state.login_rate_limiter.check(ip, &fallback_account_key)
     {
         return Err(login_rate_limit_error(retry_after));
     }
 
     let Some(row) = emby_db::repo::users::get_by_id(&state.db, uid).await? else {
         if let Some(ip) = rate_limit_ip {
-            state.login_rate_limiter.record_failure(ip, &account_key);
+            state
+                .login_rate_limiter
+                .record_failure(ip, &fallback_account_key);
         }
         emit_authentication_failed(&state, None, &user_id, &headers, &query, remote_end_point);
         return Err(AppError::NotFound(format!("User {user_id} not found")));
     };
+
+    // Share the exact same per-account limiter bucket with `/Users/AuthenticateByName`
+    // so alternating endpoints cannot double the brute-force allowance.
+    let account_key = row.name.to_lowercase();
+    if let Some(ip) = rate_limit_ip
+        && let Err(retry_after) = state.login_rate_limiter.check(ip, &account_key)
+    {
+        return Err(login_rate_limit_error(retry_after));
+    }
 
     let provided_pw = body
         .pw

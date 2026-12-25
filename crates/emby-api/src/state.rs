@@ -33,6 +33,10 @@ use uuid::Uuid;
 const ACTIVE_SESSION_SNAPSHOT_TTL: Duration = Duration::from_secs(5);
 const SESSION_CAPABILITY_CACHE_LIMIT: usize = 4096;
 const PLAYBACK_ACTIVITY_CACHE_LIMIT: usize = 16_384;
+/// Stale-now-playing cleanup in `main.rs` uses a 2-minute cutoff; keep an
+/// active playback runtime considered live slightly past that boundary so
+/// unclean client disconnects trigger DB cleanup and then let idle polling stop.
+const PLAYBACK_ACTIVE_RUNTIME_TTL: Duration = Duration::from_secs(3 * 60);
 pub(crate) const DEFAULT_IMAGE_DIMENSION_CACHE_LIMIT: usize = 16_384;
 const RENDERED_IMAGE_DISK_WRITE_CONCURRENCY: usize = 8;
 // Includes both active writers and renders waiting for a writer.
@@ -45,17 +49,30 @@ const LOGIN_IP_MAX_FAILURES: u32 = 20;
 const LOGIN_IP_LOCKOUT: Duration = Duration::from_secs(10 * 60);
 const LOGIN_RATE_LIMIT_MAX_ENTRIES: usize = 16_384;
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 struct LoginFailureWindow {
-    window_started: Instant,
-    failures: u32,
+    failures: VecDeque<Instant>,
     locked_until: Option<Instant>,
+    last_activity: Instant,
 }
 
 impl LoginFailureWindow {
+    fn prune_before(&mut self, now: Instant, window: Duration) {
+        while let Some(&oldest) = self.failures.front() {
+            if now.saturating_duration_since(oldest) >= window {
+                self.failures.pop_front();
+            } else {
+                break;
+            }
+        }
+    }
+
     fn is_expired(&self, now: Instant, window: Duration) -> bool {
         self.locked_until.is_none_or(|until| until <= now)
-            && now.saturating_duration_since(self.window_started) >= window
+            && self
+                .failures
+                .back()
+                .is_none_or(|&ts| now.saturating_duration_since(ts) >= window)
     }
 
     fn lockout_remaining(&self, now: Instant) -> Option<Duration> {
@@ -146,27 +163,26 @@ impl LoginRateLimiter {
             if map.len() >= max_entries
                 && let Some(oldest_key) = map
                     .iter()
-                    .min_by_key(|(_, entry)| entry.window_started)
+                    .min_by_key(|(_, entry)| entry.last_activity)
                     .map(|(k, _)| k.clone())
             {
                 map.remove(&oldest_key);
             }
         }
-        let entry = map.entry(key).or_insert(LoginFailureWindow {
-            window_started: now,
-            failures: 0,
+        let entry = map.entry(key).or_insert_with(|| LoginFailureWindow {
+            failures: VecDeque::with_capacity(max_failures as usize),
             locked_until: None,
+            last_activity: now,
         });
-        if entry.is_expired(now, LOGIN_RATE_LIMIT_WINDOW) {
-            entry.window_started = now;
-            entry.failures = 0;
+        if entry.locked_until.is_some_and(|until| until <= now) {
             entry.locked_until = None;
         }
-        entry.failures = entry.failures.saturating_add(1);
-        if entry.failures >= max_failures {
+        entry.prune_before(now, LOGIN_RATE_LIMIT_WINDOW);
+        entry.failures.push_back(now);
+        entry.last_activity = now;
+        if entry.failures.len() >= max_failures as usize {
             entry.locked_until = Some(now + lockout);
-            entry.failures = 0;
-            entry.window_started = now;
+            entry.failures.clear();
         }
     }
 }
@@ -1149,9 +1165,10 @@ pub struct ApiState {
     /// of spawning FFmpeg for each codec definition request.
     pub(crate) video_codec_info: Arc<tokio::sync::OnceCell<Vec<Value>>>,
     /// Cached per-codec software encoder parameters (`V-E-libx264` / `V-E-libx265`)
-    /// so HLS playlist refreshes avoid hitting PostgreSQL on every request.
+    /// tagged with `AppState::global_cache_epoch()` so HLS playlist refreshes avoid
+    /// hitting PostgreSQL while full cache invalidations (e.g. backup restore) clear them.
     pub(crate) software_encoder_settings:
-        Arc<DashMap<&'static str, crate::routes::encoding::SoftwareEncoderSettings>>,
+        Arc<DashMap<&'static str, (u64, crate::routes::encoding::SoftwareEncoderSettings)>>,
     /// A complete Emby migration can scan many files and download many cached
     /// images. Only one request may perform that work at a time.
     emby_migration_semaphore: Arc<tokio::sync::Semaphore>,
@@ -1582,14 +1599,20 @@ impl ApiState {
         });
     }
 
-    /// Returns `true` when any FFmpeg transcode task or tracked playback
-    /// session is currently active in memory.
+    /// Returns `true` when any FFmpeg transcode task or non-stale tracked
+    /// playback session is currently active in memory.
     pub fn has_active_playback(&self) -> bool {
+        self.has_active_playback_at(Instant::now())
+    }
+
+    fn has_active_playback_at(&self, now: Instant) -> bool {
         !self.transcode_manager.active_tasks.is_empty()
-            || self
-                .playback_runtimes
-                .iter()
-                .any(|entry| entry.value().active.is_some())
+            || self.playback_runtimes.iter().any(|entry| {
+                let runtime = entry.value();
+                runtime.active.is_some()
+                    && now.saturating_duration_since(runtime.cached_at)
+                        < PLAYBACK_ACTIVE_RUNTIME_TTL
+            })
     }
 
     pub(crate) async fn acquire_image_render_permit(&self) -> AppResult<ImageRenderPermit> {
@@ -2117,6 +2140,89 @@ mod tests {
         assert_eq!(
             limiter.check_at(start, ip_sweep, "fresh_user").unwrap_err(),
             LOGIN_IP_LOCKOUT
+        );
+
+        // True sliding window: 3 failures at t=0 + 2 failures at t=10m lock out at t=10m;
+        // whereas 3 failures at t=0 + 2 failures at t=16m do NOT lock out because the
+        // earlier 3 aged out of the 15-minute sliding window.
+        let sliding_ip: std::net::IpAddr = "203.0.113.99".parse().unwrap();
+        let t0 = Instant::now();
+        for _ in 0..3 {
+            limiter.record_failure_at(t0, sliding_ip, "carol");
+        }
+        let t10 = t0 + Duration::from_secs(10 * 60);
+        limiter.record_failure_at(t10, sliding_ip, "carol");
+        assert!(limiter.check_at(t10, sliding_ip, "carol").is_ok());
+        limiter.record_failure_at(t10, sliding_ip, "carol");
+        assert_eq!(
+            limiter.check_at(t10, sliding_ip, "carol").unwrap_err(),
+            LOGIN_ACCOUNT_LOCKOUT
+        );
+
+        let sliding_ip2: std::net::IpAddr = "203.0.113.100".parse().unwrap();
+        for _ in 0..3 {
+            limiter.record_failure_at(t0, sliding_ip2, "dave");
+        }
+        let t16 = t0 + Duration::from_secs(16 * 60);
+        for _ in 0..2 {
+            limiter.record_failure_at(t16, sliding_ip2, "dave");
+        }
+        assert!(
+            limiter.check_at(t16, sliding_ip2, "dave").is_ok(),
+            "failures older than the 15-minute sliding window must age out"
+        );
+    }
+
+    #[tokio::test]
+    async fn has_active_playback_expires_stale_uncaught_disconnects() {
+        use super::{ApiState, PLAYBACK_ACTIVE_RUNTIME_TTL, PlaybackRuntimeSnapshot};
+        use emby_core::{config::AppConfig, state::AppState};
+        use emby_media::transcode::TranscodeManager;
+        use std::sync::Arc;
+
+        let config = AppConfig {
+            database_url: "postgres://localhost/unused".into(),
+            database_max_connections: 1,
+            redis_url: None,
+            redis_key_prefix: "test".into(),
+            server_host: "127.0.0.1".into(),
+            server_port: 0,
+            ffmpeg_path: "ffmpeg".into(),
+            ffprobe_path: "ffprobe".into(),
+            transcode_dir: std::env::temp_dir(),
+            cache_dir: std::env::temp_dir(),
+            config_dir: std::env::temp_dir(),
+            data_dir: std::env::temp_dir(),
+            server_id: "active-playback-ttl-test".into(),
+            web_dir: None,
+        };
+        let pool = emby_db::PgPool::connect_lazy(&config.database_url).unwrap();
+        let transcode =
+            TranscodeManager::new(config.ffmpeg_path.clone(), config.transcode_dir.clone());
+        let (tx, _rx) = tokio::sync::mpsc::channel(1);
+        let (app, _, _) = AppState::new(pool, config, tx, None);
+        let state = ApiState::new(app, Arc::new(transcode));
+
+        let now = std::time::Instant::now();
+        assert!(!state.has_active_playback_at(now));
+
+        state.cache_playback_runtime(
+            "sess-1",
+            PlaybackRuntimeSnapshot {
+                item_id: 42,
+                resolved_item_id: 42,
+                user_id: Uuid::new_v4(),
+                play_session_id: Some("ps-1".into()),
+                run_time_ticks: Some(60_000_000),
+                ..Default::default()
+            },
+        );
+        assert!(state.has_active_playback_at(now));
+        assert!(
+            !state.has_active_playback_at(
+                now + PLAYBACK_ACTIVE_RUNTIME_TTL + std::time::Duration::from_secs(1)
+            ),
+            "uncleanly disconnected playback must expire so background DB polling can go idle"
         );
     }
 }

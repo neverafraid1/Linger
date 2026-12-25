@@ -934,6 +934,26 @@ async fn login_rate_limiting_exempts_lan_ignores_spoofed_proxy_headers_and_locks
     assert_eq!(blocked.status(), 429);
     assert!(blocked.headers().contains_key("retry-after"));
 
+    // Alternating to `/Users/{id}/Authenticate` or spoofing a leftmost loopback IP
+    // in X-Forwarded-For (as appended by Nginx) must NOT bypass the lockout.
+    let blocked_by_id = app
+        .post(&format!("/Users/{}/Authenticate", victim_id.simple()))
+        .header("X-Forwarded-For", attacker_ip)
+        .json(&serde_json::json!({ "Pw": "CorrectPass!1" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(blocked_by_id.status(), 429);
+
+    let blocked_spoofed_xff = app
+        .post("/Users/AuthenticateByName")
+        .header("X-Forwarded-For", format!("127.0.0.1, {attacker_ip}"))
+        .json(&serde_json::json!({ "Username": victim, "Pw": "CorrectPass!1" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(blocked_spoofed_xff.status(), 429);
+
     // A different public IP can still authenticate legitimately and records its IP.
     let legit = app
         .post("/Users/AuthenticateByName")

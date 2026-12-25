@@ -169,5 +169,8 @@ pub(super) async fn retry_failed(
     };
     let enqueued_count =
         scrape_tracking::retry_failed_scrapes(&state.db, library_id, status).await?;
+    if enqueued_count > 0 {
+        state.notify_scrape_queue();
+    }
     Ok(Json(MetadataRetryResult { enqueued_count }))
 }

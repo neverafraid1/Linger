@@ -190,18 +190,15 @@ pub async fn resolve_media_probe(req: MediaProbeRequest<'_>) -> AppResult<Option
         return Ok(None);
     }
 
-    // 2. Acquire ALL execution concurrency permits (global background gate +
-    // process-wide FFmpeg probe semaphore) FIRST, then pace remote STRM starts
-    // immediately before launching FFmpeg so queued tasks cannot pile up and
-    // burst once permits free up.
+    // 2. Acquire background concurrency permits BEFORE taking the shared
+    // process-wide FFmpeg `probe_semaphore` so waiting/sleeping background
+    // scan tasks never starve foreground `PlaybackInfo` probes:
+    //   `background_probe_gate` -> remote STRM pacing -> `background_cpu_budget`
+    //   (Scan only) -> `probe_semaphore` right before launching FFmpeg.
     let gate_permit = match req.background_probe_gate {
         Some(gate) if req.intent != ProbeIntent::Playback => Some(gate.acquire().await),
         _ => None,
     };
-    let probe_permit = Arc::clone(req.probe_semaphore)
-        .acquire_owned()
-        .await
-        .map_err(|_| AppError::InternalError("Probe semaphore closed".into()))?;
     if req.intent != ProbeIntent::Playback
         && req.source.is_remote()
         && let Some(throttle) = req.remote_strm_throttle
@@ -222,13 +219,19 @@ pub async fn resolve_media_probe(req: MediaProbeRequest<'_>) -> AppResult<Option
         _ => None,
     };
 
+    let probe_permit = Arc::clone(req.probe_semaphore)
+        .acquire_owned()
+        .await
+        .map_err(|_| AppError::InternalError("Probe semaphore closed".into()))?;
+
     // Dropping the async caller cannot interrupt a running FFmpeg probe.
-    // Move `cpu_permit` into `spawn_blocking` so it remains held if the caller
-    // is cancelled mid-probe, then drop it immediately once probing completes
-    // so follow-up network HEAD / sidecar disk I/O does not hold CPU budget.
+    // Move `probe_permit` and `cpu_permit` into `spawn_blocking` so they remain
+    // held if the caller is cancelled mid-probe, then drop them immediately
+    // once probing completes so follow-up HEAD / sidecar disk I/O does not hold
+    // FFmpeg or CPU slots.
     let is_remote = req.source.is_remote();
     let input = resolved_target.clone();
-    let (result, (_gate_permit, _probe_permit, cpu_permit)) =
+    let (result, (_gate_permit, probe_permit, cpu_permit)) =
         tokio::task::spawn_blocking(move || {
             (
                 probe_sync(&input, is_remote),
@@ -237,6 +240,7 @@ pub async fn resolve_media_probe(req: MediaProbeRequest<'_>) -> AppResult<Option
         })
         .await
         .map_err(|e| AppError::InternalError(format!("Probe task panicked: {e}")))?;
+    drop(probe_permit);
     drop(cpu_permit);
     let mut result = result?;
     complete_probe_metadata(&mut result, &resolved_target, is_remote).await;
@@ -1824,5 +1828,83 @@ mod tests {
             .expect("scan probe should resume after background_cpu_budget permit is released");
         assert!(scan_res.is_err());
         assert_eq!(cpu_budget.available_permits(), 1);
+    }
+
+    #[tokio::test]
+    async fn blocked_scan_probes_do_not_starve_foreground_playback_probe_semaphore() {
+        let missing = std::env::temp_dir().join(format!(
+            "linlang-probe-starvation-{}.mkv",
+            uuid::Uuid::new_v4()
+        ));
+        let data_dir = std::env::temp_dir();
+        let source = MediaSource::local(missing.as_path());
+        // Simulate a 2-core NAS: 2 probe slots, 1 background CPU slot currently held
+        // by another background job (e.g. preview extraction).
+        let probe_semaphore = Arc::new(Semaphore::new(2));
+        let cpu_budget = Arc::new(Semaphore::new(1));
+        let held_cpu = Arc::clone(&cpu_budget).acquire_owned().await.unwrap();
+
+        let make_scan = |probe_sem: Arc<Semaphore>, budget: Arc<Semaphore>| {
+            let path = missing.clone();
+            let dir = data_dir.clone();
+            tokio::spawn(async move {
+                let src = MediaSource::local(path.as_path());
+                resolve_media_probe(MediaProbeRequest {
+                    intent: ProbeIntent::Scan,
+                    source: &src,
+                    media_path: Some(path.as_path()),
+                    data_dir: dir.as_path(),
+                    prefer_sidecar: false,
+                    persist_mode: emby_core::state::MediaInfoPersistMode::Off,
+                    allow_live_probe: true,
+                    allow_remote_strm_probe: false,
+                    remote_strm_interval_ms: 0,
+                    probe_semaphore: &probe_sem,
+                    background_cpu_budget: Some(&budget),
+                    background_probe_gate: None,
+                    remote_strm_throttle: None,
+                    known_sibling_sidecar: None,
+                    check_central_sidecar: false,
+                    known_local_file_size: None,
+                })
+                .await
+            })
+        };
+
+        let scan1 = make_scan(Arc::clone(&probe_semaphore), Arc::clone(&cpu_budget));
+        let scan2 = make_scan(Arc::clone(&probe_semaphore), Arc::clone(&cpu_budget));
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+
+        // Even with 2 Scan probes queued behind `cpu_budget`, neither should hold
+        // a `probe_semaphore` permit, so foreground `Playback` proceeds immediately.
+        assert_eq!(probe_semaphore.available_permits(), 2);
+        let playback_res = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            resolve_media_probe(MediaProbeRequest {
+                intent: ProbeIntent::Playback,
+                source: &source,
+                media_path: Some(missing.as_path()),
+                data_dir: data_dir.as_path(),
+                prefer_sidecar: false,
+                persist_mode: emby_core::state::MediaInfoPersistMode::Off,
+                allow_live_probe: true,
+                allow_remote_strm_probe: false,
+                remote_strm_interval_ms: 0,
+                probe_semaphore: &probe_semaphore,
+                background_cpu_budget: Some(&cpu_budget),
+                background_probe_gate: None,
+                remote_strm_throttle: None,
+                known_sibling_sidecar: None,
+                check_central_sidecar: false,
+                known_local_file_size: None,
+            }),
+        )
+        .await
+        .expect("queued scan probes must not starve foreground PlaybackInfo probes");
+        assert!(playback_res.is_err());
+
+        drop(held_cpu);
+        let _ = scan1.await;
+        let _ = scan2.await;
     }
 }

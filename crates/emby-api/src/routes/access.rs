@@ -18,6 +18,46 @@ pub fn require_admin(auth: &AuthenticatedUser) -> AppResult<()> {
     Ok(())
 }
 
+fn parse_forwarded_ip_list<'a>(candidates: impl IntoIterator<Item = &'a str>) -> Option<IpAddr> {
+    let parsed: Vec<IpAddr> = candidates
+        .into_iter()
+        .filter_map(parse_forwarded_ip_token)
+        .collect();
+    select_client_ip_from_chain(&parsed)
+}
+
+fn parse_forwarded_ip_token(value: &str) -> Option<IpAddr> {
+    let unquoted = value.trim().trim_matches('"').trim();
+    let host = if let Some(rest) = unquoted.strip_prefix('[') {
+        // RFC 7239 bracketed IPv6, with optional `:port` after `]`.
+        rest.split_once(']')?.0
+    } else if let Some((addr, port)) = unquoted.rsplit_once(':')
+        && !addr.contains(':')
+        && !port.is_empty()
+        && port.chars().all(|c| c.is_ascii_digit())
+    {
+        addr
+    } else {
+        unquoted
+    };
+    host.parse::<IpAddr>().ok()
+}
+
+fn select_client_ip_from_chain(chain: &[IpAddr]) -> Option<IpAddr> {
+    // Standard reverse proxies (Nginx `$proxy_add_x_forwarded_for`, Caddy,
+    // Traefik, HAProxy) append each peer IP on the right. Walk right-to-left
+    // skipping local/private proxy hops so a client-spoofed leftmost address
+    // (e.g. `127.0.0.1, 203.0.113.55`) cannot masquerade as LAN. When every
+    // hop is local (a LAN client behind local proxies), preserve the leftmost
+    // client address.
+    chain
+        .iter()
+        .rev()
+        .copied()
+        .find(|ip| !is_local_network_address(ip.to_canonical()))
+        .or_else(|| chain.first().copied())
+}
+
 /// Preserve the address family for Emby's /System/Endpoint response.
 pub(crate) fn resolve_client_ip(
     headers: &HeaderMap,
@@ -26,38 +66,29 @@ pub(crate) fn resolve_client_ip(
 ) -> Option<IpAddr> {
     if is_behind_proxy {
         for header_name in ["X-Forwarded-For", "X-Real-IP", "X-Client-IP"] {
-            if let Some(ip) = headers
-                .get(header_name)
-                .and_then(|value| value.to_str().ok())
-                .and_then(|value| value.split(',').next())
-                .and_then(|value| value.trim().parse::<IpAddr>().ok())
-            {
+            let candidates = headers
+                .get_all(header_name)
+                .iter()
+                .filter_map(|value| value.to_str().ok())
+                .flat_map(|value| value.split(','));
+            if let Some(ip) = parse_forwarded_ip_list(candidates) {
                 return Some(ip);
             }
         }
-        if let Some(forwarded) = headers.get("Forwarded").and_then(|v| v.to_str().ok()) {
-            for part in forwarded.split(';').flat_map(|segment| segment.split(',')) {
-                let Some((key, value)) = part.trim().split_once('=') else {
-                    continue;
-                };
-                if key.eq_ignore_ascii_case("for") {
-                    let raw = value
-                        .trim()
-                        .trim_matches('"')
-                        .trim_matches('[')
-                        .trim_matches(']');
-                    let host = raw
-                        .rsplit_once(':')
-                        .filter(|(addr, port)| {
-                            !addr.contains(':') && port.chars().all(|c| c.is_ascii_digit())
-                        })
-                        .map(|(addr, _)| addr)
-                        .unwrap_or(raw);
-                    if let Ok(ip) = host.parse::<IpAddr>() {
-                        return Some(ip);
-                    }
-                }
-            }
+        let forwarded_ips: Vec<IpAddr> = headers
+            .get_all("Forwarded")
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .flat_map(|forwarded| forwarded.split(','))
+            .flat_map(|element| element.split(';'))
+            .filter_map(|part| {
+                let (key, value) = part.trim().split_once('=')?;
+                key.eq_ignore_ascii_case("for")
+                    .then(|| parse_forwarded_ip_token(value))?
+            })
+            .collect();
+        if let Some(ip) = select_client_ip_from_chain(&forwarded_ips) {
+            return Some(ip);
         }
     }
     peer_ip
@@ -270,6 +301,72 @@ mod tests {
             resolve_client_ip(&headers, peer, true),
             Some(IpAddr::from([203, 0, 113, 9]))
         );
+    }
+
+    #[test]
+    fn forwarded_headers_resist_leftmost_spoofing_and_parse_bracketed_ipv6_ports()
+    -> Result<(), AddrParseError> {
+        let peer = Some(IpAddr::from([127, 0, 0, 1]));
+
+        // Nginx appends the real remote peer to the right of any client-supplied
+        // X-Forwarded-For value. A spoofed loopback/LAN leftmost entry must not
+        // override the rightmost public hop.
+        let mut spoofed = HeaderMap::new();
+        spoofed.insert(
+            "x-forwarded-for",
+            HeaderValue::from_static("127.0.0.1, 203.0.113.55"),
+        );
+        assert_eq!(
+            resolve_client_ip(&spoofed, peer, true),
+            Some(IpAddr::from([203, 0, 113, 55]))
+        );
+
+        // Multi-hop local proxies after a spoofed prefix still resolve the real public client.
+        let mut multi_hop = HeaderMap::new();
+        multi_hop.insert(
+            "x-forwarded-for",
+            HeaderValue::from_static("192.168.1.9, 203.0.113.55, 10.0.0.1"),
+        );
+        assert_eq!(
+            resolve_client_ip(&multi_hop, peer, true),
+            Some(IpAddr::from([203, 0, 113, 55]))
+        );
+
+        // Unparseable leftmost token must not fall back to the local proxy peer.
+        let mut garbage_prefix = HeaderMap::new();
+        garbage_prefix.insert(
+            "x-forwarded-for",
+            HeaderValue::from_static("unknown, 203.0.113.77"),
+        );
+        assert_eq!(
+            resolve_client_ip(&garbage_prefix, peer, true),
+            Some(IpAddr::from([203, 0, 113, 77]))
+        );
+
+        // All-LAN chains preserve the leftmost LAN client instead of the inner proxy.
+        let mut all_lan = HeaderMap::new();
+        all_lan.insert(
+            "x-forwarded-for",
+            HeaderValue::from_static("192.168.1.25, 10.0.0.1"),
+        );
+        assert_eq!(
+            resolve_client_ip(&all_lan, peer, true),
+            Some(IpAddr::from([192, 168, 1, 25]))
+        );
+
+        // RFC 7239 Forwarded with bracketed IPv6 + port and leftmost spoofed hop.
+        let mut forwarded_v6 = HeaderMap::new();
+        forwarded_v6.insert(
+            "forwarded",
+            HeaderValue::from_static(
+                r#"for=127.0.0.1, for="[2001:db8:cafe::17]:4711";proto=https, for=10.0.0.2"#,
+            ),
+        );
+        assert_eq!(
+            resolve_client_ip(&forwarded_v6, peer, true),
+            Some("2001:db8:cafe::17".parse()?)
+        );
+        Ok(())
     }
 
     #[test]

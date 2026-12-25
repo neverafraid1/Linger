@@ -3948,7 +3948,25 @@ async fn watcher_incremental_sidecar_refresh_updates_changed_slots_and_nfo_only(
     assert_ne!(backdrops[0].as_str().unwrap(), backdrop_v1);
     assert_eq!(after_fanart.image_tags["Primary"], primary_v2);
 
-    // 5. Watcher incremental event on NFO updates unlocked plot locally without online providers.
+    // 5. Watcher incremental event on a partial NFO updates unlocked plot locally
+    // without online providers and WITHOUT wiping previously scraped TMDB arrays.
+    let seeded_people = serde_json::json!([{"Name": "Harrison Ford", "Type": "Actor"}]);
+    let seeded_genres = serde_json::json!(["Sci-Fi"]);
+    let seeded_studios = serde_json::json!([{"Name": "Warner Bros."}]);
+    let seeded_tags = serde_json::json!(["cyberpunk"]);
+    emby_db::repo::items::update_metadata(
+        &pool,
+        item.id,
+        &emby_db::repo::items::MediaItemUpdate {
+            people: Some(seeded_people.clone()),
+            genres: Some(seeded_genres.clone()),
+            studios: Some(seeded_studios.clone()),
+            tags: Some(seeded_tags.clone()),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
     std::fs::write(
         &nfo,
         "<movie><title>Blade Runner</title><plot>Updated local plot</plot><tmdbid>78</tmdbid></movie>",
@@ -3971,6 +3989,10 @@ async fn watcher_incremental_sidecar_refresh_updates_changed_slots_and_nfo_only(
         .unwrap()
         .unwrap();
     assert_eq!(after_nfo.overview.as_deref(), Some("Updated local plot"));
+    assert_eq!(after_nfo.people, seeded_people);
+    assert_eq!(after_nfo.genres, seeded_genres);
+    assert_eq!(after_nfo.studios, seeded_studios);
+    assert_eq!(after_nfo.tags, seeded_tags);
 
     // 6. Locked item ignores Watcher sidecar NFO and image changes.
     emby_db::repo::items::update_metadata(

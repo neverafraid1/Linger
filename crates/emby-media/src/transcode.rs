@@ -759,8 +759,6 @@ impl TranscodeManager {
         let hls_outputs = Arc::clone(&self.hls_outputs);
         let hls_sessions = Arc::clone(&self.hls_sessions);
         tokio::spawn(async move {
-            // Keep the permit until the operating-system child has exited.
-            let _permit = permit;
             let mut was_cancelled = false;
             let status = tokio::select! {
                 status = child.wait() => status,
@@ -776,6 +774,11 @@ impl TranscodeManager {
                     child.wait().await
                 }
             };
+            // Release the concurrency permit once the OS child has exited and
+            // BEFORE signalling `exit_tx` / `proc_exit_tx`, so a software
+            // fallback triggered on unexpected exit can acquire a slot even
+            // when `MaxConcurrentTranscodes == 1`.
+            drop(permit);
 
             let completed_successfully = status.as_ref().is_ok_and(|status| status.success());
             let failed_unexpectedly = !was_cancelled && !completed_successfully;

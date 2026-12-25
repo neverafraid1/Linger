@@ -1103,15 +1103,20 @@ pub(super) async fn configured_software_encoder_settings(
         "hevc" => "V-E-libx265",
         _ => return None,
     };
-    if let Some(cached) = state.software_encoder_settings.get(codec_id) {
-        return Some(cached.clone());
+    let epoch = state.global_cache_epoch();
+    if let Some(cached) = state.software_encoder_settings.get(codec_id)
+        && cached.0 == epoch
+    {
+        return Some(cached.1.clone());
     }
     let definition = codec_parameter_definition(codec_id)?;
     match saved_codec_parameters(state, &definition).await {
         Ok(settings) => {
-            state
-                .software_encoder_settings
-                .insert(definition.codec_id, settings.clone());
+            if state.global_cache_epoch() == epoch {
+                state
+                    .software_encoder_settings
+                    .insert(definition.codec_id, (epoch, settings.clone()));
+            }
             Some(settings)
         }
         Err(error) => {
@@ -1141,7 +1146,7 @@ async fn save_codec_parameters(
     emby_db::repo::settings::set(&state.db, definition.setting_key, &encoded).await?;
     state
         .software_encoder_settings
-        .insert(definition.codec_id, settings);
+        .insert(definition.codec_id, (state.global_cache_epoch(), settings));
     Ok(())
 }
 

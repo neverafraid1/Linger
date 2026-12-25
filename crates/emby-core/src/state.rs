@@ -418,6 +418,7 @@ pub struct AppState {
     /// invalidates it coherently with Redis.
     item_detail_local_cache: Arc<StdRwLock<LocalItemDetailCache>>,
     media_read_cache_epoch: Arc<AtomicU64>,
+    global_cache_epoch: Arc<AtomicU64>,
     item_detail_cache_limit: Arc<AtomicUsize>,
 
     /// A migration invokes its own index-only scan and then writes source
@@ -597,6 +598,7 @@ impl AppState {
             media_resource_kinds: Arc::new(DashMap::new()),
             item_detail_local_cache: Arc::default(),
             media_read_cache_epoch: Arc::new(AtomicU64::new(0)),
+            global_cache_epoch: Arc::new(AtomicU64::new(0)),
             item_detail_cache_limit: Arc::new(AtomicUsize::new(DEFAULT_ITEM_DETAIL_CACHE_LIMIT)),
             active_library_imports: Arc::new(DashMap::new()),
             recently_deleted_paths: Arc::new(DashMap::new()),
@@ -1100,6 +1102,7 @@ impl AppState {
     /// Clear all process-local and shared access/read caches (used after full
     /// backup restoration so stale permissions or catalog entries cannot linger).
     pub async fn invalidate_all_caches(&self) -> Result<(), RedisCacheError> {
+        self.global_cache_epoch.fetch_add(1, Ordering::AcqRel);
         self.sessions.clear();
         self.session_local_expiry.clear();
         self.ws_connections.clear();
@@ -1167,6 +1170,10 @@ impl AppState {
 
     pub fn visible_library_ids_epoch(&self) -> u64 {
         self.visible_library_ids_epoch.load(Ordering::Acquire)
+    }
+
+    pub fn global_cache_epoch(&self) -> u64 {
+        self.global_cache_epoch.load(Ordering::Acquire)
     }
 
     pub async fn cached_visible_library_ids(&self, user_id: Uuid) -> Option<Vec<i64>> {
@@ -1509,6 +1516,8 @@ impl AppState {
     pub async fn invalidate_user_authorization_cache(&self, user_id: Uuid) {
         self.remove_cached_user_sessions(user_id).await;
         self.visible_library_ids.remove(&user_id);
+        self.visible_library_ids_epoch
+            .fetch_add(1, Ordering::AcqRel);
         self.user_policies.remove(&user_id);
         self.invalidate_user_media_read_cache(user_id).await;
         if let Some(redis) = &self.redis {
@@ -1913,7 +1922,24 @@ mod tests {
             Some(vec![20])
         );
 
+        let before_user_policy_invalidation = reader.visible_library_ids_epoch();
+        state.invalidate_user_authorization_cache(user_id).await;
+        assert!(
+            reader.visible_library_ids_epoch() > before_user_policy_invalidation,
+            "per-user policy invalidation must advance visible_library_ids_epoch for active HLS checks"
+        );
+        reader
+            .cache_visible_library_ids_if_current(
+                user_id,
+                vec![30],
+                before_user_policy_invalidation,
+            )
+            .await;
+        assert_eq!(state.cached_visible_library_ids(user_id).await, None);
+
+        let before_global_invalidation = reader.global_cache_epoch();
         state.invalidate_all_caches().await.unwrap();
+        assert!(reader.global_cache_epoch() > before_global_invalidation);
         reader
             .cache_visible_library_ids_if_current(user_id, vec![20], current)
             .await;
