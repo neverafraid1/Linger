@@ -156,10 +156,23 @@ export default function CloudDrivePage() {
     }
   }, [invalidateTest])
 
-  const loadLiveStatus = useCallback(async () => {
+  const loadLiveStatus = useCallback(async (configured?: boolean) => {
     const seq = ++statusSeqRef.current
+    const hasUrl = configured ?? Boolean(config?.CloudDriveUrl?.trim())
     setStatusLoading(true)
     try {
+      if (!hasUrl) {
+        const [mon, pf] = await Promise.all([
+          api.getCloudDriveStatus(),
+          api.getCloudDrivePrefetchStatus(),
+        ])
+        if (seq !== statusSeqRef.current) return
+        setMonitor(mon)
+        setPrefetch(pf)
+        setInfo(null)
+        setMappings(null)
+        return
+      }
       const [mon, pf, cdInfo, cdMappings] = await Promise.all([
         api.getCloudDriveStatus(),
         api.getCloudDrivePrefetchStatus(),
@@ -180,7 +193,7 @@ export default function CloudDrivePage() {
         setStatusLoading(false)
       }
     }
-  }, [toast])
+  }, [config?.CloudDriveUrl, toast])
 
   useEffect(() => {
     void loadCore()
@@ -223,7 +236,7 @@ export default function CloudDrivePage() {
       invalidateTest()
       invalidateViewCache([CACHE_KEY])
       toast.success('CloudDrive2 配置已保存并生效')
-      void loadLiveStatus()
+      void loadLiveStatus(Boolean(saved.CloudDriveUrl?.trim()))
     } catch (reason) {
       if (seq === saveSeqRef.current) toast.error(reason instanceof Error ? reason.message : '保存失败')
     } finally {
@@ -490,7 +503,9 @@ export default function CloudDrivePage() {
               icon={<FolderSync className="h-4 w-4" />}
               action={<Badge tone={monitorBadge.tone}>{monitorBadge.label}</Badge>}
             >
-              {monitor?.LastError && <AlertBanner tone="error">{monitor.LastError}</AlertBanner>}
+              {config.CloudDriveUrl.trim() && monitor?.LastError && (
+                <AlertBanner tone="error">{monitor.LastError}</AlertBanner>
+              )}
               <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
                 <StatTile label="CD2 账号" value={info?.AccountName || '—'} />
                 <StatTile label="收到变更" value={monitor?.ChangesReceived ?? 0} />
@@ -512,7 +527,9 @@ export default function CloudDrivePage() {
                 </Badge>
               }
             >
-              {prefetch?.LastError && <AlertBanner tone="error">{prefetch.LastError}</AlertBanner>}
+              {config.CloudDriveUrl.trim() && prefetch?.LastError && (
+                <AlertBanner tone="error">{prefetch.LastError}</AlertBanner>
+              )}
               <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
                 <StatTile label="起播预热" value={prefetch?.Starts ?? 0} />
                 <StatTile label="下集预热" value={prefetch?.NextFileHints ?? 0} />
@@ -529,17 +546,19 @@ export default function CloudDrivePage() {
               title="挂载点映射"
               icon={<HardDrive className="h-4 w-4" />}
               action={
-                mappings && !mappings.Error ? (
+                config.CloudDriveUrl.trim() && mappings && !mappings.Error ? (
                   <Badge>{mappings.Mappings.length} 个挂载</Badge>
                 ) : undefined
               }
             >
-              {mappings?.Error && <AlertBanner tone="error">{mappings.Error}</AlertBanner>}
+              {config.CloudDriveUrl.trim() && mappings?.Error && (
+                <AlertBanner tone="error">{mappings.Error}</AlertBanner>
+              )}
               {!mappings || mappings.Mappings.length === 0 ? (
                 <EmptyState
                   compact
                   icon={<HardDrive className="h-5 w-5" />}
-                  title={config.CloudDriveUrl ? '未获取到挂载点' : '尚未配置 CloudDrive2 服务地址'}
+                  title={config.CloudDriveUrl.trim() ? '未获取到挂载点' : '尚未配置 CloudDrive2 服务地址'}
                 />
               ) : (
                 <div className="rounded-xl border border-line bg-canvas/40 divide-y divide-line">

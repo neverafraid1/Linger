@@ -984,6 +984,7 @@ mod tests {
         let cfg = CloudDriveConfig {
             cloud_drive_url: server.url.clone(),
             api_token: "valid-api-token".into(),
+            enable_playback_prefetch: true,
             ..Default::default()
         };
         assert_eq!(cfg.prefetch_head_megabytes, 32);
@@ -1091,6 +1092,7 @@ mod tests {
         let cfg = CloudDriveConfig {
             cloud_drive_url: server.url.clone(),
             api_token: "valid-api-token".into(),
+            enable_playback_prefetch: true,
             ..Default::default()
         };
         let client = CloudDriveClient::new(cfg.clone()).unwrap();
@@ -1139,6 +1141,7 @@ mod tests {
         let service = crate::CloudDriveService::new(CloudDriveConfig {
             cloud_drive_url: server.url.clone(),
             api_token: "valid-api-token".into(),
+            enable_playback_prefetch: true,
             ..Default::default()
         });
         let path = "/CloudNAS/115/Movies/Race.mkv";
@@ -1196,6 +1199,7 @@ mod tests {
         let cfg = CloudDriveConfig {
             cloud_drive_url: server.url.clone(),
             api_token: "valid-api-token".into(),
+            enable_playback_prefetch: true,
             ..Default::default()
         };
         let client = CloudDriveClient::new(cfg.clone()).unwrap();
@@ -1256,6 +1260,7 @@ mod tests {
         let cfg = CloudDriveConfig {
             cloud_drive_url: server.url.clone(),
             api_token: "valid-api-token".into(),
+            enable_playback_prefetch: true,
             ..Default::default()
         };
         let client = Arc::new(CloudDriveClient::new(cfg.clone()).unwrap());
@@ -1323,6 +1328,7 @@ mod tests {
         let cfg = CloudDriveConfig {
             cloud_drive_url: server.url.clone(),
             api_token: "valid-api-token".into(),
+            enable_playback_prefetch: true,
             ..Default::default()
         };
         let client = CloudDriveClient::new(cfg.clone()).unwrap();
@@ -1377,6 +1383,7 @@ mod tests {
         let cfg = CloudDriveConfig {
             cloud_drive_url: server.url.clone(),
             api_token: "valid-api-token".into(),
+            enable_playback_prefetch: true,
             ..Default::default()
         };
         let client = CloudDriveClient::new(cfg.clone()).unwrap();

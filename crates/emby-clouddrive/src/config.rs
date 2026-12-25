@@ -61,7 +61,7 @@ impl Default for CloudDriveConfig {
             username: String::new(),
             password: String::new(),
             enable_library_refresh: true,
-            enable_playback_prefetch: true,
+            enable_playback_prefetch: false,
             prefetch_head_megabytes: DEFAULT_PREFETCH_HEAD_MEGABYTES,
             path_prefix_overrides: String::new(),
         }
@@ -214,6 +214,7 @@ mod tests {
 
         let empty = CloudDriveConfig::default();
         assert!(empty.normalized_url().is_err());
+        assert!(!empty.enable_playback_prefetch);
     }
 
     #[test]
