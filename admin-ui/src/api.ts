@@ -1039,17 +1039,25 @@ export const api = {
     })}`)
   },
 
-  async searchRemote(itemType: 'Movie' | 'Series', name: string, year?: number, itemId?: string) {
+  async searchRemote(
+    itemType: 'Movie' | 'Series',
+    name: string,
+    year?: number,
+    itemId?: string,
+    searchProviderName?: string,
+  ) {
     const endpoint = itemType === 'Series' ? '/Items/RemoteSearch/Series' : '/Items/RemoteSearch/Movie'
     return request<Array<{
       Name: string
       ProductionYear?: number
       ImageUrl?: string
       Overview?: string
+      SearchProviderName?: string
       ProviderIds: Record<string, string>
     }>>('POST', endpoint, {
       SearchInfo: { Name: name, Year: year, ItemId: itemId },
-      IncludeDisabledProviders: false,
+      SearchProviderName: searchProviderName || undefined,
+      IncludeDisabledProviders: Boolean(searchProviderName),
     })
   },
 

@@ -1,3 +1,4 @@
+pub mod bangumi;
 pub mod fanart;
 pub mod images;
 pub mod merge;

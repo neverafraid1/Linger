@@ -273,6 +273,9 @@ async fn load_runtime_config(
     if let Some(v) = settings.get("fanart_api_key") {
         rt.fanart_api_key = non_empty_config_value(Some(v.clone()));
     }
+    if let Some(v) = settings.get("bangumi_access_token") {
+        rt.bangumi_access_token = non_empty_config_value(Some(v.clone()));
+    }
     if let Some(v) = settings.get("opensubtitles_api_key") {
         rt.opensubtitles_api_key = non_empty_config_value(Some(v.clone()));
     }
@@ -340,7 +343,7 @@ async fn load_runtime_config(
     }
     app_state.sync_enhancement_gates(&rt.enhancements);
     info!(
-        "Runtime config loaded: tmdb_key={}, tvdb_key={}, fanart_key={}, opensubtitles_key={}, proxy={}, hw_accel={}, lan_discovery={}",
+        "Runtime config loaded: tmdb_key={}, tvdb_key={}, fanart_key={}, bangumi_token={}, opensubtitles_key={}, proxy={}, hw_accel={}, lan_discovery={}",
         if rt.tmdb_api_key.is_some() {
             "set"
         } else {
@@ -352,6 +355,11 @@ async fn load_runtime_config(
             "not set"
         },
         if rt.fanart_api_key.is_some() {
+            "set"
+        } else {
+            "not set"
+        },
+        if rt.bangumi_access_token.is_some() {
             "set"
         } else {
             "not set"

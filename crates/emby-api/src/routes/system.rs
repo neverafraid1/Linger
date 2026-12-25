@@ -1090,6 +1090,7 @@ async fn get_metadata_provider_settings(
     let tmdb = configured_secret(&settings, "tmdb_api_key");
     let tvdb = configured_secret(&settings, "tvdb_api_key");
     let fanart = configured_secret(&settings, "fanart_api_key");
+    let bangumi = configured_secret(&settings, "bangumi_access_token");
     let opensubtitles = configured_secret(&settings, "opensubtitles_api_key");
     let opensubtitles_password = configured_secret(&settings, "opensubtitles_password");
     let opensubtitles_username = configured_secret(&settings, "opensubtitles_username");
@@ -1101,6 +1102,8 @@ async fn get_metadata_provider_settings(
         tvdb_api_key_configured: tvdb.is_some(),
         fanart_api_key: masked_secret(&fanart).map(str::to_owned),
         fanart_api_key_configured: fanart.is_some(),
+        bangumi_access_token: masked_secret(&bangumi).map(str::to_owned),
+        bangumi_access_token_configured: bangumi.is_some(),
         open_subtitles_api_key: masked_secret(&opensubtitles).map(str::to_owned),
         open_subtitles_api_key_configured: opensubtitles.is_some(),
         open_subtitles_username: opensubtitles_username.unwrap_or_default(),
@@ -1460,7 +1463,7 @@ async fn update_configuration(
     save_arr!("remote_ip_filter", "RemoteIPFilter");
     save_arr!("sort_remove_words", "SortRemoveWords");
 
-    // TMDB/TVDB/fanart/OpenSubtitles key — 非脱敏值才更新；空值表示清除数据库覆盖项。
+    // TMDB/TVDB/fanart/Bangumi/OpenSubtitles key — 非脱敏值才更新；空值表示清除数据库覆盖项。
     let mut extract_masked_secret =
         |field: &str, db_key: &'static str, trim: bool| -> Option<Option<String>> {
             let raw = body.get(field).and_then(|v| v.as_str())?;
@@ -1479,6 +1482,7 @@ async fn update_configuration(
     let tmdb_update = extract_masked_secret("TmdbApiKey", "tmdb_api_key", true);
     let tvdb_update = extract_masked_secret("TvdbApiKey", "tvdb_api_key", true);
     let fanart_update = extract_masked_secret("FanartApiKey", "fanart_api_key", true);
+    let bangumi_update = extract_masked_secret("BangumiAccessToken", "bangumi_access_token", true);
     let opensubtitles_key_update =
         extract_masked_secret("OpenSubtitlesApiKey", "opensubtitles_api_key", true);
     let opensubtitles_password_update =
@@ -1523,6 +1527,10 @@ async fn update_configuration(
         if let Some(value) = fanart_update {
             rt.fanart_api_key = value;
             tracing::info!("fanart.tv API key updated via admin UI");
+        }
+        if let Some(value) = bangumi_update {
+            rt.bangumi_access_token = value;
+            tracing::info!("Bangumi access token updated via admin UI");
         }
         if let Some(value) = opensubtitles_key_update {
             rt.opensubtitles_api_key = value;
@@ -2036,20 +2044,41 @@ async fn get_available_library_options(
     Query(q): Query<AvailableLibraryOptionsQuery>,
 ) -> impl IntoResponse {
     let content_type = q.library_content_type.unwrap_or_else(|| "movies".into());
-    let is_tv = content_type.eq_ignore_ascii_case("tvshows");
-    let type_options = if is_tv {
+    let type_options = available_type_options_for_content_type(&content_type);
+    let default_library_options = default_library_options(&content_type);
+
+    Json(serde_json::json!({
+        "MetadataSavers": [
+            { "Name": "Nfo", "DefaultEnabled": false, "Features": [] }
+        ],
+        "MetadataReaders": [
+            { "Name": "Nfo", "DefaultEnabled": true, "Features": ["Collections"] }
+        ],
+        "SubtitleFetchers": [
+            { "Name": "Open Subtitles", "DefaultEnabled": true, "Features": ["RequiredSetup"] }
+        ],
+        "LyricsFetchers": [],
+        "TypeOptions": type_options,
+        "DefaultLibraryOptions": default_library_options
+    }))
+}
+
+fn available_type_options_for_content_type(content_type: &str) -> Vec<serde_json::Value> {
+    if content_type.eq_ignore_ascii_case("tvshows") {
         vec![
             available_type_option(
                 "Series",
                 vec![
                     provider("TheTVDB", false, vec![]),
                     provider("TheMovieDb", true, vec!["Adult"]),
+                    provider("Bangumi", false, vec![]),
                     provider("The Open Movie Database", false, vec![]),
                 ],
                 vec![
                     provider("TheTVDB", false, vec![]),
                     provider("FanArt", false, vec![]),
                     provider("TheMovieDb", true, vec![]),
+                    provider("Bangumi", false, vec![]),
                     provider("The Open Movie Database", false, vec![]),
                 ],
                 vec!["Primary", "Banner", "Backdrop", "Logo", "Art", "Thumb"],
@@ -2060,11 +2089,13 @@ async fn get_available_library_options(
                 vec![
                     provider("TheTVDB", false, vec![]),
                     provider("TheMovieDb", true, vec!["Adult"]),
+                    provider("Bangumi", false, vec![]),
                 ],
                 vec![
                     provider("TheTVDB", false, vec![]),
                     provider("FanArt", false, vec![]),
                     provider("TheMovieDb", true, vec![]),
+                    provider("Bangumi", false, vec![]),
                 ],
                 vec!["Primary", "Banner", "Backdrop", "Thumb"],
                 vec![
@@ -2079,6 +2110,7 @@ async fn get_available_library_options(
                 vec![
                     provider("TheTVDB", false, vec![]),
                     provider("TheMovieDb", true, vec!["Adult"]),
+                    provider("Bangumi", false, vec![]),
                     provider("The Open Movie Database", false, vec![]),
                     provider("Unified IntroDb", false, vec![]),
                 ],
@@ -2100,6 +2132,7 @@ async fn get_available_library_options(
             "Movie",
             vec![
                 provider("TheMovieDb", true, vec!["Adult", "Collections"]),
+                provider("Bangumi", false, vec![]),
                 provider("The Open Movie Database", false, vec![]),
                 provider("TheTVDB", false, vec![]),
                 provider("Unified IntroDb", false, vec![]),
@@ -2108,6 +2141,7 @@ async fn get_available_library_options(
                 provider("TheTVDB", false, vec![]),
                 provider("TheMovieDb", true, vec![]),
                 provider("FanArt", false, vec![]),
+                provider("Bangumi", false, vec![]),
                 provider("The Open Movie Database", false, vec![]),
                 provider("Image Capture", false, vec![]),
             ],
@@ -2116,23 +2150,7 @@ async fn get_available_library_options(
             ],
             default_image_options(true),
         )]
-    };
-    let default_library_options = default_library_options(&content_type);
-
-    Json(serde_json::json!({
-        "MetadataSavers": [
-            { "Name": "Nfo", "DefaultEnabled": false, "Features": [] }
-        ],
-        "MetadataReaders": [
-            { "Name": "Nfo", "DefaultEnabled": true, "Features": ["Collections"] }
-        ],
-        "SubtitleFetchers": [
-            { "Name": "Open Subtitles", "DefaultEnabled": true, "Features": ["RequiredSetup"] }
-        ],
-        "LyricsFetchers": [],
-        "TypeOptions": type_options,
-        "DefaultLibraryOptions": default_library_options
-    }))
+    }
 }
 
 pub use emby_core::library_options::{default_library_options, effective_library_options};
@@ -2184,10 +2202,10 @@ fn default_image_options(include_disc: bool) -> Vec<serde_json::Value> {
 #[cfg(test)]
 mod tests {
     use super::{
-        config_section_defaults, config_section_setting_key, config_value_matches_default,
-        default_library_options, effective_library_options, endpoint_info, normalize_mac_address,
-        resolve_client_ip, resolved_hardware_acceleration_setting, server_feature_denied_message,
-        stage_bounded_i64,
+        available_type_options_for_content_type, config_section_defaults,
+        config_section_setting_key, config_value_matches_default, default_library_options,
+        effective_library_options, endpoint_info, normalize_mac_address, resolve_client_ip,
+        resolved_hardware_acceleration_setting, server_feature_denied_message, stage_bounded_i64,
     };
     use axum::http::{HeaderMap, HeaderValue};
     use emby_core::error::AppError;
@@ -2364,5 +2382,38 @@ mod tests {
         );
         assert_eq!(normalize_mac_address("00:00:00:00:00:00"), None);
         assert_eq!(normalize_mac_address("not-a-mac"), None);
+    }
+
+    #[test]
+    fn available_library_options_expose_bangumi_disabled_by_default() {
+        let has_disabled_bangumi = |fetchers: &serde_json::Value| {
+            fetchers.as_array().is_some_and(|list| {
+                list.iter()
+                    .any(|p| p["Name"] == "Bangumi" && p["DefaultEnabled"] == false)
+            })
+        };
+
+        let tv_types = available_type_options_for_content_type("tvshows");
+        assert_eq!(tv_types.len(), 3);
+        for (idx, expect_image) in [(0, true), (1, true), (2, false)] {
+            assert!(has_disabled_bangumi(&tv_types[idx]["MetadataFetchers"]));
+            assert_eq!(
+                has_disabled_bangumi(&tv_types[idx]["ImageFetchers"]),
+                expect_image
+            );
+        }
+
+        let movie_types = available_type_options_for_content_type("movies");
+        assert_eq!(movie_types.len(), 1);
+        assert!(has_disabled_bangumi(&movie_types[0]["MetadataFetchers"]));
+        assert!(has_disabled_bangumi(&movie_types[0]["ImageFetchers"]));
+
+        for content_type in ["movies", "tvshows"] {
+            assert!(
+                !default_library_options(content_type)
+                    .to_string()
+                    .contains("Bangumi")
+            );
+        }
     }
 }

@@ -783,7 +783,7 @@ export default function MetadataManagerPage() {
                     <td className="px-4 py-2.5 text-xs text-ink-muted">{VIDEO_TYPE_LABELS[item.Type] || item.Type}</td>
                     <td className="px-4 py-2.5 text-xs text-ink-muted tabular-nums">{item.ProductionYear || '-'}</td>
                     <td className="px-4 py-2.5 font-mono text-xs text-ink-faint">
-                      {item.ProviderIds.Tmdb || item.ProviderIds.Tvdb || item.ProviderIds.Imdb || '-'}
+                      {item.ProviderIds.Tmdb || item.ProviderIds.Tvdb || item.ProviderIds.Imdb || item.ProviderIds.Bangumi || '-'}
                     </td>
                     <td className="px-4 py-2.5">
                       <ScrapeStatus item={item} />

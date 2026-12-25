@@ -43,6 +43,13 @@ fn parse_provider_tag_inner(inner: &str) -> Option<(&'static str, String)> {
                 None
             }
         }
+        "bangumi" | "bangumiid" | "bgm" | "bgmid" => {
+            if raw_val.chars().all(|c| c.is_ascii_digit()) {
+                Some(("Bangumi", raw_val.to_string()))
+            } else {
+                None
+            }
+        }
         _ => None,
     }
 }
@@ -244,8 +251,9 @@ pub fn movie_release_signature(raw: &str) -> (String, Option<i32>) {
     (title.join(" "), year)
 }
 
-/// Extract trusted provider IDs (`Tmdb`, `Imdb`, `Tvdb`) from bracketed or
-/// braced tags within a single text segment (filename stem or folder name).
+/// Extract trusted provider IDs (`Tmdb`, `Imdb`, `Tvdb`, `Bangumi`) from
+/// bracketed or braced tags within a single text segment (filename stem or
+/// folder name).
 pub fn extract_provider_ids_from_text(text: &str) -> HashMap<String, String> {
     let mut ids = HashMap::new();
     for (_, _, provider, value) in find_bracketed_tags(text) {
@@ -440,5 +448,26 @@ mod tests {
             strip_provider_id_tags("Inception (2010) [tmdbid-27205] [HDR10] {imdb=tt1375666}"),
             "Inception (2010) [HDR10]"
         );
+    }
+
+    #[test]
+    fn extracts_and_strips_bangumi_provider_tags() {
+        for raw in [
+            "葬送的芙莉莲 (2023) [bangumiid=400602]",
+            "葬送的芙莉莲 (2023) {bgm-400602}",
+            "葬送的芙莉莲 (2023) [bangumi:400602]",
+            "葬送的芙莉莲 (2023) {BGMID=400602}",
+        ] {
+            let ids = extract_provider_ids_from_text(raw);
+            assert_eq!(
+                ids.get("Bangumi").map(String::as_str),
+                Some("400602"),
+                "failed for {raw}"
+            );
+            assert_eq!(strip_provider_id_tags(raw), "葬送的芙莉莲 (2023)");
+        }
+
+        let malformed = extract_provider_ids_from_text("Title [bangumiid=abc] {bgm-12a}");
+        assert!(!malformed.contains_key("Bangumi"));
     }
 }

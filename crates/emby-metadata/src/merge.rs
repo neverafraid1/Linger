@@ -16,7 +16,7 @@ use emby_scanner::nfo::field_locked;
 
 use crate::provider::{MediaType, MetadataResult, PersonInfo, normalized_search_key};
 
-pub(crate) const TRUSTED_PROVIDERS: [&str; 3] = ["Tmdb", "Tvdb", "Imdb"];
+pub(crate) const TRUSTED_PROVIDERS: [&str; 4] = ["Tmdb", "Tvdb", "Imdb", "Bangumi"];
 
 /// Direct TMDB and TVDB identifiers are positive decimal numbers. A series
 /// lookup with child coordinates is never a direct identifier.
@@ -74,7 +74,7 @@ impl HierarchyLookup {
                 return false;
             }
             // A cross-provider alias also becomes canonical after this merge.
-            if matches!(key, "Tmdb" | "Tvdb") && !is_numeric_provider_id(id.trim()) {
+            if matches!(key, "Tmdb" | "Tvdb" | "Bangumi") && !is_numeric_provider_id(id.trim()) {
                 return false;
             }
             found_child |= key == provider;
@@ -465,7 +465,7 @@ mod tests {
 
     #[test]
     fn hierarchy_detail_must_match_parent_coordinates_and_have_a_child_id() {
-        for provider in ["Tmdb", "Tvdb"] {
+        for provider in ["Tmdb", "Tvdb", "Bangumi"] {
             let key = HierarchyLookup::parse("42:1:2", MediaType::Episode).unwrap();
             let mut detail = MetadataResult {
                 season_number: Some(1),

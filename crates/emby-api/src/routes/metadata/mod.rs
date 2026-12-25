@@ -123,6 +123,15 @@ pub(super) fn external_id_infos_for_item(
             "IsSupportedAsIdentifier": true,
         })
     };
+    let bangumi = |url_format: Value| {
+        json!({
+            "Name": "Bangumi",
+            "Key": "Bangumi",
+            "Website": "https://bgm.tv",
+            "UrlFormatString": url_format,
+            "IsSupportedAsIdentifier": true,
+        })
+    };
 
     match item_type {
         "Series" => {
@@ -147,6 +156,7 @@ pub(super) fn external_id_infos_for_item(
                     "IsSupportedAsIdentifier": true,
                 }),
                 tvdb(json!("https://thetvdb.com/?tab=series&id={0}")),
+                bangumi(json!("https://bgm.tv/subject/{0}")),
                 json!({
                     "Name": "Zap2It",
                     "Key": "Zap2It",
@@ -157,10 +167,15 @@ pub(super) fn external_id_infos_for_item(
             ]);
             infos
         }
-        "Season" => vec![douban(), tvdb(Value::Null)],
+        "Season" => vec![
+            douban(),
+            tvdb(Value::Null),
+            bangumi(json!("https://bgm.tv/subject/{0}")),
+        ],
         "Episode" => vec![
             imdb_title(),
             tvdb(json!("https://thetvdb.com/?tab=episode&id={0}")),
+            bangumi(json!("https://bgm.tv/ep/{0}")),
         ],
         "Person" => vec![
             json!({
@@ -197,6 +212,7 @@ pub(super) fn external_id_infos_for_item(
                 "IsSupportedAsIdentifier": true,
             }),
             tvdb(json!("https://thetvdb.com/dereferrer/movie/{0}")),
+            bangumi(json!("https://bgm.tv/subject/{0}")),
         ],
     }
 }

@@ -65,7 +65,7 @@ pub fn field_locked(fields: &[String], field: &str) -> bool {
             "tag" => "tags",
             "country" => "productionlocations",
             "actor" | "director" | "credits" | "people" | "actors" => "cast",
-            "tmdbid" | "imdbid" | "tvdbid" => "providerids",
+            "tmdbid" | "imdbid" | "tvdbid" | "bangumiid" => "providerids",
             "set" => "collection",
             "episode" => "indexnumber",
             _ => name,
@@ -245,7 +245,7 @@ impl NfoActor {
             "role" => self.role = Some(text),
             "order" => self.order = text.parse().ok(),
             "thumb" => self.thumb = Some(text),
-            "tmdbid" | "imdbid" | "tvdbid" => {
+            "tmdbid" | "imdbid" | "tvdbid" | "bangumiid" => {
                 self.provider_ids
                     .insert(provider_id_key(tag.trim_end_matches("id")), text);
             }
@@ -336,6 +336,9 @@ fn apply_nfo_text(meta: &mut NfoMetadata, state: &NfoParseState, text: String) {
         "tvdbid" | "tvdb" => {
             meta.provider_ids.insert("Tvdb".into(), text);
         }
+        "bangumiid" | "bangumi" | "bgmid" | "bgm" => {
+            meta.provider_ids.insert("Bangumi".into(), text);
+        }
         "doubanid" | "douban" => {
             meta.provider_ids.insert("Douban".into(), text);
         }
@@ -351,6 +354,7 @@ fn provider_id_key(provider: &str) -> String {
         "tmdb" | "themoviedb" => "Tmdb".into(),
         "imdb" => "Imdb".into(),
         "tvdb" | "thetvdb" => "Tvdb".into(),
+        "bangumi" | "bgm" | "bgm.tv" => "Bangumi".into(),
         "douban" => "Douban".into(),
         _ => provider.to_string(),
     }
@@ -535,5 +539,50 @@ mod tests {
         assert_eq!(meta.actors.len(), 1);
         assert_eq!(meta.actors[0].name, "Conan O'Brien");
         assert_eq!(meta.actors[0].role.as_deref(), Some("Host & Narrator"));
+    }
+
+    #[test]
+    fn parses_bangumi_tags_unique_ids_actor_ids_and_lock_mapping() -> AppResult<()> {
+        let direct = parse_str(
+            r#"<tvshow>
+                <title>葬送的芙莉莲</title>
+                <bangumiid>400602</bangumiid>
+                <actor><name>種﨑敦美</name><role>フリーレン</role><bangumiid>7575</bangumiid></actor>
+            </tvshow>"#,
+        )?;
+        assert_eq!(
+            direct.provider_ids.get("Bangumi").map(String::as_str),
+            Some("400602")
+        );
+        assert_eq!(
+            direct.actors[0]
+                .provider_ids
+                .get("Bangumi")
+                .map(String::as_str),
+            Some("7575")
+        );
+
+        let via_unique_bangumi =
+            parse_str(r#"<tvshow><uniqueid type="bangumi">400602</uniqueid></tvshow>"#)?;
+        assert_eq!(
+            via_unique_bangumi
+                .provider_ids
+                .get("Bangumi")
+                .map(String::as_str),
+            Some("400602")
+        );
+
+        let via_unique_bgm =
+            parse_str(r#"<tvshow><uniqueid type="bgm">400602</uniqueid></tvshow>"#)?;
+        assert_eq!(
+            via_unique_bgm
+                .provider_ids
+                .get("Bangumi")
+                .map(String::as_str),
+            Some("400602")
+        );
+
+        assert!(field_locked(&["ProviderIds".into()], "bangumiid"));
+        Ok(())
     }
 }

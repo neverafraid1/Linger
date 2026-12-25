@@ -546,14 +546,15 @@ pub struct ScrapeSource<'a> {
     pub provider: &'a dyn MetadataProvider,
 }
 
-/// Shared factory for TMDB / TVDB / FanArt providers wired to the process-wide
-/// `AppState` rate limiters and TVDB token cache.
+/// Shared factory for TMDB / TVDB / FanArt / Bangumi providers wired to the
+/// process-wide `AppState` rate limiters and TVDB token cache.
 #[derive(Clone, Default)]
 pub struct ProviderBundle {
     pub posterizarr: Option<Arc<PosterizarrImageFetcher>>,
     pub tmdb: Option<Arc<crate::tmdb::TmdbProvider>>,
     pub tvdb: Option<Arc<crate::tvdb::TvdbProvider>>,
     pub fanart: Option<Arc<crate::fanart::FanartProvider>>,
+    pub bangumi: Option<Arc<crate::bangumi::BangumiProvider>>,
 }
 
 impl ProviderBundle {
@@ -586,6 +587,14 @@ impl ProviderBundle {
                         .with_shared_rate_limiter(state.fanart_rate_limiter.clone()),
                 )
             });
+        let bangumi = Some(Arc::new(
+            crate::bangumi::BangumiProvider::with_proxy(
+                emby_core::state::non_empty_config_value(rt.bangumi_access_token.clone()),
+                2,
+                proxy_url,
+            )
+            .with_shared_rate_limiter(state.bangumi_rate_limiter.clone()),
+        ));
         let posterizarr = rt
             .posterizarr
             .enabled
@@ -599,6 +608,7 @@ impl ProviderBundle {
             tmdb,
             tvdb,
             fanart,
+            bangumi,
             posterizarr,
         }
     }
@@ -611,6 +621,9 @@ impl ProviderBundle {
         }
         if let Some(tvdb) = &mut self.tvdb {
             Arc::make_mut(tvdb).http.cancel_rx = Some(cancel_rx.clone());
+        }
+        if let Some(bangumi) = &mut self.bangumi {
+            Arc::make_mut(bangumi).http.cancel_rx = Some(cancel_rx.clone());
         }
         if let Some(fetcher) = &mut self.posterizarr {
             Arc::make_mut(fetcher).cancel_rx = Some(cancel_rx.clone());
@@ -633,11 +646,14 @@ impl ProviderBundle {
         if let Some(fanart) = &mut self.fanart {
             Arc::make_mut(fanart).http.bypass_cache = true;
         }
+        if let Some(bangumi) = &mut self.bangumi {
+            Arc::make_mut(bangumi).http.bypass_cache = true;
+        }
         self
     }
 
     pub fn scrape_sources(&self) -> Vec<ScrapeSource<'_>> {
-        let mut sources = Vec::with_capacity(3);
+        let mut sources = Vec::with_capacity(5);
         if let Some(ref tmdb) = self.tmdb {
             sources.push(ScrapeSource {
                 name: "TheMovieDb",
@@ -657,6 +673,13 @@ impl ProviderBundle {
                 name: "FanArt",
                 priority: 3,
                 provider: fanart.as_ref(),
+            });
+        }
+        if let Some(ref bangumi) = self.bangumi {
+            sources.push(ScrapeSource {
+                name: "Bangumi",
+                priority: 4,
+                provider: bangumi.as_ref(),
             });
         }
         if let Some(fetcher) = &self.posterizarr {
@@ -772,7 +795,7 @@ impl IdentityResolution {
             _ => return HashMap::new(),
         };
         let mut hierarchy = HashMap::new();
-        for provider in ["Tmdb", "Tvdb"] {
+        for provider in ["Tmdb", "Tvdb", "Bangumi"] {
             if let Some(key) = ids
                 .get(provider)
                 .and_then(|id| HierarchyLookup::parse(id, media_type))
@@ -904,7 +927,37 @@ impl IdentityResolution {
         !self.is_anchored()
             || search == IdentityMatch::Corroborated
             || detail == IdentityMatch::Corroborated
+            || self.is_disjoint_bangumi_family(evidence, returned_ids)
     }
+
+    fn is_disjoint_bangumi_family(
+        &self,
+        evidence: &HashMap<String, String>,
+        returned_ids: &HashMap<String, String>,
+    ) -> bool {
+        let known_western = has_western_trusted_id(&self.ids)
+            || self
+                .hierarchy
+                .keys()
+                .any(|key| matches!(*key, "Tmdb" | "Tvdb"));
+        let known_bangumi = has_bangumi_id(&self.ids) || self.hierarchy.contains_key("Bangumi");
+        let incoming_western =
+            has_western_trusted_id(evidence) || has_western_trusted_id(returned_ids);
+        let incoming_bangumi = has_bangumi_id(evidence) || has_bangumi_id(returned_ids);
+
+        (known_bangumi && !known_western && incoming_western && !incoming_bangumi)
+            || (known_western && !known_bangumi && incoming_bangumi && !incoming_western)
+    }
+}
+
+fn has_western_trusted_id(ids: &HashMap<String, String>) -> bool {
+    ["Tmdb", "Tvdb", "Imdb"]
+        .iter()
+        .any(|key| ids.get(*key).is_some_and(|val| !val.trim().is_empty()))
+}
+
+fn has_bangumi_id(ids: &HashMap<String, String>) -> bool {
+    ids.get("Bangumi").is_some_and(|val| !val.trim().is_empty())
 }
 
 enum ProviderLookup {
@@ -933,6 +986,7 @@ fn metadata_provider_key(source: &str) -> Option<&'static str> {
     match source {
         "TheMovieDb" => Some("Tmdb"),
         "TheTvDb" => Some("Tvdb"),
+        "Bangumi" => Some("Bangumi"),
         _ => None,
     }
 }
@@ -1567,12 +1621,7 @@ async fn scrape_version(
         allow_dedup_reuse && !lock_data && local.is_none_or(|nfo| nfo.locked_fields.is_empty());
     let mut all_results: Vec<_> = local_nfo.metadata.into_iter().map(|nfo| (0, nfo)).collect();
 
-    let mut ordered_providers = order_sources(
-        providers,
-        &options.metadata_fetcher_order,
-        !options.metadata_fetchers_configured,
-    );
-    ordered_providers.retain(|s| !lock_data && s.provider.posterizarr().is_none());
+    let ordered_providers = ordered_metadata_sources(providers, options, lock_data);
     let image_providers = ordered_images(providers, options);
     let has_image_providers = !image_providers.is_empty();
     let tvdb_available = ordered_providers
@@ -2628,6 +2677,23 @@ fn person_external_urls(provider_ids: &HashMap<String, String>) -> serde_json::V
     serde_json::to_value(urls).unwrap_or_else(|_| serde_json::json!([]))
 }
 
+fn ordered_metadata_sources<'a>(
+    providers: &'a [ScrapeSource<'a>],
+    options: &ScrapeOptions,
+    lock_data: bool,
+) -> Vec<&'a ScrapeSource<'a>> {
+    let mut sources = order_sources(
+        providers,
+        &options.metadata_fetcher_order,
+        !options.metadata_fetchers_configured,
+    );
+    sources.retain(|s| !lock_data && s.provider.posterizarr().is_none());
+    if !options.metadata_fetchers_configured {
+        sources.retain(|item| !fetcher_matches("Bangumi", item.name));
+    }
+    sources
+}
+
 fn ordered_images<'a>(
     providers: &'a [ScrapeSource<'a>],
     options: &ScrapeOptions,
@@ -2638,7 +2704,9 @@ fn ordered_images<'a>(
         !options.image_fetchers_configured,
     );
     if !options.image_fetchers_configured {
-        sources.retain(|item| !fetcher_matches("Posterizarr", item.name));
+        sources.retain(|item| {
+            !fetcher_matches("Posterizarr", item.name) && !fetcher_matches("Bangumi", item.name)
+        });
     }
     sources
 }
@@ -2761,6 +2829,11 @@ fn fetcher_matches(provider_name: &str, configured_name: &str) -> bool {
             && matches!(
                 configured_name.to_ascii_lowercase().as_str(),
                 "fanart" | "fanart.tv" | "fanarttv"
+            )
+        || provider_name == "Bangumi"
+            && matches!(
+                configured_name.to_ascii_lowercase().as_str(),
+                "bangumi" | "bgm" | "bgm.tv"
             )
 }
 
@@ -3015,6 +3088,18 @@ fn tmdb_external_url(
 fn build_external_urls(meta: &MetadataResult, media_type: MediaType) -> serde_json::Value {
     let mut urls = Vec::new();
 
+    if let Some(bangumi) = provider_id(&meta.provider_ids, "Bangumi") {
+        let url = match media_type {
+            MediaType::Episode => Some(format!("https://bgm.tv/ep/{bangumi}")),
+            MediaType::Movie | MediaType::Series | MediaType::Season => {
+                Some(format!("https://bgm.tv/subject/{bangumi}"))
+            }
+            MediaType::Person => None,
+        };
+        if let Some(url) = url {
+            push_external_url(&mut urls, "Bangumi", url);
+        }
+    }
     if let Some(douban) = provider_id(&meta.provider_ids, "Douban") {
         push_external_url(
             &mut urls,
@@ -3105,6 +3190,7 @@ fn build_nfo_data(meta: &MetadataResult, item_type: &str) -> NfoWriteData {
         tmdb_id: meta.provider_ids.get("Tmdb").cloned(),
         imdb_id: meta.provider_ids.get("Imdb").cloned(),
         tvdb_id: meta.provider_ids.get("Tvdb").cloned(),
+        bangumi_id: meta.provider_ids.get("Bangumi").cloned(),
         season: meta.season_number,
         episode: meta.episode_number,
     }
@@ -3157,6 +3243,9 @@ fn person_id(person: &PersonInfo) -> String {
             provider_id(&person.provider_ids, "TvdbPerson")
                 .or_else(|| provider_id(&person.provider_ids, "Tvdb"))
                 .map(|id| format!("tvdb-person-{id}"))
+        })
+        .or_else(|| {
+            provider_id(&person.provider_ids, "Bangumi").map(|id| format!("bangumi-person-{id}"))
         })
         .unwrap_or_else(|| format!("person-{}", stable_tag(&person.name.trim().to_lowercase())))
 }
@@ -3333,6 +3422,17 @@ async fn image_external_id(
                 hierarchy_provider_key(pool, item_id, media_type, "Tvdb").await?
             }
             MediaType::Person => None,
+        },
+        "Bangumi" => match media_type {
+            MediaType::Movie | MediaType::Series => merged.provider_ids.get("Bangumi").cloned(),
+            MediaType::Season => {
+                if let Some(id) = merged.provider_ids.get("Bangumi") {
+                    Some(id.clone())
+                } else {
+                    hierarchy_provider_key(pool, item_id, media_type, "Bangumi").await?
+                }
+            }
+            MediaType::Episode | MediaType::Person => None,
         },
         _ => None,
     };
@@ -4698,6 +4798,92 @@ mod tests {
         assert_eq!(metadata_result_priority(&configured, 1, 2), 2);
         assert_eq!(metadata_result_priority(&ScrapeOptions::default(), 0, 3), 3);
     }
+
+    #[test]
+    fn bangumi_is_excluded_when_unconfigured_and_respects_explicit_order() {
+        let stub = TestProvider("Stub");
+        let providers = [
+            ScrapeSource {
+                name: "TheMovieDb",
+                priority: 1,
+                provider: &stub,
+            },
+            ScrapeSource {
+                name: "TheTvDb",
+                priority: 2,
+                provider: &stub,
+            },
+            ScrapeSource {
+                name: "FanArt",
+                priority: 3,
+                provider: &stub,
+            },
+            ScrapeSource {
+                name: "Bangumi",
+                priority: 4,
+                provider: &stub,
+            },
+        ];
+
+        // Unconfigured library must exclude Bangumi from both metadata and image sources
+        let defaults = ScrapeOptions::default();
+        let default_meta: Vec<_> = super::ordered_metadata_sources(&providers, &defaults, false)
+            .iter()
+            .map(|s| s.name)
+            .collect();
+        let default_img: Vec<_> = super::ordered_images(&providers, &defaults)
+            .iter()
+            .map(|s| s.name)
+            .collect();
+        assert!(!default_meta.contains(&"Bangumi"));
+        assert!(!default_img.contains(&"Bangumi"));
+
+        // Explicitly configured ["Bangumi", "TheMovieDb"] places Bangumi first
+        let lib = serde_json::json!({
+            "TypeOptions": [{
+                "Type": "Series",
+                "MetadataFetchers": ["Bangumi", "TheMovieDb"],
+                "MetadataFetcherOrder": ["Bangumi", "TheMovieDb"],
+                "ImageFetchers": ["bgm", "TheMovieDb"]
+            }]
+        });
+        let opts = ScrapeOptions::from_library_options(&lib, "Series");
+        let meta_names: Vec<_> = super::ordered_metadata_sources(&providers, &opts, false)
+            .iter()
+            .map(|s| s.name)
+            .collect();
+        let img_names: Vec<_> = super::ordered_images(&providers, &opts)
+            .iter()
+            .map(|s| s.name)
+            .collect();
+        assert_eq!(meta_names, vec!["Bangumi", "TheMovieDb"]);
+        assert_eq!(img_names, vec!["Bangumi", "TheMovieDb"]);
+    }
+
+    #[test]
+    fn bangumi_external_urls_and_nfo_export_include_bangumi_id() {
+        let series = MetadataResult {
+            provider_ids: HashMap::from([("Bangumi".into(), "400602".into())]),
+            ..Default::default()
+        };
+        let series_urls = super::build_external_urls(&series, MediaType::Series);
+        assert_eq!(
+            series_urls,
+            serde_json::json!([{"Name": "Bangumi", "Url": "https://bgm.tv/subject/400602"}])
+        );
+        let nfo = super::build_nfo_data(&series, "Series");
+        assert_eq!(nfo.bangumi_id.as_deref(), Some("400602"));
+
+        let episode = MetadataResult {
+            provider_ids: HashMap::from([("Bangumi".into(), "900203".into())]),
+            ..Default::default()
+        };
+        let ep_urls = super::build_external_urls(&episode, MediaType::Episode);
+        assert_eq!(
+            ep_urls,
+            serde_json::json!([{"Name": "Bangumi", "Url": "https://bgm.tv/ep/900203"}])
+        );
+    }
 }
 
 /// 计算图片文件的 tag
@@ -5557,6 +5743,74 @@ mod decoupling_unit_tests {
         detail.provider_ids.insert("Tmdb".into(), "111".into());
         assert!(identity.accept(&lookup, &detail));
         assert_eq!(identity.ids["Tvdb"], "77");
+    }
+
+    #[test]
+    fn bangumi_and_tmdb_searches_complement_each_other_in_both_orders() {
+        // Order 1: Bangumi first, then TMDB search
+        let mut bangumi_first = IdentityResolution::new(
+            &json!({"Bangumi": "400602"}),
+            None,
+            None,
+            "Series",
+            &ScrapeOptions::default(),
+        );
+        let tmdb_lookup = ProviderLookup::Search {
+            external_id: "209867".into(),
+            evidence: HashMap::from([("Tmdb".into(), "209867".into())]),
+        };
+        let tmdb_detail = MetadataResult {
+            provider_ids: HashMap::from([
+                ("Tmdb".into(), "209867".into()),
+                ("Imdb".into(), "tt22248376".into()),
+            ]),
+            ..Default::default()
+        };
+        assert!(bangumi_first.accept(&tmdb_lookup, &tmdb_detail));
+        assert_eq!(bangumi_first.ids["Bangumi"], "400602");
+        assert_eq!(bangumi_first.ids["Tmdb"], "209867");
+
+        // Once both families are present, an uncorroborated TVDB search is still rejected
+        let uncorroborated_tvdb = ProviderLookup::Search {
+            external_id: "99999".into(),
+            evidence: HashMap::from([("Tvdb".into(), "99999".into())]),
+        };
+        let tvdb_detail = MetadataResult {
+            provider_ids: HashMap::from([("Tvdb".into(), "99999".into())]),
+            ..Default::default()
+        };
+        assert!(!bangumi_first.accept(&uncorroborated_tvdb, &tvdb_detail));
+
+        // Order 2: TMDB first, then Bangumi search
+        let mut tmdb_first = IdentityResolution::new(
+            &json!({"Tmdb": "209867", "Imdb": "tt22248376"}),
+            None,
+            None,
+            "Series",
+            &ScrapeOptions::default(),
+        );
+        let bgm_lookup = ProviderLookup::Search {
+            external_id: "400602".into(),
+            evidence: HashMap::from([("Bangumi".into(), "400602".into())]),
+        };
+        let bgm_detail = MetadataResult {
+            provider_ids: HashMap::from([("Bangumi".into(), "400602".into())]),
+            ..Default::default()
+        };
+        assert!(tmdb_first.accept(&bgm_lookup, &bgm_detail));
+        assert_eq!(tmdb_first.ids["Tmdb"], "209867");
+        assert_eq!(tmdb_first.ids["Bangumi"], "400602");
+
+        // Conflicting Bangumi ID is still rejected
+        let conflicting_bgm = ProviderLookup::Search {
+            external_id: "111111".into(),
+            evidence: HashMap::from([("Bangumi".into(), "111111".into())]),
+        };
+        let conflicting_detail = MetadataResult {
+            provider_ids: HashMap::from([("Bangumi".into(), "111111".into())]),
+            ..Default::default()
+        };
+        assert!(!tmdb_first.accept(&conflicting_bgm, &conflicting_detail));
     }
 
     #[tokio::test]

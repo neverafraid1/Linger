@@ -135,7 +135,11 @@ fn patch(original: Document<'_>, generated: &str, locks: &[String], actor: bool)
         if item.name == "actor" && !actors.is_empty() {
             out.push_str(&patch_actor(item.xml, &mut actors)?);
         } else if item.name == "set"
-            || (actor && matches!(item.name.as_str(), "thumb" | "tmdbid" | "imdbid" | "tvdbid"))
+            || (actor
+                && matches!(
+                    item.name.as_str(),
+                    "thumb" | "tmdbid" | "imdbid" | "tvdbid" | "bangumiid"
+                ))
         {
             fields.remove(&item.name);
             out.push_str(item.xml);

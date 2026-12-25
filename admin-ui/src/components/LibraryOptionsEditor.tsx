@@ -3,12 +3,12 @@ import { GripVertical } from 'lucide-react'
 import { api, type LocalizationCountry, type LocalizationOption } from '../api'
 import {
   AUTO_REFRESH_INTERVAL_OPTIONS,
-  DEFAULT_IMAGE_OPTIONS_BY_TYPE,
   AVAILABLE_IMAGE_FETCHERS,
+  AVAILABLE_METADATA_FETCHERS,
+  DEFAULT_IMAGE_OPTIONS_BY_TYPE,
   IMAGE_LANGUAGE_OPTIONS,
   IMAGE_TYPE_LABELS,
   LOCAL_METADATA_READERS,
-  METADATA_FETCHERS,
   METADATA_LANGUAGES,
   type ImageOption,
   type LibraryOptions,
@@ -23,13 +23,27 @@ import { Select } from './ui/select'
 import { SwitchRow } from './ui/switch'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from './ui/tabs'
 
+const PROVIDER_LABELS: Record<string, string> = {
+  Bangumi: 'Bangumi（动漫）',
+}
+
+const METADATA_PROVIDER_HINTS: Record<string, string> = {
+  Bangumi: '适合日本动画/番剧，自动按季解析续集并补全中文名、单集简介与声优',
+}
+
+const IMAGE_PROVIDER_HINTS: Record<string, string> = {
+  Bangumi: '适合日本动画/番剧，获取动漫主图与分季海报',
+}
+
 function ProviderList({
   providers,
   allProviders,
+  providerHints,
   onChange,
 }: {
   providers: string[]
   allProviders: string[]
+  providerHints?: Record<string, string>
   onChange: (providers: string[]) => void
 }) {
   const [dragIndex, setDragIndex] = useState<number | null>(null)
@@ -60,6 +74,8 @@ function ProviderList({
       {[...enabled, ...disabled].map(provider => {
         const isEnabled = enabled.includes(provider)
         const enabledIndex = enabled.indexOf(provider)
+        const label = PROVIDER_LABELS[provider] || provider
+        const hint = providerHints?.[provider]
         return (
           <label
             key={provider}
@@ -77,7 +93,7 @@ function ProviderList({
               setOverIndex(null)
             }}
             className={cn(
-              'flex h-9 items-center gap-2.5 rounded-lg border px-3 text-[13px] transition-colors select-none',
+              'flex min-h-9 items-center gap-2.5 rounded-lg border px-3 py-2 text-[13px] transition-colors select-none',
               isEnabled
                 ? 'border-line bg-subtle text-ink cursor-grab'
                 : 'border-line bg-canvas/50 text-ink-faint opacity-75 cursor-pointer',
@@ -88,10 +104,17 @@ function ProviderList({
               type="checkbox"
               checked={isEnabled}
               onChange={() => toggle(provider)}
-              className="h-4 w-4 accent-sky-500 cursor-pointer"
+              className="h-4 w-4 shrink-0 accent-sky-500 cursor-pointer"
             />
-            <span className="flex-1 font-medium">{provider}</span>
-            {isEnabled && <GripVertical className="h-4 w-4 text-ink-faint" />}
+            <span className="min-w-0 flex-1">
+              <span className="block font-medium">{label}</span>
+              {hint && (
+                <span className="mt-0.5 block text-[11.5px] leading-snug text-ink-faint">
+                  {hint}
+                </span>
+              )}
+            </span>
+            {isEnabled && <GripVertical className="h-4 w-4 shrink-0 text-ink-faint" />}
           </label>
         )
       })}
@@ -415,7 +438,7 @@ export default function LibraryOptionsEditor({
 
               {mediaTypes.map(type => {
                 const option = getTypeOption(type)
-                const metadataProviders = METADATA_FETCHERS[collectionType]?.[type] || []
+                const metadataProviders = AVAILABLE_METADATA_FETCHERS[collectionType]?.[type] || []
                 const label = type === 'Movie' ? '电影' : type === 'Series' ? '剧集' : type === 'Season' ? '季' : '单集'
                 const enabledMetadata = resolveEnabledProviders(option.MetadataFetchers, option.MetadataFetcherOrder)
                 return (
@@ -424,6 +447,7 @@ export default function LibraryOptionsEditor({
                     <ProviderList
                       providers={enabledMetadata}
                       allProviders={metadataProviders}
+                      providerHints={METADATA_PROVIDER_HINTS}
                       onChange={providers =>
                         setTypeOption(type, { MetadataFetchers: providers, MetadataFetcherOrder: providers })
                       }
@@ -455,6 +479,7 @@ export default function LibraryOptionsEditor({
                       <ProviderList
                         providers={enabledImages}
                         allProviders={imageProviders}
+                        providerHints={IMAGE_PROVIDER_HINTS}
                         onChange={providers =>
                           setTypeOption(type, { ImageFetchers: providers, ImageFetcherOrder: providers })
                         }

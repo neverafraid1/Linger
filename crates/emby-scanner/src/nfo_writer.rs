@@ -36,6 +36,7 @@ pub struct NfoWriteData {
     pub tmdb_id: Option<String>,
     pub imdb_id: Option<String>,
     pub tvdb_id: Option<String>,
+    pub bangumi_id: Option<String>,
     pub season: Option<i32>,
     pub episode: Option<i32>,
 }
@@ -140,6 +141,7 @@ fn build_nfo_xml(data: &NfoWriteData) -> String {
     write_opt_tag(&mut xml, "tmdbid", data.tmdb_id.as_deref());
     write_opt_tag(&mut xml, "imdbid", data.imdb_id.as_deref());
     write_opt_tag(&mut xml, "tvdbid", data.tvdb_id.as_deref());
+    write_opt_tag(&mut xml, "bangumiid", data.bangumi_id.as_deref());
 
     // Episode-specific
     write_opt_tag(
@@ -189,7 +191,12 @@ fn build_nfo_xml(data: &NfoWriteData) -> String {
         if let Some(order) = actor.order {
             let _ = writeln!(xml, "    <order>{order}</order>");
         }
-        for (provider, tag) in [("Tmdb", "tmdbid"), ("Imdb", "imdbid"), ("Tvdb", "tvdbid")] {
+        for (provider, tag) in [
+            ("Tmdb", "tmdbid"),
+            ("Imdb", "imdbid"),
+            ("Tvdb", "tvdbid"),
+            ("Bangumi", "bangumiid"),
+        ] {
             if let Some(id) = actor.provider_ids.get(provider) {
                 let _ = writeln!(xml, "    <{tag}>{}</{tag}>", escape_xml(id));
             }
@@ -467,5 +474,45 @@ mod tests {
                 "item_type={item_type} should emit <{expected_tag}>, got:\n{xml}"
             );
         }
+    }
+
+    #[test]
+    fn writes_and_patches_bangumi_id_respecting_locks_and_actor_ids() -> AppResult<()> {
+        let data = NfoWriteData {
+            item_type: "tvshow".into(),
+            title: Some("葬送的芙莉莲".into()),
+            bangumi_id: Some("400602".into()),
+            actors: vec![NfoWriteActor {
+                name: "種﨑敦美".into(),
+                role: Some("フリーレン".into()),
+                provider_ids: [("Bangumi".into(), "7575".into())].into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let xml = build_nfo_xml(&data);
+        assert!(xml.contains("<bangumiid>400602</bangumiid>"));
+        let parsed = crate::nfo::parse_str(&xml)?;
+        assert_eq!(parsed.provider_ids["Bangumi"], "400602");
+        assert_eq!(parsed.actors[0].provider_ids["Bangumi"], "7575");
+
+        // Unlocked patch replaces existing top-level <bangumiid> while preserving actor <bangumiid>
+        let existing = r#"<tvshow>
+  <title>旧标题</title>
+  <bangumiid>100001</bangumiid>
+  <actor><name>種﨑敦美</name><role>旧角色</role><bangumiid>7575</bangumiid></actor>
+</tvshow>"#;
+        let patched = patch_nfo_xml(&data, Some(existing));
+        let parsed_patched = crate::nfo::parse_str(&patched)?;
+        assert_eq!(parsed_patched.provider_ids["Bangumi"], "400602");
+        assert_eq!(parsed_patched.actors[0].role.as_deref(), Some("フリーレン"));
+        assert_eq!(parsed_patched.actors[0].provider_ids["Bangumi"], "7575");
+
+        // Locked ProviderIds preserves existing <bangumiid>
+        let locked = "<tvshow><lockedfields>ProviderIds</lockedfields><bangumiid>100001</bangumiid></tvshow>";
+        let patched_locked = patch_nfo_xml(&data, Some(locked));
+        assert!(patched_locked.contains("<bangumiid>100001</bangumiid>"));
+        assert!(!patched_locked.contains("<bangumiid>400602</bangumiid>"));
+        Ok(())
     }
 }

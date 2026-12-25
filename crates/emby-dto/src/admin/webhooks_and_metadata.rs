@@ -109,6 +109,8 @@ pub struct MetadataProviderSettings {
     pub tvdb_api_key_configured: bool,
     pub fanart_api_key: Option<String>,
     pub fanart_api_key_configured: bool,
+    pub bangumi_access_token: Option<String>,
+    pub bangumi_access_token_configured: bool,
     pub open_subtitles_api_key: Option<String>,
     pub open_subtitles_api_key_configured: bool,
     pub open_subtitles_username: String,
@@ -130,6 +132,8 @@ pub struct UpdateMetadataProviderSettingsPayload {
     pub tvdb_api_key: Option<String>,
     #[cfg_attr(feature = "ts-bindings", ts(optional))]
     pub fanart_api_key: Option<String>,
+    #[cfg_attr(feature = "ts-bindings", ts(optional))]
+    pub bangumi_access_token: Option<String>,
     #[cfg_attr(feature = "ts-bindings", ts(optional))]
     pub open_subtitles_api_key: Option<String>,
     #[cfg_attr(feature = "ts-bindings", ts(optional))]
@@ -191,13 +195,17 @@ mod tests {
             "TmdbApiKey": "********", "TmdbApiKeyConfigured": true,
             "TvdbApiKey": null, "TvdbApiKeyConfigured": false,
             "FanartApiKey": null, "FanartApiKeyConfigured": false,
+            "BangumiAccessToken": null, "BangumiAccessTokenConfigured": false,
             "OpenSubtitlesApiKey": null, "OpenSubtitlesApiKeyConfigured": false,
             "OpenSubtitlesUsername": "", "OpenSubtitlesUsernameConfigured": false,
             "OpenSubtitlesPassword": null, "OpenSubtitlesPasswordConfigured": false,
             "HttpProxy": ""
         }))?;
         assert_wire::<UpdateMetadataProviderSettingsPayload>(json!({
-            "TmdbApiKey": "", "OpenSubtitlesUsername": "ada", "HttpProxy": "http://localhost:8080"
+            "TmdbApiKey": "",
+            "BangumiAccessToken": "bgm-token",
+            "OpenSubtitlesUsername": "ada",
+            "HttpProxy": "http://localhost:8080"
         }))
     }
 }

@@ -86,6 +86,66 @@ function formatLanguage(lang?: string): string {
   return mapped || lang.toUpperCase()
 }
 
+type RemoteSearchResult = {
+  Name: string
+  ProductionYear?: number
+  ImageUrl?: string
+  Overview?: string
+  SearchProviderName?: string
+  ProviderIds: Record<string, string>
+}
+
+const SEARCH_PROVIDER_OPTIONS = [
+  { value: '', label: '全部' },
+  { value: 'TheMovieDb', label: 'TMDB' },
+  { value: 'TheTVDB', label: 'TVDB' },
+  { value: 'Bangumi', label: 'Bangumi' },
+]
+
+function normalizeProviderKey(name?: string): string {
+  const key = (name || '').trim().toLowerCase()
+  if (key === 'themoviedb' || key === 'tmdb') return 'themoviedb'
+  if (key === 'thetvdb' || key === 'the tvdb' || key === 'tvdb') return 'thetvdb'
+  if (key === 'bangumi' || key === 'bgm') return 'bangumi'
+  return key
+}
+
+function formatSearchProviderLabel(name?: string): string {
+  const key = normalizeProviderKey(name)
+  if (key === 'themoviedb') return 'TMDB'
+  if (key === 'thetvdb') return 'TVDB'
+  if (key === 'bangumi') return 'Bangumi'
+  return name || ''
+}
+
+function resultProviderLabel(result: RemoteSearchResult): string {
+  const fromName = formatSearchProviderLabel(result.SearchProviderName)
+  if (fromName) return fromName
+  if (result.ProviderIds?.Bangumi) return 'Bangumi'
+  if (result.ProviderIds?.Tmdb) return 'TMDB'
+  if (result.ProviderIds?.Tvdb) return 'TVDB'
+  return ''
+}
+
+function matchesSearchProvider(result: RemoteSearchResult, filter: string): boolean {
+  if (!filter) return true
+  const target = normalizeProviderKey(filter)
+  const resultProvider = normalizeProviderKey(result.SearchProviderName)
+  if (resultProvider) return resultProvider === target
+  if (target === 'themoviedb') return Boolean(result.ProviderIds?.Tmdb)
+  if (target === 'thetvdb') return Boolean(result.ProviderIds?.Tvdb)
+  if (target === 'bangumi') return Boolean(result.ProviderIds?.Bangumi)
+  return false
+}
+
+function bangumiExternalUrl(itemType: string, rawId?: string): string | undefined {
+  const id = rawId?.trim()
+  if (!id || !/^\d+$/.test(id)) return undefined
+  return itemType === 'Episode'
+    ? `https://bgm.tv/ep/${encodeURIComponent(id)}`
+    : `https://bgm.tv/subject/${encodeURIComponent(id)}`
+}
+
 function toBaseItem(itemId: string, candidate?: Partial<BaseItem> | null): BaseItem | null {
   if (!candidate) return null
   return {
@@ -124,16 +184,16 @@ export default function ItemDetailModal({
   const [scraping, setScraping] = useState(false)
   const [scrapeMsg, setScrapeMsg] = useState('')
   const [scrapeError, setScrapeError] = useState('')
-  const [searchResults, setSearchResults] = useState<Array<{
-    Name: string; ProductionYear?: number; ImageUrl?: string; Overview?: string; SearchProviderName?: string; ProviderIds: Record<string, string>
-  }>>([])
+  const [searchResults, setSearchResults] = useState<RemoteSearchResult[]>([])
   const searchSeqRef = useRef(0)
   const [searching, setSearching] = useState(false)
+  const [searchProvider, setSearchProvider] = useState('')
   const [searchName, setSearchName] = useState('')
   const [searchYear, setSearchYear] = useState('')
   const [tmdbId, setTmdbId] = useState('')
   const [tvdbId, setTvdbId] = useState('')
   const [imdbId, setImdbId] = useState('')
+  const [bangumiId, setBangumiId] = useState('')
   const [subtitleLanguage, setSubtitleLanguage] = useState('chi')
   const [subtitleResults, setSubtitleResults] = useState<RemoteSubtitle[]>([])
   const [subtitleBusy, setSubtitleBusy] = useState(false)
@@ -187,6 +247,7 @@ export default function ItemDetailModal({
     else setItem(null)
     setScrapeMsg('')
     setScrapeError('')
+    setSearchProvider('')
     setSubtitleMessage('')
     setSubtitleError('')
     setSubtitleResults([])
@@ -205,6 +266,7 @@ export default function ItemDetailModal({
     setTmdbId(item.ProviderIds?.Tmdb || '')
     setTvdbId(item.ProviderIds?.Tvdb || '')
     setImdbId(item.ProviderIds?.Imdb || '')
+    setBangumiId(item.ProviderIds?.Bangumi || '')
     resetSearch()
     const seq = searchSeqRef.current
     setRecursiveRefresh(item.Type === 'Series' || item.Type === 'Season')
@@ -219,7 +281,7 @@ export default function ItemDetailModal({
         .catch(() => undefined)
     }
     return () => { cancelled = true }
-  }, [resetSearch, item?.Id, item?.Name, item?.ProductionYear, item?.Type, item?.SeriesId, item?.SeriesName, item?.ProviderIds?.Tmdb, item?.ProviderIds?.Tvdb, item?.ProviderIds?.Imdb])
+  }, [resetSearch, item?.Id, item?.Name, item?.ProductionYear, item?.Type, item?.SeriesId, item?.SeriesName, item?.ProviderIds?.Tmdb, item?.ProviderIds?.Tvdb, item?.ProviderIds?.Imdb, item?.ProviderIds?.Bangumi])
 
   const notifyRefresh = useCallback(() => {
     void loadDetail(false)
@@ -385,11 +447,24 @@ export default function ItemDetailModal({
     try {
       const type = ['Series', 'Season', 'Episode'].includes(item.Type) ? 'Series' : 'Movie'
       const year = searchYear ? parseInt(searchYear) : undefined
-      const results = await api.searchRemote(type, searchName, year, item.Id)
+      const results: RemoteSearchResult[] = await api.searchRemote(
+        type,
+        searchName,
+        year,
+        item.Id,
+        searchProvider || undefined,
+      )
       if (!mounted.current || seq !== searchSeqRef.current) return
       setSearchResults(results)
-      if (results.length === 0) {
-        setScrapeError('未找到匹配结果。请修改搜索词、年份后重试。')
+      const matched = searchProvider
+        ? results.filter(result => matchesSearchProvider(result, searchProvider))
+        : results
+      if (matched.length === 0) {
+        setScrapeError(
+          searchProvider === 'Bangumi'
+            ? '未找到 Bangumi 匹配结果。请确认该媒体库已启用 Bangumi，或修改搜索词、年份后重试。'
+            : '未找到匹配结果。请修改搜索词、年份后重试。',
+        )
       }
     } catch (e) {
       if (!mounted.current || seq !== searchSeqRef.current) return
@@ -414,9 +489,14 @@ export default function ItemDetailModal({
     if (tmdbId.trim()) providerIds['Tmdb'] = tmdbId.trim()
     if (tvdbId.trim()) providerIds['Tvdb'] = tvdbId.trim()
     if (imdbId.trim()) providerIds['Imdb'] = imdbId.trim()
+    if (bangumiId.trim()) providerIds['Bangumi'] = bangumiId.trim()
     if (Object.keys(providerIds).length === 0) return
     await handleApply(providerIds)
   }
+
+  const visibleSearchResults = searchProvider
+    ? searchResults.filter(result => matchesSearchProvider(result, searchProvider))
+    : searchResults
 
   const videoStream = item?.MediaStreams?.find(s => s.Type === 'Video')
   const audioStreams = item?.MediaStreams?.filter(s => s.Type === 'Audio') || []
@@ -575,26 +655,43 @@ export default function ItemDetailModal({
 
                 <TabsContent value="info">
                   <div className="divide-y divide-line text-[13px]">
-                    {[
-                      ['ID', item.Id, true],
-                      ['类型', TYPE_LABELS[item.Type] || item.Type, false],
-                      ['年份', item.ProductionYear || '-', false],
-                      ['评分', item.CommunityRating ? `${item.CommunityRating.toFixed(1)} / 10` : '-', false],
-                      ['分级', item.OfficialRating || '-', false],
-                      ['时长', item.RunTimeTicks ? formatRuntime(item.RunTimeTicks, 'zh') : '-', false],
-                      ['文件大小', formatBytes(item.Size, { zeroAsEmpty: true, empty: '-' }), false],
-                      ['文件路径', item.Path || '-', true],
-                      ['TMDB', item.ProviderIds?.Tmdb || '-', true],
-                      ['IMDB', item.ProviderIds?.Imdb || '-', true],
-                      ['TVDB', item.ProviderIds?.Tvdb || '-', true],
+                    {([
+                      { label: 'ID', value: item.Id, mono: true },
+                      { label: '类型', value: TYPE_LABELS[item.Type] || item.Type },
+                      { label: '年份', value: item.ProductionYear || '-' },
+                      { label: '评分', value: item.CommunityRating ? `${item.CommunityRating.toFixed(1)} / 10` : '-' },
+                      { label: '分级', value: item.OfficialRating || '-' },
+                      { label: '时长', value: item.RunTimeTicks ? formatRuntime(item.RunTimeTicks, 'zh') : '-' },
+                      { label: '文件大小', value: formatBytes(item.Size, { zeroAsEmpty: true, empty: '-' }) },
+                      { label: '文件路径', value: item.Path || '-', mono: true },
+                      { label: 'TMDB', value: item.ProviderIds?.Tmdb || '-', mono: true },
+                      { label: 'IMDB', value: item.ProviderIds?.Imdb || '-', mono: true },
+                      { label: 'TVDB', value: item.ProviderIds?.Tvdb || '-', mono: true },
+                      {
+                        label: 'Bangumi',
+                        value: item.ProviderIds?.Bangumi || '-',
+                        mono: true,
+                        href: bangumiExternalUrl(item.Type, item.ProviderIds?.Bangumi),
+                      },
                       ...(item.Studios && item.Studios.length > 0
-                        ? [['制作公司', item.Studios.map(s => s.Name).join(', '), false]]
+                        ? [{ label: '制作公司', value: item.Studios.map(s => s.Name).join(', ') }]
                         : []),
-                    ].map(([label, value, mono]) => (
-                      <div key={label as string} className="grid grid-cols-[96px_minmax(0,1fr)] gap-3 py-2">
-                        <span className="text-ink-faint">{label as string}</span>
-                        <span className={cn('text-ink break-all', mono && 'font-mono text-xs')}>
-                          {String(value)}
+                    ] as Array<{ label: string; value: string | number; mono?: boolean; href?: string }>).map(row => (
+                      <div key={row.label} className="grid grid-cols-[96px_minmax(0,1fr)] gap-3 py-2">
+                        <span className="text-ink-faint">{row.label}</span>
+                        <span className={cn('text-ink break-all', row.mono && 'font-mono text-xs')}>
+                          {row.href ? (
+                            <a
+                              href={row.href}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="text-accent hover:underline"
+                            >
+                              {String(row.value)}
+                            </a>
+                          ) : (
+                            String(row.value)
+                          )}
                         </span>
                       </div>
                     ))}
@@ -801,7 +898,7 @@ export default function ItemDetailModal({
 
                   <div className="space-y-3 rounded-xl border border-line bg-canvas/40 p-4">
                     <div className="text-xs font-semibold text-ink-muted">指定 Provider ID</div>
-                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+                    <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5">
                       <Field label="TheMovieDb">
                         <Input value={tmdbId} onChange={e => setTmdbId(e.target.value)} placeholder="TMDB ID" />
                       </Field>
@@ -811,11 +908,14 @@ export default function ItemDetailModal({
                       <Field label="IMDb">
                         <Input value={imdbId} onChange={e => setImdbId(e.target.value)} placeholder="tt0000000" />
                       </Field>
+                      <Field label="Bangumi">
+                        <Input value={bangumiId} onChange={e => setBangumiId(e.target.value)} placeholder="Bangumi ID" />
+                      </Field>
                     </div>
                     <Button
                       variant="secondary"
                       size="sm"
-                      disabled={scraping || (!tmdbId.trim() && !tvdbId.trim() && !imdbId.trim())}
+                      disabled={scraping || (!tmdbId.trim() && !tvdbId.trim() && !imdbId.trim() && !bangumiId.trim())}
                       onClick={() => void handleApplyIds()}
                     >
                       <Check className="h-3.5 w-3.5" />
@@ -825,54 +925,87 @@ export default function ItemDetailModal({
 
                   <div className="space-y-3 rounded-xl border border-line bg-canvas/40 p-4">
                     <div className="text-xs font-semibold text-ink-muted">搜索匹配</div>
-                    <div className="flex gap-2">
+                    <div className="flex flex-wrap sm:flex-nowrap gap-2">
+                      <div className="w-28 shrink-0">
+                        <Select
+                          value={searchProvider}
+                          onValueChange={value => {
+                            setSearchProvider(value)
+                            setScrapeError('')
+                          }}
+                          aria-label="元数据源"
+                          options={SEARCH_PROVIDER_OPTIONS}
+                        />
+                      </div>
                       <Input
                         value={searchName}
                         onChange={e => { resetSearch(); setSearchName(e.target.value) }}
                         placeholder="名称"
-                        className="flex-1"
+                        className="min-w-0 flex-1"
                         onKeyDown={e => e.key === 'Enter' && void handleSearch()}
                       />
                       <Input
                         value={searchYear}
                         onChange={e => { resetSearch(); setSearchYear(e.target.value) }}
                         placeholder="年份"
-                        className="w-24"
+                        className="w-24 shrink-0"
                         onKeyDown={e => e.key === 'Enter' && void handleSearch()}
                       />
-                      <Button variant="secondary" disabled={searching} onClick={() => void handleSearch()}>
+                      <Button variant="secondary" disabled={searching} onClick={() => void handleSearch()} className="shrink-0">
                         {searching ? '搜索中...' : '搜索'}
                       </Button>
                     </div>
 
-                    {searchResults.length > 0 && (
+                    {visibleSearchResults.length > 0 && (
                       <div className="max-h-72 space-y-2 overflow-y-auto pt-1">
-                        {searchResults.map((r, i) => (
-                          <div key={i} className="flex items-center gap-3 rounded-lg border border-line bg-surface p-2.5">
-                            <SafeImage
-                              src={r.ImageUrl}
-                              alt={r.Name}
-                              className="h-14 w-9 shrink-0 rounded object-cover"
-                              fallback={<div className="h-14 w-9 shrink-0 rounded bg-subtle" />}
-                            />
-                            <div className="min-w-0 flex-1">
-                              <div className="truncate text-[13px] font-semibold text-ink">{r.Name}</div>
-                              <div className="text-xs text-ink-faint">
-                                {r.ProductionYear && <span>{r.ProductionYear}</span>}
-                                {r.ProviderIds?.Tmdb && <span className="ml-2 font-mono">TMDB:{r.ProviderIds.Tmdb}</span>}
+                        {visibleSearchResults.map((r, i) => {
+                          const providerLabel = resultProviderLabel(r)
+                          return (
+                            <div key={i} className="flex items-center gap-3 rounded-lg border border-line bg-surface p-2.5">
+                              <SafeImage
+                                src={r.ImageUrl}
+                                alt={r.Name}
+                                className="h-14 w-9 shrink-0 rounded object-cover"
+                                fallback={<div className="h-14 w-9 shrink-0 rounded bg-subtle" />}
+                              />
+                              <div className="min-w-0 flex-1">
+                                <div className="flex items-center gap-1.5 min-w-0">
+                                  <div className="truncate text-[13px] font-semibold text-ink">{r.Name}</div>
+                                  {providerLabel && (
+                                    <Badge
+                                      tone={providerLabel === 'Bangumi' ? 'accent' : 'neutral'}
+                                      className="shrink-0"
+                                    >
+                                      {providerLabel}
+                                    </Badge>
+                                  )}
+                                </div>
+                                <div className="mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-ink-faint">
+                                  {r.ProductionYear && <span>{r.ProductionYear}</span>}
+                                  {r.ProviderIds?.Tmdb && <span className="font-mono">TMDB:{r.ProviderIds.Tmdb}</span>}
+                                  {r.ProviderIds?.Tvdb && <span className="font-mono">TVDB:{r.ProviderIds.Tvdb}</span>}
+                                  {r.ProviderIds?.Bangumi && <span className="font-mono">BGM:{r.ProviderIds.Bangumi}</span>}
+                                  {r.ProviderIds?.Imdb && <span className="font-mono">{r.ProviderIds.Imdb}</span>}
+                                </div>
+                                {r.Overview && <div className="mt-0.5 truncate text-xs text-ink-muted">{r.Overview}</div>}
                               </div>
-                              {r.Overview && <div className="mt-0.5 truncate text-xs text-ink-muted">{r.Overview}</div>}
+                              <Button
+                                variant="secondary"
+                                size="sm"
+                                disabled={scraping}
+                                onClick={() => void handleApply(r.ProviderIds, item.Type === 'Episode' || item.Type === 'Season')}
+                              >
+                                应用
+                              </Button>
                             </div>
-                            <Button
-                              variant="secondary"
-                              size="sm"
-                              disabled={scraping}
-                              onClick={() => void handleApply(r.ProviderIds, item.Type === 'Episode' || item.Type === 'Season')}
-                            >
-                              应用
-                            </Button>
-                          </div>
-                        ))}
+                          )
+                        })}
+                      </div>
+                    )}
+
+                    {searchResults.length > 0 && visibleSearchResults.length === 0 && !scrapeError && (
+                      <div className="py-3 text-center text-xs text-ink-faint">
+                        当前来源下无匹配结果，可切换来源或修改搜索词后重试。
                       </div>
                     )}
                   </div>

@@ -21,6 +21,7 @@ pub(super) struct RemoteImageProviderIds {
     pub(super) tmdb_id: Option<String>,
     pub(super) tvdb_id: Option<String>,
     pub(super) fanart_id: Option<String>,
+    pub(super) bangumi_id: Option<String>,
 }
 
 fn non_empty_provider_id(
@@ -45,26 +46,31 @@ pub(super) fn resolve_remote_image_provider_ids(
     let series_tmdb = non_empty_provider_id(item_provider_ids, "TmdbSeries")
         .or_else(|| non_empty_provider_id(series_provider_ids, "Tmdb"));
     let series_tvdb = non_empty_provider_id(series_provider_ids, "Tvdb");
+    let series_bangumi = non_empty_provider_id(series_provider_ids, "Bangumi");
 
     match media_type {
         MediaType::Movie => {
             let tmdb_id = non_empty_provider_id(item_provider_ids, "Tmdb");
             let tvdb_id = non_empty_provider_id(item_provider_ids, "Tvdb");
             let fanart_id = tmdb_id.clone();
+            let bangumi_id = non_empty_provider_id(item_provider_ids, "Bangumi");
             RemoteImageProviderIds {
                 tmdb_id,
                 tvdb_id,
                 fanart_id,
+                bangumi_id,
             }
         }
         MediaType::Series => {
             let tmdb_id = non_empty_provider_id(item_provider_ids, "Tmdb");
             let tvdb_id = non_empty_provider_id(item_provider_ids, "Tvdb");
             let fanart_id = tvdb_id.clone();
+            let bangumi_id = non_empty_provider_id(item_provider_ids, "Bangumi");
             RemoteImageProviderIds {
                 tmdb_id,
                 tvdb_id,
                 fanart_id,
+                bangumi_id,
             }
         }
         MediaType::Season => {
@@ -86,10 +92,20 @@ pub(super) fn resolve_remote_image_provider_ids(
                 Some(season_number) => format!("{series_id}:{season_number}"),
                 None => series_id,
             });
+            let bangumi_id =
+                non_empty_provider_id(item_provider_ids, "Bangumi").or_else(|| {
+                    match (series_bangumi.as_deref(), index_number) {
+                        (Some(series_id), Some(season_number)) => {
+                            Some(format!("{series_id}:{season_number}"))
+                        }
+                        _ => None,
+                    }
+                });
             RemoteImageProviderIds {
                 tmdb_id,
                 tvdb_id,
                 fanart_id,
+                bangumi_id,
             }
         }
         MediaType::Episode => {
@@ -107,10 +123,12 @@ pub(super) fn resolve_remote_image_provider_ids(
                     _ => None,
                 }
             });
+            let bangumi_id = non_empty_provider_id(item_provider_ids, "Bangumi");
             RemoteImageProviderIds {
                 tmdb_id,
                 tvdb_id,
                 fanart_id: series_tvdb,
+                bangumi_id,
             }
         }
         MediaType::Person => RemoteImageProviderIds::default(),
@@ -157,6 +175,7 @@ pub(super) async fn get_remote_images(
     let tmdb_id = resolved_ids.tmdb_id;
     let tvdb_id = resolved_ids.tvdb_id;
     let fanart_id = resolved_ids.fanart_id;
+    let bangumi_id = resolved_ids.bangumi_id;
 
     let lib_opts = item_library_options(&state.db, item_id).await?;
     let providers = metadata_provider_config(&state, &lib_opts).await.providers;
@@ -207,6 +226,19 @@ pub(super) async fn get_remote_images(
                     media_type,
                     "FanArt",
                     "Skipping FanArt remote images because the item has no compatible provider identifier",
+                    item_id,
+                    &mut images,
+                    &mut provider_errors,
+                )
+                .await;
+            }
+            RemoteImageProvider::Bangumi => {
+                fetch_provider_images(
+                    providers.bangumi.as_deref(),
+                    bangumi_id.as_deref(),
+                    media_type,
+                    "Bangumi",
+                    "Skipping Bangumi remote images because the item has no Bangumi identifier",
                     item_id,
                     &mut images,
                     &mut provider_errors,
@@ -374,6 +406,7 @@ pub(super) enum RemoteImageProvider {
     FanArt,
     TheMovieDb,
     TheTvDb,
+    Bangumi,
 }
 
 impl RemoteImageProvider {
@@ -382,6 +415,7 @@ impl RemoteImageProvider {
             Self::FanArt => "FanArt",
             Self::TheMovieDb => "TheMovieDb",
             Self::TheTvDb => "TheTVDB",
+            Self::Bangumi => "Bangumi",
         }
     }
 
@@ -390,6 +424,7 @@ impl RemoteImageProvider {
             Self::FanArt => fetcher_matches(configured_name, "FanArt"),
             Self::TheMovieDb => fetcher_matches(configured_name, "TheMovieDb"),
             Self::TheTvDb => fetcher_matches(configured_name, "TheTvDb"),
+            Self::Bangumi => fetcher_matches(configured_name, "Bangumi"),
         }
     }
 }
@@ -412,6 +447,7 @@ pub(super) fn remote_image_provider_order(
             RemoteImageProvider::FanArt,
             RemoteImageProvider::TheMovieDb,
             RemoteImageProvider::TheTvDb,
+            RemoteImageProvider::Bangumi,
         ]
         .into_iter()
         .find(|provider| provider.matches(fetcher)) else {
@@ -445,10 +481,11 @@ pub(super) fn remote_image_supported_types(
     item_type: &str,
 ) -> Option<&'static [&'static str]> {
     match (provider, item_type) {
-        (RemoteImageProvider::FanArt, "Episode") => None,
+        (RemoteImageProvider::FanArt | RemoteImageProvider::Bangumi, "Episode") => None,
         (RemoteImageProvider::TheMovieDb | RemoteImageProvider::TheTvDb, "Episode") => {
             Some(&["Primary"])
         }
+        (RemoteImageProvider::Bangumi, _) => Some(&["Primary"]),
         (RemoteImageProvider::FanArt, "Season") => {
             Some(&["Backdrop", "Thumb", "Banner", "Primary"])
         }

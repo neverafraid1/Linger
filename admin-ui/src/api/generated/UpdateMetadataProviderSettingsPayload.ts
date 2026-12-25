@@ -3,4 +3,4 @@
 /**
  * Writable provider fields currently posted as part of /System/Configuration.
  */
-export type UpdateMetadataProviderSettingsPayload = { TmdbApiKey?: string, TvdbApiKey?: string, FanartApiKey?: string, OpenSubtitlesApiKey?: string, OpenSubtitlesUsername?: string, OpenSubtitlesPassword?: string, HttpProxy?: string, };
+export type UpdateMetadataProviderSettingsPayload = { TmdbApiKey?: string, TvdbApiKey?: string, FanartApiKey?: string, BangumiAccessToken?: string, OpenSubtitlesApiKey?: string, OpenSubtitlesUsername?: string, OpenSubtitlesPassword?: string, HttpProxy?: string, };

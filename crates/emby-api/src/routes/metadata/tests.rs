@@ -523,3 +523,223 @@ fn combine_metadata_search_errors_preserves_single_error_and_avoids_500() {
     let msg = multi.to_string();
     assert!(msg.contains("TheMovieDb") && msg.contains("TheTvDb"));
 }
+
+#[test]
+fn fetcher_matches_handles_bangumi_aliases() {
+    for alias in [
+        "Bangumi", "bangumi", "BANGUMI", "bgm", "BGM", "bgm.tv", "BGM.TV",
+    ] {
+        assert!(fetcher_matches(alias, "Bangumi"), "alias = {alias}");
+    }
+    assert!(!fetcher_matches("TheMovieDb", "Bangumi"));
+    assert!(!fetcher_matches("Bangumi", "TheMovieDb"));
+}
+
+#[test]
+fn remote_image_provider_order_excludes_bangumi_by_default_and_preserves_explicit_order() {
+    let default_order = remote_image_provider_order(&[], true);
+    assert!(!default_order.contains(&RemoteImageProvider::Bangumi));
+
+    let configured = vec!["Bangumi".into(), "TheMovieDb".into()];
+    let ordered = remote_image_provider_order(&configured, false);
+    assert_eq!(
+        ordered,
+        vec![
+            RemoteImageProvider::Bangumi,
+            RemoteImageProvider::TheMovieDb
+        ]
+    );
+    let names: Vec<_> = ordered.into_iter().map(RemoteImageProvider::name).collect();
+    assert_eq!(names, ["Bangumi", "TheMovieDb"]);
+
+    let aliased = vec!["bgm.tv".into(), "Bangumi".into(), "TheMovieDb".into()];
+    assert_eq!(
+        remote_image_provider_order(&aliased, false),
+        vec![
+            RemoteImageProvider::Bangumi,
+            RemoteImageProvider::TheMovieDb
+        ]
+    );
+}
+
+#[test]
+fn external_id_infos_include_bangumi_for_supported_media_types() {
+    let empty = std::collections::HashMap::new();
+    for (item_type, expected_url) in [
+        ("Movie", "https://bgm.tv/subject/{0}"),
+        ("Series", "https://bgm.tv/subject/{0}"),
+        ("Season", "https://bgm.tv/subject/{0}"),
+        ("Episode", "https://bgm.tv/ep/{0}"),
+    ] {
+        let infos = external_id_infos_for_item(item_type, &empty);
+        let bangumi = infos
+            .iter()
+            .find(|info| info["Key"] == "Bangumi")
+            .unwrap_or_else(|| panic!("{item_type} should expose Bangumi external ID info"));
+        assert_eq!(bangumi["Name"], "Bangumi");
+        assert_eq!(bangumi["Website"], "https://bgm.tv");
+        assert_eq!(bangumi["UrlFormatString"], expected_url);
+        assert_eq!(bangumi["IsSupportedAsIdentifier"], true);
+    }
+
+    for item_type in ["Person", "BoxSet"] {
+        let infos = external_id_infos_for_item(item_type, &empty);
+        assert!(
+            infos.iter().all(|info| info["Key"] != "Bangumi"),
+            "{item_type} should not expose Bangumi external ID info"
+        );
+    }
+}
+
+#[test]
+fn bangumi_remote_image_provider_ids_and_descriptors() {
+    use emby_metadata::provider::MediaType;
+    use std::collections::HashMap;
+
+    let empty = HashMap::new();
+    let movie_ids = HashMap::from([("Bangumi".to_string(), "400602".to_string())]);
+    let movie = resolve_remote_image_provider_ids(MediaType::Movie, &movie_ids, &empty, None, None);
+    assert_eq!(movie.bangumi_id.as_deref(), Some("400602"));
+
+    let series_ids = HashMap::from([("Bangumi".to_string(), "389772".to_string())]);
+    let series =
+        resolve_remote_image_provider_ids(MediaType::Series, &series_ids, &empty, None, None);
+    assert_eq!(series.bangumi_id.as_deref(), Some("389772"));
+
+    // Season without its own Bangumi ID falls back to `{series_bangumi_id}:{season_num}`.
+    let season_fallback =
+        resolve_remote_image_provider_ids(MediaType::Season, &empty, &series_ids, None, Some(2));
+    assert_eq!(season_fallback.bangumi_id.as_deref(), Some("389772:2"));
+
+    let season_direct = resolve_remote_image_provider_ids(
+        MediaType::Season,
+        &HashMap::from([("Bangumi".to_string(), "425998".to_string())]),
+        &series_ids,
+        None,
+        Some(2),
+    );
+    assert_eq!(season_direct.bangumi_id.as_deref(), Some("425998"));
+
+    let providers = [
+        RemoteImageProvider::Bangumi,
+        RemoteImageProvider::TheMovieDb,
+    ];
+    assert_eq!(
+        remote_image_provider_descriptors(&providers, "Series"),
+        vec![
+            json!({ "Name": "Bangumi", "SupportedImages": ["Primary"] }),
+            json!({ "Name": "TheMovieDb", "SupportedImages": ["Primary", "Backdrop", "Logo"] }),
+        ]
+    );
+    assert_eq!(
+        remote_image_provider_descriptors(&providers, "Episode"),
+        vec![json!({ "Name": "TheMovieDb", "SupportedImages": ["Primary"] })]
+    );
+}
+
+#[test]
+fn bangumi_manual_identification_and_scrape_options() {
+    let ids = normalize_manual_identification_provider_ids(&json!({
+        " bangumi ": " 00400602 "
+    }))
+    .unwrap();
+    assert_eq!(json!(ids), json!({ "Bangumi": "400602" }));
+    assert!(manual_ids_for_target(ids.clone(), false).is_ok());
+    assert!(manual_ids_for_target(ids.clone(), true).is_err());
+
+    for bad in [
+        json!({ "Bangumi": "0" }),
+        json!({ "Bangumi": "-1" }),
+        json!({ "Bangumi": "abc" }),
+        json!({ "Bangumi": "400602:1" }),
+    ] {
+        assert!(matches!(
+            normalize_manual_identification_provider_ids(&bad),
+            Err(AppError::ValidationError(_))
+        ));
+    }
+
+    assert_eq!(
+        series_search_ids_for_child_fields("Season", None, Some(2), &ids).unwrap(),
+        json!({ "Bangumi": "400602:2" })
+    );
+    assert_eq!(
+        series_search_ids_for_child_fields("Episode", Some(1), Some(3), &ids).unwrap(),
+        json!({ "Bangumi": "400602:1:3" })
+    );
+
+    assert!(is_bangumi_search_result(&json!({}), &ids));
+    assert!(is_bangumi_search_result(
+        &json!({ "SearchProviderName": "bgm.tv" }),
+        &ManualProviderIds::new()
+    ));
+
+    let lib_opts = json!({
+        "TypeOptions": [{
+            "Type": "Series",
+            "MetadataFetchers": ["TheMovieDb"],
+            "MetadataFetcherOrder": ["TheMovieDb"],
+            "ImageFetchers": ["TheMovieDb"],
+            "ImageFetcherOrder": ["TheMovieDb"]
+        }]
+    });
+    let mut series_opts = scrape_options_from_library_options(&lib_opts, "Series");
+    include_bangumi_in_scrape_options(&mut series_opts, "Series");
+    assert_eq!(
+        series_opts.metadata_fetcher_order,
+        ["Bangumi", "TheMovieDb"]
+    );
+    assert_eq!(series_opts.image_fetcher_order, ["Bangumi", "TheMovieDb"]);
+
+    let mut episode_opts = scrape_options_from_library_options(&lib_opts, "Episode");
+    include_bangumi_in_scrape_options(&mut episode_opts, "Episode");
+    assert_eq!(
+        episode_opts.metadata_fetcher_order,
+        ["Bangumi", "TheMovieDb"]
+    );
+    assert_eq!(episode_opts.image_fetcher_order, ["TheMovieDb"]);
+}
+
+#[test]
+fn remote_search_source_selection_scopes_bangumi_and_allows_explicit_filter() {
+    use emby_metadata::provider::MediaType;
+
+    let sources = ["TheMovieDb", "TheTvDb", "Bangumi"];
+    let tmdb_only = vec!["TheMovieDb".into()];
+    let pick = |order: &[String], media_type: MediaType, filter: Option<&str>| -> Vec<&str> {
+        select_remote_search_indices(&sources, order, media_type, filter)
+            .into_iter()
+            .map(|idx| sources[idx])
+            .collect()
+    };
+
+    // Unfiltered search stays strictly scoped to library metadata fetchers.
+    assert_eq!(pick(&tmdb_only, MediaType::Series, None), ["TheMovieDb"]);
+    assert_eq!(pick(&tmdb_only, MediaType::Movie, None), ["TheMovieDb"]);
+
+    // Explicit Bangumi filter works even when the library has not checked Bangumi.
+    assert_eq!(
+        pick(&tmdb_only, MediaType::Series, Some("Bangumi")),
+        ["Bangumi"]
+    );
+    assert_eq!(
+        pick(&tmdb_only, MediaType::Movie, Some("bgm.tv")),
+        ["Bangumi"]
+    );
+    assert_eq!(
+        pick(&tmdb_only, MediaType::Season, Some("bgm")),
+        ["Bangumi"]
+    );
+    assert!(pick(&tmdb_only, MediaType::Person, Some("Bangumi")).is_empty());
+
+    // Configured library order including Bangumi is preserved without duplicates.
+    let mixed = vec!["Bangumi".into(), "TheMovieDb".into(), "TheTVDB".into()];
+    assert_eq!(
+        pick(&mixed, MediaType::Series, None),
+        ["Bangumi", "TheMovieDb", "TheTvDb"]
+    );
+    assert_eq!(
+        pick(&mixed, MediaType::Series, Some("Bangumi")),
+        ["Bangumi"]
+    );
+}

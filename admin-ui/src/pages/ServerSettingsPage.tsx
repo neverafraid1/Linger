@@ -69,7 +69,13 @@ type SettingsDraft = Partial<Pick<ServerConfiguration,
   | 'OpenSubtitlesUsername' | 'HttpProxy'
 >>
 
-type CredentialKey = 'TmdbApiKey' | 'TvdbApiKey' | 'FanartApiKey' | 'OpenSubtitlesApiKey' | 'OpenSubtitlesPassword'
+type CredentialKey =
+  | 'TmdbApiKey'
+  | 'TvdbApiKey'
+  | 'FanartApiKey'
+  | 'BangumiAccessToken'
+  | 'OpenSubtitlesApiKey'
+  | 'OpenSubtitlesPassword'
 type CredentialDraft = Partial<Record<CredentialKey, string>>
 
 function removeSavedFields<T extends object>(current: T, submitted: T): T {
@@ -133,6 +139,7 @@ function CredentialField({
   configured,
   value,
   placeholder,
+  hint,
   autoComplete = 'off',
   disabled,
   onChange,
@@ -142,6 +149,7 @@ function CredentialField({
   configured?: boolean
   value: string
   placeholder: string
+  hint?: string
   autoComplete?: string
   disabled?: boolean
   onChange: (value: string) => void
@@ -169,6 +177,7 @@ function CredentialField({
         placeholder={configured ? '输入新值以替换' : placeholder}
         autoComplete={autoComplete}
       />
+      {hint && <p className="text-xs leading-snug text-ink-faint">{hint}</p>}
     </div>
   )
 }
@@ -759,6 +768,13 @@ export default function ServerSettingsPage() {
                       {...credentialProps('FanartApiKey', 'fanart.tv')}
                     />
                   </div>
+
+                  <CredentialField
+                    label="Bangumi Access Token（可选）"
+                    placeholder="留空也可刮削公开动漫，填写可提升限额"
+                    hint="Bangumi（bgm.tv）无需填写 Token 即可刮削公开动漫；如需启用，可在「媒体库 → 设置」中按媒体库勾选 Bangumi。"
+                    {...credentialProps('BangumiAccessToken', 'Bangumi')}
+                  />
                 </div>
               </SectionCard>
 

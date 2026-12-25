@@ -226,7 +226,7 @@ export const IMAGE_TYPE_LABELS: Record<string, string> = {
   Art: '艺术图',
 }
 
-// 可用的元数据提供者（按内容类型）
+// 默认启用的元数据提供者（按内容类型）
 export const METADATA_FETCHERS: Record<string, Record<string, string[]>> = {
   movies: {
     Movie: ['TheMovieDb', 'TheTVDB'],
@@ -237,6 +237,17 @@ export const METADATA_FETCHERS: Record<string, Record<string, string[]>> = {
     Episode: ['TheMovieDb', 'TheTVDB'],
   },
 }
+
+// 全部可选的元数据提供者（含默认关闭的提供方）
+export const AVAILABLE_METADATA_FETCHERS: Record<string, Record<string, string[]>> = Object.fromEntries(
+  Object.entries(METADATA_FETCHERS).map(([collection, types]) => [
+    collection,
+    Object.fromEntries(Object.entries(types).map(([type, providers]) => [
+      type,
+      [...providers, 'Bangumi'],
+    ])),
+  ]),
+)
 
 export const DEFAULT_IMAGE_FETCHERS: Record<string, Record<string, string[]>> = {
   movies: {
@@ -254,7 +265,7 @@ export const AVAILABLE_IMAGE_FETCHERS: Record<string, Record<string, string[]>> 
     collection,
     Object.fromEntries(Object.entries(types).map(([type, providers]) => [
       type,
-      [...providers, 'Posterizarr'],
+      type === 'Episode' ? [...providers, 'Posterizarr'] : [...providers, 'Bangumi', 'Posterizarr'],
     ])),
   ]),
 )

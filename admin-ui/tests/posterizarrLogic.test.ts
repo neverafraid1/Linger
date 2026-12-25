@@ -23,11 +23,15 @@ test('draft key is scoped and saves use the original origin', () => {
   }
 })
 
-test('Posterizarr is available but unchecked for every video type', () => {
+test('Posterizarr and Bangumi are available but unchecked by default', () => {
   for (const [lib, types] of Object.entries(DEFAULT_IMAGE_FETCHERS)) {
     for (const [kind, defaults] of Object.entries(types)) {
       assert.equal(defaults.includes('Posterizarr'), false)
-      assert.deepEqual(AVAILABLE_IMAGE_FETCHERS[lib][kind], [...defaults, 'Posterizarr'])
+      assert.equal(defaults.includes('Bangumi'), false)
+      const expected = kind === 'Episode'
+        ? [...defaults, 'Posterizarr']
+        : [...defaults, 'Bangumi', 'Posterizarr']
+      assert.deepEqual(AVAILABLE_IMAGE_FETCHERS[lib][kind], expected)
     }
   }
 })

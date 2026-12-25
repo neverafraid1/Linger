@@ -39,6 +39,7 @@ const LOG_BROADCAST_CAPACITY: usize = 512;
 pub const TMDB_MIN_INTERVAL: Duration = Duration::from_millis(100);
 pub const TVDB_MIN_INTERVAL: Duration = Duration::from_millis(200);
 pub const FANART_MIN_INTERVAL: Duration = Duration::from_millis(200);
+pub const BANGUMI_MIN_INTERVAL: Duration = Duration::from_millis(350);
 
 struct LocalItemDetailCacheEntry {
     value: LocalItemDetailCacheValue,
@@ -330,6 +331,7 @@ pub struct RuntimeConfig {
     pub tmdb_api_key: Option<String>,
     pub tvdb_api_key: Option<String>,
     pub fanart_api_key: Option<String>,
+    pub bangumi_access_token: Option<String>,
     pub opensubtitles_api_key: Option<String>,
     pub opensubtitles_username: Option<String>,
     pub opensubtitles_password: Option<String>,
@@ -379,6 +381,7 @@ impl Default for RuntimeConfig {
             tmdb_api_key: None,
             tvdb_api_key: None,
             fanart_api_key: None,
+            bangumi_access_token: None,
             opensubtitles_api_key: None,
             opensubtitles_username: None,
             opensubtitles_password: None,
@@ -597,6 +600,7 @@ pub struct AppState {
     pub tmdb_rate_limiter: Arc<ProviderRateLimiter>,
     pub tvdb_rate_limiter: Arc<ProviderRateLimiter>,
     pub fanart_rate_limiter: Arc<ProviderRateLimiter>,
+    pub bangumi_rate_limiter: Arc<ProviderRateLimiter>,
     /// Only one whole-library marker analysis may run at a time. Individual
     /// FFmpeg work is additionally bounded by `io_semaphore`.
     pub intro_detection_semaphore: Arc<Semaphore>,
@@ -712,6 +716,7 @@ impl AppState {
             tmdb_rate_limiter: Arc::new(ProviderRateLimiter::new(5, TMDB_MIN_INTERVAL)),
             tvdb_rate_limiter: Arc::new(ProviderRateLimiter::new(3, TVDB_MIN_INTERVAL)),
             fanart_rate_limiter: Arc::new(ProviderRateLimiter::new(3, FANART_MIN_INTERVAL)),
+            bangumi_rate_limiter: Arc::new(ProviderRateLimiter::new(2, BANGUMI_MIN_INTERVAL)),
             intro_detection_semaphore: Arc::new(Semaphore::new(1)),
             video_preview_semaphore: Arc::new(Semaphore::new(1)),
             tvdb_token: Arc::new(RwLock::new(None)),

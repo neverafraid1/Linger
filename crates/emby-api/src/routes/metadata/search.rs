@@ -143,20 +143,13 @@ pub(super) async fn search_remote(
     let mut successful_provider_requests = 0usize;
     let mut provider_errors: Vec<(&str, AppError)> = Vec::new();
     let sources = provider_cfg.providers.scrape_sources();
-    for fetcher in &scrape_opts.metadata_fetcher_order {
-        if let Some(filter) = search_provider_filter
-            && !fetcher_matches(fetcher, filter)
-            && !fetcher.eq_ignore_ascii_case(filter)
-        {
-            continue;
-        }
-        let Some(source) = sources.iter().find(|source| {
-            (source.name == "TheMovieDb"
-                || source.name == "TheTvDb" && media_type == MediaType::Series)
-                && fetcher_matches(fetcher, source.name)
-        }) else {
-            continue;
-        };
+    let selected_sources = select_remote_search_sources(
+        &sources,
+        &scrape_opts.metadata_fetcher_order,
+        media_type,
+        search_provider_filter,
+    );
+    for source in selected_sources {
         match search_provider_results(source.provider, &query, item_type).await {
             Ok(results) => {
                 successful_provider_requests += 1;
@@ -171,6 +164,71 @@ pub(super) async fn search_remote(
     }
 
     Ok(Json(json!(items)))
+}
+
+fn is_searchable_source(source_name: &str, media_type: MediaType) -> bool {
+    source_name == "TheMovieDb"
+        || (source_name == "TheTvDb" && media_type == MediaType::Series)
+        || (source_name == "Bangumi"
+            && matches!(
+                media_type,
+                MediaType::Movie | MediaType::Series | MediaType::Season
+            ))
+}
+
+pub(super) fn select_remote_search_indices(
+    source_names: &[&str],
+    fetcher_order: &[String],
+    media_type: MediaType,
+    search_provider_filter: Option<&str>,
+) -> Vec<usize> {
+    let mut selected = Vec::new();
+    for fetcher in fetcher_order {
+        let Some((idx, source_name)) =
+            source_names.iter().copied().enumerate().find(|&(_, name)| {
+                is_searchable_source(name, media_type) && fetcher_matches(fetcher, name)
+            })
+        else {
+            continue;
+        };
+        if let Some(filter) = search_provider_filter
+            && !fetcher_matches(filter, source_name)
+            && !fetcher.eq_ignore_ascii_case(filter)
+        {
+            continue;
+        }
+        if !selected.contains(&idx) {
+            selected.push(idx);
+        }
+    }
+
+    // Allow admins to explicitly choose Bangumi in manual identification even
+    // when the item's library has not enabled Bangumi in its fetcher list.
+    if selected.is_empty()
+        && let Some(filter) = search_provider_filter
+        && fetcher_matches(filter, "Bangumi")
+        && let Some(idx) = source_names
+            .iter()
+            .copied()
+            .position(|name| name == "Bangumi" && is_searchable_source(name, media_type))
+    {
+        selected.push(idx);
+    }
+
+    selected
+}
+
+fn select_remote_search_sources<'a, 'b>(
+    sources: &'a [emby_metadata::scraper::ScrapeSource<'b>],
+    fetcher_order: &[String],
+    media_type: MediaType,
+    search_provider_filter: Option<&str>,
+) -> Vec<&'a emby_metadata::scraper::ScrapeSource<'b>> {
+    let names: Vec<&str> = sources.iter().map(|source| source.name).collect();
+    select_remote_search_indices(&names, fetcher_order, media_type, search_provider_filter)
+        .into_iter()
+        .filter_map(|idx| sources.get(idx))
+        .collect()
 }
 
 pub(super) fn combine_metadata_search_errors(mut errors: Vec<(&str, AppError)>) -> AppError {
@@ -267,6 +325,11 @@ pub(super) fn fetcher_matches(configured_name: &str, provider_name: &str) -> boo
                 configured_name.to_ascii_lowercase().as_str(),
                 "fanart" | "fanart.tv" | "fanarttv"
             )
+        || provider_name == "Bangumi"
+            && matches!(
+                configured_name.to_ascii_lowercase().as_str(),
+                "bangumi" | "bgm" | "bgm.tv"
+            )
 }
 
 pub(super) fn configured_source_priority(
@@ -321,6 +384,7 @@ pub(super) fn normalize_manual_identification_provider_ids(
             "Tmdb",
             "Tvdb",
             "Imdb",
+            "Bangumi",
             "TmdbCollection",
             "TmdbSeries",
             "TvdbSeries",
@@ -332,7 +396,10 @@ pub(super) fn normalize_manual_identification_provider_ids(
             continue;
         };
         let id = normalize_manual_id(provider, id)?;
-        if !matches!(provider, "Tmdb" | "Tvdb" | "Imdb" | "TmdbCollection") {
+        if !matches!(
+            provider,
+            "Tmdb" | "Tvdb" | "Imdb" | "Bangumi" | "TmdbCollection"
+        ) {
             continue;
         }
         if normalized.insert(provider, id).is_some() {
@@ -358,7 +425,7 @@ pub(super) fn manual_ids_for_target(
     let collection_id = ids.remove("TmdbCollection");
     if !collection {
         return (!ids.is_empty()).then_some(ids).ok_or_else(|| {
-            AppError::ValidationError("A Tmdb, Tvdb or Imdb item ID is required".into())
+            AppError::ValidationError("A Tmdb, Tvdb, Imdb or Bangumi item ID is required".into())
         });
     }
     match (ids.get("Tmdb"), collection_id) {
@@ -429,6 +496,7 @@ pub(super) async fn apply_search_result(
     if row.is_locked() {
         return Ok(StatusCode::NO_CONTENT);
     }
+    let selected_is_bangumi = is_bangumi_search_result(&body, &provider_ids);
     let provider_ids = if body
         .get("SearchResultType")
         .or_else(|| body.get("searchResultType"))
@@ -477,6 +545,9 @@ pub(super) async fn apply_search_result(
         .clone_from(&provider_cfg.library_name);
     scrape_opts.replace_metadata = true;
     scrape_opts.replace_images = q.replace_all_images.unwrap_or(false);
+    if selected_is_bangumi {
+        include_bangumi_in_scrape_options(&mut scrape_opts, &item_type);
+    }
 
     tokio::spawn(async move {
         let _refresh_claim = refresh_claim;
@@ -529,6 +600,9 @@ pub(super) async fn apply_search_result(
                     child_opts.read_local_metadata = false;
                     child_opts.replace_metadata = true;
                     child_opts.replace_images = scrape_opts.replace_images;
+                    if selected_is_bangumi {
+                        include_bangumi_in_scrape_options(&mut child_opts, &child.r#type);
+                    }
                     let child_sources = provider_cfg.sources(&child_opts);
                     let request = ScrapeRequest {
                         item_id: child.id,
@@ -613,12 +687,47 @@ pub(super) fn series_search_ids_for_child_fields(
     if let Some(id) = provider_ids.get("Tvdb") {
         child_ids.insert("Tvdb".into(), json!(format!("{id}{suffix}")));
     }
+    if let Some(id) = provider_ids.get("Bangumi") {
+        child_ids.insert("Bangumi".into(), json!(format!("{id}{suffix}")));
+    }
     if child_ids.is_empty() {
         return Err(AppError::ValidationError(
-            "A Tmdb or Tvdb series ID is required for a season or episode".into(),
+            "A Tmdb, Tvdb or Bangumi series ID is required for a season or episode".into(),
         ));
     }
     Ok(Value::Object(child_ids))
+}
+
+pub(super) fn is_bangumi_search_result(body: &Value, provider_ids: &ManualProviderIds) -> bool {
+    provider_ids.contains_key("Bangumi")
+        || body
+            .get("SearchProviderName")
+            .or_else(|| body.get("searchProviderName"))
+            .and_then(Value::as_str)
+            .is_some_and(|name| fetcher_matches(name, "Bangumi"))
+}
+
+pub(super) fn include_bangumi_in_scrape_options(
+    opts: &mut emby_metadata::scraper::ScrapeOptions,
+    item_type: &str,
+) {
+    if !opts
+        .metadata_fetcher_order
+        .iter()
+        .any(|name| fetcher_matches(name, "Bangumi"))
+    {
+        opts.metadata_fetcher_order.insert(0, "Bangumi".to_string());
+        opts.metadata_fetchers_configured = true;
+    }
+    if !item_type.eq_ignore_ascii_case("Episode")
+        && !opts
+            .image_fetcher_order
+            .iter()
+            .any(|name| fetcher_matches(name, "Bangumi"))
+    {
+        opts.image_fetcher_order.insert(0, "Bangumi".to_string());
+        opts.image_fetchers_configured = true;
+    }
 }
 
 #[derive(Deserialize, Default)]

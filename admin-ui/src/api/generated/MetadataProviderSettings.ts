@@ -3,4 +3,4 @@
 /**
  * GET /Linlang/MetadataProviders always includes every key. Unset secrets are null.
  */
-export type MetadataProviderSettings = { TmdbApiKey: string | null, TmdbApiKeyConfigured: boolean, TvdbApiKey: string | null, TvdbApiKeyConfigured: boolean, FanartApiKey: string | null, FanartApiKeyConfigured: boolean, OpenSubtitlesApiKey: string | null, OpenSubtitlesApiKeyConfigured: boolean, OpenSubtitlesUsername: string, OpenSubtitlesUsernameConfigured: boolean, OpenSubtitlesPassword: string | null, OpenSubtitlesPasswordConfigured: boolean, HttpProxy: string, };
+export type MetadataProviderSettings = { TmdbApiKey: string | null, TmdbApiKeyConfigured: boolean, TvdbApiKey: string | null, TvdbApiKeyConfigured: boolean, FanartApiKey: string | null, FanartApiKeyConfigured: boolean, BangumiAccessToken: string | null, BangumiAccessTokenConfigured: boolean, OpenSubtitlesApiKey: string | null, OpenSubtitlesApiKeyConfigured: boolean, OpenSubtitlesUsername: string, OpenSubtitlesUsernameConfigured: boolean, OpenSubtitlesPassword: string | null, OpenSubtitlesPasswordConfigured: boolean, HttpProxy: string, };
