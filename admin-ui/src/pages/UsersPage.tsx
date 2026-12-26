@@ -6,13 +6,13 @@ import {
   api,
   type Device,
   imageUrl,
-  type Library,
   type ParentalRatingOption,
   type User,
   type UserConfiguration,
   type UserPolicy,
 } from '../api'
 import { pageAfterRemoval } from '../lib/pagination'
+import { useLibraries } from '../lib/useLibraries'
 import SafeImage from '../components/SafeImage'
 import LibraryDisplayPreferencesEditor from '../components/LibraryDisplayPreferencesEditor'
 import {
@@ -91,7 +91,7 @@ function EditUserModal({
   const [configuration, setConfiguration] = useState<Partial<UserConfiguration>>(user.Configuration || {})
   const savedPolicy = useRef(policy)
   const savedConfiguration = useRef(configuration)
-  const [libraries, setLibraries] = useState<Library[]>([])
+  const { items: libraries, error: libraryError, load: reloadLibraries, refreshed: librariesReady } = useLibraries()
   const [devices, setDevices] = useState<Device[]>([])
   const [parentalRatings, setParentalRatings] = useState<ParentalRatingOption[]>([])
   const [globalSubtitleMode, setGlobalSubtitleMode] = useState<string | null>(null)
@@ -106,16 +106,13 @@ function EditUserModal({
   useEffect(() => {
     let disposed = false
     void Promise.allSettled([
-      api.getLibraries(),
       api.getDevices({ limit: 300 }),
       api.getParentalRatings(),
       api.getServerConfiguration(),
     ]).then(
-      ([librariesResult, devicesResult, ratingsResult, serverConfigResult]) => {
+      ([devicesResult, ratingsResult, serverConfigResult]) => {
         if (disposed) return
         const failures: string[] = []
-        if (librariesResult.status === 'fulfilled') setLibraries(librariesResult.value.Items)
-        else failures.push('媒体库')
         if (devicesResult.status === 'fulfilled') setDevices(devicesResult.value.Items)
         else failures.push('设备')
         if (ratingsResult.status === 'fulfilled') setParentalRatings(ratingsResult.value)
@@ -410,6 +407,11 @@ function EditUserModal({
 
           <div ref={tabBodyRef} inert={saving} className="flex-1 overflow-y-auto px-6 py-5">
             {err && <AlertBanner tone="error">{err}</AlertBanner>}
+            {libraryError && (
+              <AlertBanner tone="error" action={<Button type="button" size="sm" onClick={() => void reloadLibraries()}>重试</Button>}>
+                {libraryError}
+              </AlertBanner>
+            )}
 
             <TabsContent value="access">
               <form onSubmit={handleSaveProfile} className="space-y-4">
@@ -452,6 +454,7 @@ function EditUserModal({
                           <input
                             type="checkbox"
                             className="h-4 w-4 accent-sky-500"
+                            disabled={!librariesReady}
                             checked={canAccessLibrary(library.Guid || library.Id)}
                             onChange={e => updateLibraryAccess(library.Guid || library.Id, e.target.checked)}
                           />
@@ -827,7 +830,6 @@ export default function UsersPage() {
   const { items: users, total, page, loading, hasLoaded, error, load } = useCachedPage({
     cacheKey: USERS_CACHE_KEY,
     fetchPage: api.getUsers,
-    fallbackItems: false,
   })
   const editorGeneration = useRef(0)
   const [editor, setEditor] = useState<{ generation: number; user?: User } | null>(null)

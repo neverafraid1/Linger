@@ -18,7 +18,7 @@ use tracing::{debug, info, warn};
 
 use super::{LibraryScan, ScanChanges, scan_is_cancelled};
 use crate::media_parser::media_info_requires_background_probe;
-use crate::metadata_queue::{MetadataWork, QueuedMetadataItem};
+use crate::metadata_queue::{MetadataPlan, MetadataWork, ProbePlan, QueuedMetadataItem};
 use crate::mount_guard::library_option_bool;
 use crate::{intro_detection, video_previews};
 
@@ -78,15 +78,23 @@ async fn run_media_phase<O: MediaPhaseOps>(
     let mut processing_tasks = JoinSet::new();
     let mut pending_batch: Vec<QueuedMetadataItem> = Vec::with_capacity(POST_SCAN_LOAD_CHUNK);
     let mut spool_lines = spool.map(|file| BufReader::new(file).lines());
-    let mut media_iter = media_items.iter();
+    // Filter before cloning and loading rows. A probe-only rescan must
+    // never schedule a provider call or a durable scrape retry.
+    let scheduled = |item: &QueuedMetadataItem| match phase {
+        MediaPhase::Metadata => item.metadata != MetadataPlan::Skip,
+        MediaPhase::Probe => item.probe != ProbePlan::Skip,
+    };
+    let mut media_iter = media_items.iter().filter(|item| scheduled(item));
     let mut source_exhausted = false;
 
     while !source_exhausted && !media_phase_cancelled(cancel_rx) {
-        while pending_batch.len() < POST_SCAN_LOAD_CHUNK {
+        while pending_batch.len() < POST_SCAN_LOAD_CHUNK && !media_phase_cancelled(cancel_rx) {
             if let Some(lines) = spool_lines.as_mut() {
                 if let Some(line) = lines.next_line().await? {
                     let queued: QueuedMetadataItem = serde_json::from_str(&line)?;
-                    pending_batch.push(queued);
+                    if scheduled(&queued) {
+                        pending_batch.push(queued);
+                    }
                     continue;
                 }
                 spool_lines = None;
@@ -512,10 +520,11 @@ impl PostScan {
         let Some(path) = stored_row.play_path().filter(|_| stored_row.is_playable()) else {
             return;
         };
-        let has_sidecar_candidate = !queued.force_live_probe
-            && enhancements.prefer_strm_mediainfo_sidecar
+        let prefer_sidecar =
+            queued.probe == ProbePlan::Resolve && enhancements.prefer_strm_mediainfo_sidecar;
+        let has_sidecar_candidate = prefer_sidecar
             && (queued.mediainfo_sidecar_path.is_some() || central_mediainfo_dir_exists);
-        let needs_media_info = queued.force_live_probe
+        let needs_media_info = queued.probe == ProbePlan::Live
             || media_info_requires_background_probe(
                 &stored_row.media_streams,
                 stored_row.strm_target(),
@@ -542,8 +551,7 @@ impl PostScan {
                 source: &source,
                 media_path: stored_row.path.as_deref().map(Path::new),
                 data_dir: &state.config.data_dir,
-                prefer_sidecar: !queued.force_live_probe
-                    && enhancements.prefer_strm_mediainfo_sidecar,
+                prefer_sidecar,
                 persist_mode: enhancements.persist_media_info_mode,
                 allow_live_probe: self.scan.extract_media_info,
                 allow_remote_strm_probe: enhancements.extract_remote_strm_media_info,
@@ -607,7 +615,7 @@ impl PostScan {
         scrape_opts.defer_collection_sync =
             defer_movie_collection_sync && item_type.eq_ignore_ascii_case("Movie");
         scrape_opts.replace_local_image_paths = queued.replace_local_image_paths.clone();
-        let has_effective_remote = !queued.local_sidecar_only
+        let has_effective_remote = queued.metadata == MetadataPlan::Scrape
             && self
                 .scan
                 .provider_bundle
@@ -625,7 +633,7 @@ impl PostScan {
             .media_path
             .as_deref()
             .or_else(|| stored_row.path.as_deref().map(Path::new));
-        let scrape_mode = if queued.local_sidecar_only {
+        let scrape_mode = if queued.metadata == MetadataPlan::LocalSidecars {
             scrape_opts.local_sidecar_only = true;
             scrape_opts.reuse_existing_canonical = false;
             scrape_opts.save_local_metadata = false;
@@ -965,6 +973,34 @@ mod tests {
             is_new,
             ..Default::default()
         }
+    }
+
+    #[tokio::test]
+    async fn probe_and_sidecar_work_do_not_schedule_provider_scrapes() -> anyhow::Result<()> {
+        let mut probe = queued_episode(1, false);
+        probe.metadata = MetadataPlan::Skip;
+        let mut local = queued_episode(2, false);
+        local.metadata = MetadataPlan::LocalSidecars;
+        local.nfo_path = Some("episode.nfo".into());
+        local.probe = ProbePlan::Skip;
+        assert!(!probe.needs_durable_scrape(true));
+        assert!(!local.needs_durable_scrape(true));
+        let ops = Arc::new(MockPostScan::new(true, &[(1, 100), (2, 200)], &[]));
+        run_two_phase_media(
+            &ops,
+            &[probe, local],
+            None,
+            MediaPipelineConfig {
+                refresh_metadata: true,
+                metadata_scrape_concurrency: 2,
+                media_info_concurrency: 1,
+            },
+            None,
+        )
+        .await?;
+        assert_eq!(*ops.scraped_ids.lock().unwrap(), [2]);
+        assert_eq!(*ops.probed_ids.lock().unwrap(), [1]);
+        Ok(())
     }
 
     #[tokio::test]

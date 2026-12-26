@@ -179,10 +179,7 @@ pub async fn detect_intro_markers_scoped(
             else {
                 continue;
             };
-            if !allow_remote_strm
-                && emby_media::strm::MediaSource::from_resolved_strm_target(stream_url.clone())
-                    .is_remote()
-            {
+            if !allow_remote_strm && emby_media::strm::is_remote_target(&stream_url) {
                 continue;
             }
             let Some(duration_ms) = episode
@@ -353,10 +350,8 @@ struct LinlangMediaRunner {
 }
 
 fn ffmpeg_args_have_remote_input(args: &[String]) -> bool {
-    args.windows(2).any(|pair| {
-        pair[0] == "-i"
-            && emby_media::strm::MediaSource::from_resolved_strm_target(pair[1].clone()).is_remote()
-    })
+    args.windows(2)
+        .any(|pair| pair[0] == "-i" && emby_media::strm::is_remote_target(&pair[1]))
 }
 
 #[async_trait]

@@ -67,7 +67,7 @@ pub(super) async fn item_tree_ids(
 }
 
 pub(super) fn is_remote_item_path(path: &str) -> bool {
-    path.trim_start().contains("://")
+    emby_media::strm::is_remote_target(path)
 }
 
 pub(super) async fn path_is_within_library(

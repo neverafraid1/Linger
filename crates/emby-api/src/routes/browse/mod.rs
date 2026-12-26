@@ -224,6 +224,10 @@ async fn get_video_additional_parts(
     };
     access.apply_to_item_query(&mut query);
     query.library_ids = None;
+    query.lite_projection = crate::routes::items::can_use_lite_projection_for(
+        ItemProjection::Browse,
+        q.fields.as_deref(),
+    );
     let result = emby_db::repo::items::query_items(&state.db, &query).await?;
     let mut part_rows = result
         .items

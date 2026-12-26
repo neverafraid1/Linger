@@ -28,7 +28,7 @@ use emby_core::{
         MAX_PASSWORD_VERIFICATION_CONCURRENCY, MIN_DATABASE_MAX_CONNECTIONS,
         MIN_ITEM_DETAIL_CACHE_LIMIT, database_max_connections_env_override,
         default_image_render_concurrency, default_item_dto_concurrency,
-        default_password_verification_concurrency,
+        default_password_verification_concurrency, resolved_hardware_acceleration_setting,
     },
     error::{AppError, AppResult},
     linlang_version,
@@ -259,15 +259,6 @@ fn configured_secret(
     key: &str,
 ) -> Option<String> {
     non_empty_config_value(settings.get(key).cloned())
-}
-
-use emby_media::hardware::resolved_hardware_acceleration_setting;
-
-async fn apply_hardware_acceleration(state: &ApiState, preference: &str) {
-    state
-        .transcode_manager
-        .refresh_hardware_acceleration(preference)
-        .await;
 }
 
 fn masked_secret(secret: &Option<String>) -> Option<&'static str> {

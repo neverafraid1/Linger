@@ -48,9 +48,6 @@ pub(super) async fn source_allows_embedded_subtitle_extraction(
     else {
         return true;
     };
-    if path.contains("://") {
-        return false;
-    }
     !is_managed_subtitle_path(state, library_id, path).await
 }
 
@@ -105,48 +102,37 @@ pub(super) fn configure_media_source_for_playback(
     source.supports_direct_play &= ctx.allow_direct_play && !exceeds_max_bitrate;
     source.supports_direct_stream &= ctx.allow_direct_stream && !exceeds_max_bitrate;
 
-    if source.supports_direct_stream && source.direct_stream_url.is_none() {
-        source.direct_stream_url = Some(build_direct_stream_url(
+    source.video_type = None;
+    source.add_api_key_to_direct_stream_url = Some(false);
+    source.read_at_native_framerate = false;
+    source.direct_stream_url = source.supports_direct_stream.then(|| {
+        build_direct_stream_url(
             &source_item_id,
             direct_stream_container(source),
             ctx.device_id,
             &source_id,
             ctx.play_session_id,
             ctx.token,
-        ));
-    } else if !source.supports_direct_stream {
-        source.direct_stream_url = None;
-    }
-    if source.supports_transcoding {
-        if source.transcoding_url.is_none() {
-            let transcode_subtitle_index = ctx
-                .query
+        )
+    });
+    source.transcoding_url = source.supports_transcoding.then(|| {
+        build_transcoding_url(
+            &source_item_id,
+            ctx.device_id,
+            &source_id,
+            ctx.play_session_id,
+            ctx.token,
+            ctx.query,
+            source.default_audio_stream_index,
+            ctx.query
                 .subtitle_stream_index
-                .and(source.default_subtitle_stream_index);
-            source.transcoding_url = Some(build_transcoding_url(
-                &source_item_id,
-                ctx.device_id,
-                &source_id,
-                ctx.play_session_id,
-                ctx.token,
-                ctx.query,
-                source.default_audio_stream_index,
-                transcode_subtitle_index,
-                ctx.video_transcoding_allowed,
-                ctx.audio_transcoding_allowed,
-            ));
-        }
-        source
-            .transcoding_sub_protocol
-            .get_or_insert_with(|| "hls".to_string());
-        source
-            .transcoding_container
-            .get_or_insert_with(|| "ts".to_string());
-    } else {
-        source.transcoding_url = None;
-        source.transcoding_sub_protocol = None;
-        source.transcoding_container = None;
-    }
+                .and(source.default_subtitle_stream_index),
+            ctx.video_transcoding_allowed,
+            ctx.audio_transcoding_allowed,
+        )
+    });
+    source.transcoding_sub_protocol = source.supports_transcoding.then(|| "hls".into());
+    source.transcoding_container = source.supports_transcoding.then(|| "ts".into());
 }
 
 pub(super) fn configure_subtitle_delivery(

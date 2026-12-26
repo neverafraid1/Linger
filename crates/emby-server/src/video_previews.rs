@@ -348,8 +348,7 @@ async fn extract_item_preview(
     if mode == PreviewMode::ChapterMarkers && chapters_already_extracted(row) {
         return Ok(false);
     }
-    let is_remote =
-        emby_media::strm::MediaSource::from_resolved_strm_target(input.clone()).is_remote();
+    let is_remote = emby_media::strm::is_remote_target(&input);
     let (allow_remote_strm, remote_strm_interval_ms) = {
         let rt = state.runtime_config.read().await;
         (

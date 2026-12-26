@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { Film, Star } from 'lucide-react'
 import { api, type BaseItem } from '../api'
@@ -7,13 +7,15 @@ import ItemDetailModal from '../components/ItemDetailModal'
 import SafeImage from '../components/SafeImage'
 import { Button, RefreshButton } from '../components/ui/button'
 import { AlertBanner, Card, EmptyState, LoadingState } from '../components/ui/primitives'
-import { getCachedView, invalidateUserMediaStateCaches, setCachedView } from '../lib/viewCache'
+import { useCachedResource } from '../lib/useCachedResource'
+import { invalidateUserMediaStateCaches } from '../lib/viewCache'
 import { cn } from '../lib/utils'
 
 const ITEM_FIELDS = ['Overview', 'RunTimeTicks', 'OfficialRating', 'CommunityRating', 'UserData'].join(',')
 const HOME_CACHE_KEY = 'page:home'
 
 interface HomeSnapshot {
+  warning: string
   views: BaseItem[]
   resume: BaseItem[]
   nextUp: BaseItem[]
@@ -145,58 +147,40 @@ function MediaRow({
   )
 }
 
+async function fetchHome(): Promise<HomeSnapshot> {
+  const userId = api.getCurrentUserId()
+  const partialFailures: string[] = []
+  const [viewsResult, resumeResult, nextUpResult, latestResult, movieResult, seriesResult] = await Promise.all([
+    api.getUserViews(userId),
+    api.getResumeItems(userId, 16, ITEM_FIELDS).catch(() => {
+      partialFailures.push('继续观看')
+      return { Items: [], TotalRecordCount: 0 }
+    }),
+    api.getNextUp(userId, 16, ITEM_FIELDS).catch(() => {
+      partialFailures.push('下一集')
+      return { Items: [], TotalRecordCount: 0 }
+    }),
+    api.getLatestItems(userId, { Limit: 24, IncludeItemTypes: 'Movie,Episode,Series', Fields: ITEM_FIELDS }),
+    api.getItems({ UserId: userId, Recursive: true, IncludeItemTypes: 'Movie', SortBy: 'DateCreated', SortOrder: 'Descending', Limit: 24, Fields: ITEM_FIELDS }),
+    api.getItems({ UserId: userId, Recursive: true, IncludeItemTypes: 'Series', SortBy: 'SortName', SortOrder: 'Ascending', Limit: 24, Fields: ITEM_FIELDS }),
+  ])
+  return {
+    warning: partialFailures.length ? `部分栏目加载失败：${partialFailures.join('、')}` : '',
+    views: viewsResult.Items || [],
+    resume: resumeResult.Items || [],
+    nextUp: nextUpResult.Items || [],
+    latest: latestResult || [],
+    movies: movieResult.Items || [],
+    series: seriesResult.Items || [],
+  }
+}
+
 export default function HomePage() {
   const navigate = useNavigate()
-  const [snapshot, setSnapshot] = useState<HomeSnapshot | undefined>(() => getCachedView<HomeSnapshot>(HOME_CACHE_KEY))
+  const { data: snapshot, loading: refreshing, load: loadHome, error } = useCachedResource(HOME_CACHE_KEY, fetchHome)
   const hasLoaded = snapshot !== undefined
-  const { views = [], resume = [], nextUp = [], latest = [], movies = [], series = [] } = snapshot ?? {}
-  const [refreshing, setRefreshing] = useState(false)
-  const [error, setError] = useState('')
-  const [warning, setWarning] = useState('')
+  const { views = [], resume = [], nextUp = [], latest = [], movies = [], series = [], warning = '' } = snapshot ?? {}
   const [detailItem, setDetailItem] = useState<BaseItem | null>(null)
-
-  const loadHome = useCallback(async () => {
-    setRefreshing(true)
-    setError('')
-    setWarning('')
-    try {
-      const userId = api.getCurrentUserId()
-      const partialFailures: string[] = []
-      const [viewsResult, resumeResult, nextUpResult, latestResult, movieResult, seriesResult] = await Promise.all([
-        api.getUserViews(userId),
-        api.getResumeItems(userId, 16, ITEM_FIELDS).catch(() => {
-          partialFailures.push('继续观看')
-          return { Items: [], TotalRecordCount: 0 }
-        }),
-        api.getNextUp(userId, 16, ITEM_FIELDS).catch(() => {
-          partialFailures.push('下一集')
-          return { Items: [], TotalRecordCount: 0 }
-        }),
-        api.getLatestItems(userId, { Limit: 24, IncludeItemTypes: 'Movie,Episode,Series', Fields: ITEM_FIELDS }),
-        api.getItems({ UserId: userId, Recursive: true, IncludeItemTypes: 'Movie', SortBy: 'DateCreated', SortOrder: 'Descending', Limit: 24, Fields: ITEM_FIELDS }),
-        api.getItems({ UserId: userId, Recursive: true, IncludeItemTypes: 'Series', SortBy: 'SortName', SortOrder: 'Ascending', Limit: 24, Fields: ITEM_FIELDS }),
-      ])
-      const next: HomeSnapshot = {
-        views: viewsResult.Items || [],
-        resume: resumeResult.Items || [],
-        nextUp: nextUpResult.Items || [],
-        latest: latestResult || [],
-        movies: movieResult.Items || [],
-        series: seriesResult.Items || [],
-      }
-      setSnapshot(next)
-      setCachedView(HOME_CACHE_KEY, next)
-      if (partialFailures.length > 0) {
-        setWarning(`部分栏目加载失败：${partialFailures.join('、')}`)
-      }
-    } catch (e) {
-      setError(e instanceof Error ? e.message : '加载失败')
-    } finally {
-      setRefreshing(false)
-    }
-  }, [])
-
-  useEffect(() => { void loadHome() }, [loadHome])
 
   function openLibrary(view: BaseItem) {
     navigate(`/media?library=${encodeURIComponent(view.Id)}&origin=home`)
@@ -204,7 +188,7 @@ export default function HomePage() {
 
   const openItemDetail = useCallback(
     (item: BaseItem) => {
-      if (item.Type === 'Series' || item.Type === 'Season') {
+      if (item.Type === 'Series' || item.Type === 'Season' || item.Type === 'BoxSet') {
         navigate(`/media?parent=${encodeURIComponent(item.Id)}&origin=home`, {
           state: { parentPreview: item },
         })
@@ -304,7 +288,13 @@ export default function HomePage() {
                     {view.Name}
                   </span>
                   <span className="mt-0.5 text-xs text-ink-faint">
-                    {view.CollectionType === 'tvshows' ? '剧集' : view.CollectionType === 'movies' ? '电影' : '媒体'}
+                    {view.CollectionType === 'tvshows'
+                      ? '剧集'
+                      : view.CollectionType === 'movies'
+                        ? '电影'
+                        : view.CollectionType === 'boxsets'
+                          ? '合集'
+                          : '媒体'}
                   </span>
                 </div>
               </button>

@@ -337,13 +337,25 @@ async fn try_execute_box_set_items_query(
     if parent_is_boxsets == Some(false) {
         return Ok(Some(empty_items_value()));
     }
+    let has_explicit_media_types = q
+        .media_types
+        .as_deref()
+        .is_some_and(|mt| !mt.trim().is_empty());
     let (include_types, exclude_types, force_empty) = item_type_filters(
         q.include_item_types.as_deref(),
         q.exclude_item_types.as_deref(),
         q.media_types.as_deref(),
     );
+    // Real Emby ignores generic `IncludeItemTypes=Movie` / `Movie,Series`
+    // filters when browsing the dedicated `CollectionType == "boxsets"` user
+    // view library (verified against Emby 4.10.3.0), while still honoring
+    // `ExcludeItemTypes=BoxSet`, `MediaTypes=Video`, and `IsFolder=false`.
+    let include_allows_boxset = parent_is_boxsets == Some(true)
+        || include_types.is_empty()
+        || include_types.iter().any(|t| t == "BoxSet");
     let boxset_allowed = !force_empty
-        && (include_types.is_empty() || include_types.iter().any(|t| t == "BoxSet"))
+        && !has_explicit_media_types
+        && include_allows_boxset
         && !exclude_types.iter().any(|t| t == "BoxSet");
     if !boxset_allowed || (!requested_item_ids.entries.is_empty() && requested_ids.is_empty()) {
         return Ok(Some(empty_items_value()));
@@ -638,10 +650,6 @@ async fn execute_items_query(
         query.limit = Some(start_index.saturating_add(limit).max(0));
     }
 
-    let result = emby_db::repo::items::query_items(&state.db, &query).await?;
-    let server_id = state.config.server_id.as_str();
-    let mut rows = result.items;
-    sort_media_rows_by_requested_ids(&mut rows, &requested_ids);
     let has_search_term = query
         .name_contains
         .as_deref()
@@ -651,6 +659,13 @@ async fn execute_items_query(
     } else {
         ItemProjection::Browse
     };
+    query.lite_projection =
+        crate::routes::items::can_use_lite_projection_for(projection, q.fields.as_deref());
+
+    let result = emby_db::repo::items::query_items(&state.db, &query).await?;
+    let server_id = state.config.server_id.as_str();
+    let mut rows = result.items;
+    sort_media_rows_by_requested_ids(&mut rows, &requested_ids);
     let mut items = rows_to_list_dtos_off_thread(
         state,
         rows,

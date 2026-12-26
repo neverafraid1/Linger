@@ -1312,12 +1312,12 @@ fn item_media_streams(
     row: &emby_db::models::MediaItemRow,
 ) -> Vec<emby_dto::media_source::MediaStream> {
     let stored_streams: Vec<emby_dto::media_source::MediaStream> =
-        serde_json::from_value(row.media_streams.clone()).unwrap_or_default();
+        emby_app::item_dto::decode_jsonb_or_default(row.id, "media_streams", &row.media_streams);
     if !stored_streams.is_empty() {
         return crate::routes::items::normalize_media_streams(stored_streams);
     }
     let stored_sources: Vec<emby_dto::media_source::MediaSourceInfo> =
-        serde_json::from_value(row.media_sources.clone()).unwrap_or_default();
+        emby_app::item_dto::decode_jsonb_or_default(row.id, "media_sources", &row.media_sources);
     stored_sources
         .into_iter()
         .find(|source| !source.media_streams.is_empty())

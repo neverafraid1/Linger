@@ -8,6 +8,7 @@ import { PageHeader } from '../components/ui/primitives'
 import { cn } from '../lib/utils'
 import CoverDialogs, { type CoverDialogState } from '../components/CoverDialogs'
 import { useCachedList } from '../lib/useCachedList'
+import { useLibraries } from '../lib/useLibraries'
 import { usePendingIds } from '../lib/usePendingIds'
 import { invalidateAllCurationCaches } from '../lib/viewCache'
 import type { ExternalListAdoptTarget } from './externalListLogic'
@@ -20,7 +21,6 @@ const ExternalListModal = lazy(() => import('../components/ExternalListModal'))
 
 const SMART_CURATION_RULES_CACHE_KEY = 'page:smart-curation:rules'
 const EXTERNAL_LISTS_CACHE_KEY = 'page:external-lists'
-const LIBRARIES_CACHE_KEY = 'page:libraries'
 
 type SmartCurationTab = 'rules' | 'external_lists'
 
@@ -40,9 +40,7 @@ export default function SmartCurationPage() {
   const externalLists = useCachedList(EXTERNAL_LISTS_CACHE_KEY, { fetchPage: api.getExternalLists }, {
     silentRefresh: true, errorMessage: '外部榜单加载失败',
   })
-  const { items: libraries, load: loadPhysicalLibraries } = useCachedList(LIBRARIES_CACHE_KEY, {
-    fetchPage: api.getLibraries,
-  })
+  const { physicalLibraries, load: loadPhysicalLibraries } = useLibraries()
   const syncingRules = usePendingIds()
   const syncingLists = usePendingIds()
   const [coverDialog, setCoverDialog] = useState<CoverDialogState>(null)
@@ -56,10 +54,6 @@ export default function SmartCurationPage() {
   const [ruleModal, setRuleModal] = useState<SmartRuleModalState | null>(null)
   const [externalListModal, setExternalListModal] = useState<ExternalListModalState | null>(null)
 
-  const physicalLibraries = useMemo(
-    () => libraries.filter(lib => !lib.IsVirtual && lib.CollectionType?.toLowerCase() !== 'boxsets'),
-    [libraries],
-  )
   const physicalNameById = useMemo(
     () => Object.fromEntries(physicalLibraries.map(lib => [lib.Id, lib.Name])),
     [physicalLibraries],

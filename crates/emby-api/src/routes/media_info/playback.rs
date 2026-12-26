@@ -133,22 +133,8 @@ pub(super) async fn build_playback_info_inner(
         }
     }
 
-    let media_sources_json: Vec<Value> = media_sources
-        .into_iter()
-        .map(|source| {
-            let mut value = serde_json::to_value(source).unwrap_or_else(|_| json!({}));
-            if let Some(obj) = value.as_object_mut() {
-                obj.remove("VideoType");
-                obj.entry("ItemId").or_insert_with(|| json!(id));
-                obj.insert("AddApiKeyToDirectStreamUrl".into(), json!(false));
-                obj.insert("ReadAtNativeFramerate".into(), json!(false));
-            }
-            value
-        })
-        .collect();
-
     Ok(Json(json!({
-        "MediaSources": media_sources_json,
+        "MediaSources": media_sources,
         "PlaySessionId": play_session_id,
     })))
 }

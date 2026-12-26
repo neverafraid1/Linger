@@ -460,7 +460,6 @@ pub(super) fn probe_sync_with_timeout(
             ..Default::default()
         },
         input,
-        Some(force_direct_http),
     ))
 }
 

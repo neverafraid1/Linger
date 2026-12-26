@@ -915,6 +915,38 @@ pub async fn get_resume_item_page(
     start_index: i64,
     limit: i64,
 ) -> AppResult<Vec<crate::models::MediaItemRow>> {
+    get_resume_item_page_projected(
+        pool,
+        user_id,
+        library_ids,
+        parent_id,
+        include_item_types,
+        parental_rating_limit,
+        policy_tags,
+        policy_inclusive,
+        start_index,
+        limit,
+        false,
+    )
+    .await
+}
+
+/// Projection-aware variant of [`get_resume_item_page`]: omits wide JSONB TOAST
+/// columns when `lite_projection` is `true`.
+#[allow(clippy::too_many_arguments)]
+pub async fn get_resume_item_page_projected(
+    pool: &PgPool,
+    user_id: Uuid,
+    library_ids: &[i64],
+    parent_id: Option<i64>,
+    include_item_types: Option<&[String]>,
+    parental_rating_limit: Option<i32>,
+    policy_tags: Option<&[String]>,
+    policy_inclusive: bool,
+    start_index: i64,
+    limit: i64,
+    lite_projection: bool,
+) -> AppResult<Vec<crate::models::MediaItemRow>> {
     if library_ids.is_empty() || limit <= 0 {
         return Ok(Vec::new());
     }
@@ -946,7 +978,7 @@ pub async fn get_resume_item_page(
              JOIN media_entities media_items ON media_items.id = paged_resume.entity_id
              JOIN media_versions version ON version.id = paged_resume.version_id
             ORDER BY paged_resume.last_played_date DESC, paged_resume.data_key ASC"#,
-        crate::repo::items::media_item_select_cols(),
+        crate::repo::items::select_cols_for(lite_projection),
     );
     let rows = sqlx::query_as::<_, crate::models::MediaItemRow>(sql)
         .bind(user_id)

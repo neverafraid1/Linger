@@ -338,10 +338,11 @@ pub(super) async fn get_seasons(
     };
     access.apply_to_item_query(&mut query);
     apply_show_item_filters(&q, &mut query, user_id);
+    let list_options = q.list_options(ItemProjection::ShowBrowse, true);
+    query.lite_projection = list_options.can_use_lite_projection();
     let result = emby_db::repo::items::query_items(&state.db, &query).await?;
     let rows = apply_show_id_filter_pagination(result.items, &q, &id_filter);
-    let items = q
-        .list_options(ItemProjection::ShowBrowse, true)
+    let items = list_options
         .finalize_rows(&state, rows, user_id, Some(&series_row), &access, None)
         .await?;
     let total = browse_total_record_count(&q, result.total_count as i32);
@@ -552,7 +553,8 @@ async fn compute_show_episodes(
     query.parent_index_number = parent_index_number;
 
     let list_options = q.list_options(ItemProjection::ShowBrowse, false);
-    let result = if list_options.can_use_episode_lite_projection()
+    query.lite_projection = list_options.can_use_episode_lite_projection();
+    let result = if query.lite_projection
         && emby_db::repo::items::can_use_episode_browse_fast_path(&query)
     {
         emby_db::repo::items::query_episodes_lite(&state.db, &query).await?

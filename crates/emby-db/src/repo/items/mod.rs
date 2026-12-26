@@ -19,9 +19,7 @@ mod write;
 mod tests;
 
 pub use counts::{count_by_type_for_user_in_libraries, refresh_library_item_counts};
-pub use episodes::{
-    SELECT_COLS_EPISODE_LITE, can_use_episode_browse_fast_path, query_episodes_lite,
-};
+pub use episodes::{can_use_episode_browse_fast_path, query_episodes_lite};
 pub use hierarchy::{
     TvFolderCountRow, get_library_root_entity_counts, get_next_up_for_series, get_next_up_global,
     get_next_up_global_scoped, get_series_backdrop_tags, get_series_child_people,
@@ -69,7 +67,7 @@ pub use write::{
     invalidate_media_info_for_version, mark_chapters_probed_empty, merge_chapter_images,
     merge_intro_markers, migrate_renamed_directory_paths, migrate_renamed_file_path,
     persist_probed_media, remove_alternate_media_sources, remove_entity_tags_for_version,
-    replace_version_with_insert, reset_metadata_fields_for_versions,
+    replace_media_content, replace_version_with_insert, reset_metadata_fields_for_versions,
     reset_provider_identity_for_version, set_item_public, sync_external_subtitles, update_chapters,
     update_media_info, update_metadata, update_scanned_display_name, update_strm_target,
     update_tv_episode_structure, update_version_path,
@@ -93,7 +91,11 @@ COALESCE({alias}.extra_data->>'ParsedName', '')
     )
 }
 
-pub(super) const SELECT_COLS: &str = r#"
+// Keep lightweight and full projections column-compatible. Only the wide
+// JSONB fields differ, including for STRM episodes with source-only runtime.
+macro_rules! media_projection {
+    ($json_columns:literal) => {
+        concat!(r#"
     version.id, version.entity_id, version.presentation_id,
     media_items.guid, media_items.etag,
     media_items.name, media_items.original_title, media_items.sort_name,
@@ -109,23 +111,8 @@ pub(super) const SELECT_COLS: &str = r#"
     media_items.overview, media_items.tagline,
     version.video_codec, version.audio_codec, version.width, version.height, version.average_frame_rate,
     version.container, version.size,
-    CASE
-        WHEN jsonb_typeof(version.media_sources) <> 'array' OR jsonb_array_length(version.media_sources) = 0 THEN NULL
-        WHEN pg_input_is_valid(NULLIF(BTRIM(version.media_sources->0->>'RunTimeTicks'), ''), 'bigint')
-        THEN NULLIF(BTRIM(version.media_sources->0->>'RunTimeTicks'), '')::BIGINT
-        WHEN jsonb_array_length(version.media_sources) = 1 THEN NULL
-        ELSE (
-            SELECT NULLIF(BTRIM(source.value->>'RunTimeTicks'), '')::BIGINT
-            FROM jsonb_array_elements(version.media_sources) AS source(value)
-            WHERE pg_input_is_valid(NULLIF(BTRIM(source.value->>'RunTimeTicks'), ''), 'bigint')
-            LIMIT 1
-        )
-    END AS media_source_run_time_ticks,
-    version.media_sources, version.media_streams, media_items.provider_ids, media_items.image_tags,
-    media_items.backdrop_image_tags, media_items.people, media_items.genres, media_items.studios,
-    media_items.tags, version.chapters, media_items.external_urls, media_items.remote_trailers,
-    media_items.locked_fields,
-    COALESCE(media_items.extra_data, '{}'::jsonb) || COALESCE(version.extra_data, '{}'::jsonb) AS extra_data,
+    version.media_source_run_time_ticks,
+"#, $json_columns, r#"    COALESCE(media_items.extra_data, '{}'::jsonb) || COALESCE(version.extra_data, '{}'::jsonb) AS extra_data,
     media_items.is_locked,
     media_items.tmdb_collection_id,
     media_items.tmdb_collection_name,
@@ -133,13 +120,47 @@ pub(super) const SELECT_COLS: &str = r#"
     version.intro_start_ticks,
     version.intro_end_ticks,
     version.credits_start_ticks
-"#;
+"#)
+    };
+}
+
+pub(super) const SELECT_COLS: &str = media_projection!(
+    r#"    version.media_sources, version.media_streams, media_items.provider_ids, media_items.image_tags,
+    media_items.backdrop_image_tags, media_items.people, media_items.genres, media_items.studios,
+    media_items.tags, version.chapters, media_items.external_urls, media_items.remote_trailers,
+    media_items.locked_fields,
+"#
+);
+
+/// Lightweight media item projection for list/search/browse requests that omit
+/// the 10 wide JSONB columns (`media_sources`, `media_streams`, `people`,
+/// `genres`, `studios`, `tags`, `chapters`, `external_urls`, `remote_trailers`,
+/// `locked_fields`). Because `media_source_run_time_ticks` is stored inline on
+/// `media_versions`, this projection performs zero TOAST reads on those columns.
+pub const SELECT_COLS_LITE: &str = media_projection!(
+    r#"    '[]'::jsonb AS media_sources, '[]'::jsonb AS media_streams,
+    media_items.provider_ids, media_items.image_tags,
+    media_items.backdrop_image_tags,
+    '[]'::jsonb AS people, '[]'::jsonb AS genres, '[]'::jsonb AS studios,
+    '[]'::jsonb AS tags, '[]'::jsonb AS chapters,
+    '[]'::jsonb AS external_urls, '[]'::jsonb AS remote_trailers,
+    '[]'::jsonb AS locked_fields,
+"#
+);
+
+/// Backwards-compatible alias used by the dedicated episode browse fast path.
+pub const SELECT_COLS_EPISODE_LITE: &str = SELECT_COLS_LITE;
 
 /// Full entity/version projection used whenever a query is decoded into a
 /// [`MediaItemRow`]. Keeping it in one place prevents storage migrations from
 /// turning less common API paths into runtime decoding failures.
 pub fn media_item_select_cols() -> &'static str {
     SELECT_COLS
+}
+
+/// Selects [`SELECT_COLS_LITE`] when `lite` is true, or full [`SELECT_COLS`].
+pub fn select_cols_for(lite: bool) -> &'static str {
+    if lite { SELECT_COLS_LITE } else { SELECT_COLS }
 }
 
 /// Returns the exact total record count directly from the fetched page whenever

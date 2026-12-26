@@ -623,6 +623,7 @@ async fn get_section_items(
                 start,
                 limit,
                 enable_total_record_count: q.enable_total_record_count,
+                lite_projection: options.can_use_lite_projection(),
             },
         )
         .await?;
@@ -707,6 +708,8 @@ async fn get_section_items(
             query.library_ids = None;
             query
         };
+        let mut query = query;
+        query.lite_projection = options.can_use_lite_projection();
         let result = emby_db::repo::items::query_items(&state.db, &query).await?;
         let items = options
             .finalize_rows(&state, result.items, user_id, None, &access, None)
@@ -844,6 +847,7 @@ async fn get_user_suggestions(
             .await?;
         }
     }
+    query.lite_projection = options.can_use_lite_projection();
     let result = emby_db::repo::items::query_items(&state.db, &query).await?;
     let items = options
         .finalize_rows(&state, result.items, user_id, None, &access, None)

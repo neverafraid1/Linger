@@ -35,22 +35,20 @@ use emby_core::{
     cache::RedisCache,
     config::{
         AppConfig, DEFAULT_FS_WATCHER_CHANNEL_BUFFER, DEFAULT_ITEM_DETAIL_CACHE_LIMIT,
-        DEFAULT_MAX_CONCURRENT_TRANSCODES, DEFAULT_SCAN_DELETE_PROTECT_MAX_RATIO_PERCENT,
-        DEFAULT_SCAN_DELETE_PROTECT_MIN_ITEMS, DEFAULT_SERVER_NAME,
-        MAX_CONCURRENT_TRANSCODES_LIMIT, MAX_DATABASE_MAX_CONNECTIONS,
-        MAX_IMAGE_RENDER_CONCURRENCY, MAX_ITEM_DETAIL_CACHE_LIMIT, MAX_ITEM_DTO_CONCURRENCY,
-        MAX_PASSWORD_VERIFICATION_CONCURRENCY, MIN_DATABASE_MAX_CONNECTIONS,
-        MIN_ITEM_DETAIL_CACHE_LIMIT, auto_probe_concurrency, database_max_connections_env_override,
-        default_image_render_concurrency, default_item_dto_concurrency,
-        default_password_verification_concurrency,
+        DEFAULT_MAX_CONCURRENT_TRANSCODES, DEFAULT_SERVER_NAME, MAX_CONCURRENT_TRANSCODES_LIMIT,
+        MAX_DATABASE_MAX_CONNECTIONS, MAX_IMAGE_RENDER_CONCURRENCY, MAX_ITEM_DETAIL_CACHE_LIMIT,
+        MAX_ITEM_DTO_CONCURRENCY, MAX_PASSWORD_VERIFICATION_CONCURRENCY,
+        MIN_DATABASE_MAX_CONNECTIONS, MIN_ITEM_DETAIL_CACHE_LIMIT, auto_probe_concurrency,
+        database_max_connections_env_override, default_image_render_concurrency,
+        default_item_dto_concurrency, default_password_verification_concurrency,
+        resolved_hardware_acceleration_setting,
     },
     jobs::CancelReason,
     linlang_build_revision, linlang_version,
     redaction::RedactingLineWriter,
-    state::{AppState, FsEvent, non_empty_config_value},
+    state::{AppState, FsEvent},
 };
 use emby_db::pool::{create_pool, run_migrations};
-use emby_media::hardware::resolved_hardware_acceleration_setting;
 use emby_media::transcode::TranscodeManager;
 use tokio::sync::{broadcast, mpsc, watch};
 use tracing::{error, info, warn};
@@ -304,104 +302,14 @@ fn initialize_direct_link(service: &DirectLinkService, settings_loaded: bool, ra
     }
 }
 
-fn apply_delete_settings(
-    rt: &mut emby_core::state::RuntimeConfig,
-    settings: &std::collections::HashMap<String, String>,
-) {
-    rt.scan_delete_protect_min_items = settings
-        .get("scan_delete_protect_min_items")
-        .and_then(|v| v.parse::<usize>().ok())
-        .unwrap_or(DEFAULT_SCAN_DELETE_PROTECT_MIN_ITEMS);
-    rt.scan_delete_protect_max_ratio_percent = settings
-        .get("scan_delete_protect_max_ratio_percent")
-        .and_then(|v| v.parse::<u8>().ok())
-        .map(|v| v.min(100))
-        .unwrap_or(DEFAULT_SCAN_DELETE_PROTECT_MAX_RATIO_PERCENT);
-}
-
 async fn load_runtime_config(
     app_state: &AppState,
     settings: &std::collections::HashMap<String, String>,
     settings_loaded: bool,
-    hardware_preference: &str,
 ) {
     let mut rt = app_state.runtime_config.write().await;
-    if let Some(v) = settings.get("tmdb_api_key") {
-        rt.tmdb_api_key = non_empty_config_value(Some(v.clone()));
-    }
-    if let Some(v) = settings.get("tvdb_api_key") {
-        rt.tvdb_api_key = non_empty_config_value(Some(v.clone()));
-    }
-    if let Some(v) = settings.get("fanart_api_key") {
-        rt.fanart_api_key = non_empty_config_value(Some(v.clone()));
-    }
-    if let Some(v) = settings.get("bangumi_access_token") {
-        rt.bangumi_access_token = non_empty_config_value(Some(v.clone()));
-    }
-    if let Some(v) = settings.get("opensubtitles_api_key") {
-        rt.opensubtitles_api_key = non_empty_config_value(Some(v.clone()));
-    }
-    if let Some(v) = settings.get("opensubtitles_username") {
-        rt.opensubtitles_username = non_empty_config_value(Some(v.clone()));
-    }
-    if let Some(v) = settings.get("opensubtitles_password") {
-        rt.opensubtitles_password = non_empty_config_value(Some(v.clone()));
-    }
-    if let Some(v) = settings.get("server_name") {
-        rt.server_name = Some(v.clone());
-    }
-    if let Some(v) = settings.get("preferred_metadata_language") {
-        rt.preferred_metadata_language = Some(v.clone());
-    }
-    if let Some(v) = settings.get("metadata_country_code") {
-        rt.metadata_country_code = Some(v.clone());
-    }
-    if let Some(v) = settings.get("http_proxy")
-        && !v.is_empty()
-    {
-        rt.http_proxy = Some(v.clone());
-    }
-    rt.hardware_acceleration = hardware_preference.to_string();
-    rt.allow_hw_transcode_software_fallback = settings
-        .get("configuration_section_Encoding_AllowHwTranscodeSoftwareFallback")
-        .is_some_and(|v| v == "true");
-    rt.enable_subtitle_extraction = settings
-        .get("configuration_section_Encoding_EnableSubtitleExtraction")
-        .is_some_and(|v| v == "true");
-    rt.enable_on_the_fly_attachment_extraction = settings
-        .get("configuration_section_Encoding_EnableOnTheFlyAttachmentExtraction")
-        .is_some_and(|v| v == "true");
     if settings_loaded {
-        let local_networks = ["local_network_addresses", "local_network_subnets"]
-            .into_iter()
-            .filter_map(|key| settings.get(key))
-            .flat_map(|value| value.split(','))
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-            .map(str::to_owned)
-            .collect();
-        rt.client_network = Some(emby_core::state::ClientNetworkConfig {
-            is_behind_proxy: settings.get("is_behind_proxy").is_some_and(|v| v == "true"),
-            local_networks,
-        });
-    }
-    rt.discovery_enabled = settings
-        .get("discovery_enabled")
-        .map(|v| v == "true")
-        .unwrap_or(true);
-    rt.discovery_advertise_url = settings
-        .get("discovery_advertise_url")
-        .map(|v| v.trim().trim_end_matches('/').to_string())
-        .filter(|v| !v.is_empty());
-    apply_delete_settings(&mut rt, settings);
-    if let Some(raw_enhancements) = settings.get(emby_core::state::ENHANCEMENTS_SETTING_KEY) {
-        rt.enhancements = emby_core::state::EnhancementConfig::from_json_str(raw_enhancements);
-    }
-    if let Some(raw_track_prefs) =
-        settings.get(emby_core::state::PLAYBACK_TRACK_PREFERENCES_SETTING_KEY)
-    {
-        rt.playback_track_preferences =
-            emby_core::state::PlaybackTrackPreferences::from_json_str(raw_track_prefs);
+        rt.load_settings(settings);
     }
     app_state.sync_enhancement_gates(&rt.enhancements);
     info!(
@@ -635,7 +543,7 @@ async fn main() {
 
     // 10. Hydrate RuntimeConfig from persisted database settings
     {
-        load_runtime_config(&app_state, &settings, settings_loaded, hardware_preference).await;
+        load_runtime_config(&app_state, &settings, settings_loaded).await;
         if let Some(level) = configured_log_level
             && let Err(error) = api_state.set_log_level(&level)
         {

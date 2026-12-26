@@ -238,126 +238,14 @@ pub(super) async fn save_local_artwork_copy(
     write_artwork_copy(&dest, &bytes, overwrite).await;
 }
 
-async fn record_artwork_self_write(dest: &Path, bytes: &[u8]) {
-    emby_scanner::record_recent_linlang_write(dest, bytes);
-    if let Ok(Ok(canonical)) = tokio::time::timeout(
-        std::time::Duration::from_millis(100),
-        tokio::fs::canonicalize(dest),
-    )
-    .await
-        && canonical != dest
-    {
-        emby_scanner::record_recent_linlang_write(&canonical, bytes);
-    }
-}
-
-async fn fallback_create_new_artwork(dest: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    use tokio::io::AsyncWriteExt;
-    match tokio::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(dest)
-        .await
-    {
-        Ok(mut file) => {
-            let write_result = async {
-                file.write_all(bytes).await?;
-                file.flush().await
-            }
-            .await;
-            drop(file);
-            match write_result {
-                Ok(()) => {
-                    record_artwork_self_write(dest, bytes).await;
-                    Ok(())
-                }
-                Err(error) => {
-                    emby_scanner::remove_recent_linlang_write(dest);
-                    let _ = tokio::fs::remove_file(dest).await;
-                    Err(error)
-                }
-            }
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
-        Err(error) => {
-            emby_scanner::remove_recent_linlang_write(dest);
-            Err(error)
-        }
-    }
-}
-
-async fn write_artwork_copy_no_clobber(dest: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    use tokio::io::AsyncWriteExt;
-    if tokio::fs::try_exists(dest).await.unwrap_or(false) {
-        return Ok(());
-    }
-    let file_name = dest
-        .file_name()
-        .and_then(|name| name.to_str())
-        .unwrap_or("artwork");
-    let temp_path = dest.with_file_name(format!(
-        ".{file_name}.linlang-{}.tmp",
-        uuid::Uuid::new_v4().simple()
-    ));
-    let stage_result = async {
-        let mut file = tokio::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&temp_path)
-            .await?;
-        file.write_all(bytes).await?;
-        file.flush().await
-    }
-    .await;
-    if let Err(error) = stage_result {
-        let _ = tokio::fs::remove_file(&temp_path).await;
-        return Err(error);
-    }
-
-    emby_scanner::record_recent_linlang_write(dest, bytes);
-    let link_result = tokio::fs::hard_link(&temp_path, dest).await;
-    let _ = tokio::fs::remove_file(&temp_path).await;
-
-    match link_result {
-        Ok(()) => {
-            record_artwork_self_write(dest, bytes).await;
-            Ok(())
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
-        Err(error)
-            if matches!(
-                error.kind(),
-                std::io::ErrorKind::Unsupported
-                    | std::io::ErrorKind::PermissionDenied
-                    | std::io::ErrorKind::InvalidInput
-            ) =>
-        {
-            fallback_create_new_artwork(dest, bytes).await
-        }
-        Err(error) => {
-            emby_scanner::remove_recent_linlang_write(dest);
-            Err(error)
-        }
-    }
-}
-
 pub(super) async fn write_artwork_copy(dest: &Path, bytes: &[u8], overwrite: bool) {
-    if overwrite {
-        if let Err(error) = emby_scanner::atomic_write_bytes(dest, bytes, "artwork").await {
-            warn!(
-                dest = %dest.display(),
-                %error,
-                "Cannot overwrite local artwork copy alongside media file"
-            );
-        }
-        return;
-    }
-    if let Err(error) = write_artwork_copy_no_clobber(dest, bytes).await {
-        warn!(
-            dest = %dest.display(),
-            %error,
-            "Cannot save local artwork copy alongside media file"
-        );
+    let result = if overwrite {
+        emby_scanner::atomic_write_bytes(dest, bytes, "artwork").await
+    } else {
+        emby_scanner::create_sidecar_if_absent(dest, bytes).await
+    };
+    if let Err(error) = result {
+        warn!(dest = %dest.display(), %error, "Cannot save local artwork copy alongside media file");
     }
 }
 

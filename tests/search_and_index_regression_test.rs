@@ -2319,3 +2319,412 @@ async fn test_http_cjk_unigram_search_pagination_and_traditional_matching() {
     );
     assert_eq!(trad_names, expected_titles);
 }
+
+#[tokio::test]
+#[ignore]
+async fn test_lite_projection_pushdown_and_person_library_presence_read_model() {
+    let app = TestApp::spawn().await;
+    let pool = test_pool().await;
+    let suffix = Uuid::new_v4().simple().to_string();
+    let (admin_id, token, _) = app
+        .create_and_login_user(&pool, &format!("lite_rm_{suffix}"), true)
+        .await;
+
+    let lib_a = emby_db::repo::libraries::insert(
+        &pool,
+        &format!("LiteLibA_{suffix}"),
+        "movies",
+        &json!([format!("/tmp/lite_a_{suffix}")]),
+        &json!({}),
+    )
+    .await
+    .unwrap();
+    let lib_b = emby_db::repo::libraries::insert(
+        &pool,
+        &format!("LiteLibB_{suffix}"),
+        "movies",
+        &json!([format!("/tmp/lite_b_{suffix}")]),
+        &json!({}),
+    )
+    .await
+    .unwrap();
+
+    // 1. Seed a movie with heavy JSONB columns + source-only RunTimeTicks
+    //    (`person_credits` inserted BEFORE `people` via materialize_item_credits).
+    let actor_a_key = format!("tmdb:lite-actor-a-{suffix}");
+    let actor_a_name = format!("梁朝伟_{suffix}");
+    let mut heavy_movie = movie_insert(
+        lib_a,
+        &format!("猫之报恩_{suffix}"),
+        format!("/tmp/lite_a_{suffix}/cat_returns.strm"),
+        json!([{"Index": 0, "Type": "Video", "Codec": "hevc", "BitRate": 15_000_000}]),
+        json!([{"Id": actor_a_key, "Name": actor_a_name, "Type": "Actor"}]),
+    );
+    heavy_movie.container = Some("strm".into());
+    heavy_movie.media_sources = json!([{
+        "Container": "mkv",
+        "RunTimeTicks": 45_000_000_000_i64,
+        "Bitrate": 15_000_000
+    }]);
+    heavy_movie.chapters = json!([{"StartPositionTicks": 0, "Name": "Intro"}]);
+    let m_a_id = items::insert(&pool, &heavy_movie).await.unwrap();
+    emby_db::repo::people::materialize_item_credits(&pool, m_a_id)
+        .await
+        .unwrap();
+
+    // 2. Reverse insert order (`people` inserted BEFORE `person_credits`) in lib_b,
+    //    plus a case-insensitive duplicate display name under a second identity_key.
+    let actor_b1_key = format!("tmdb:lite-actor-b1-{suffix}");
+    let actor_b2_key = format!("imdb:lite-actor-b2-{suffix}");
+    let actor_b_upper = format!("TONY LEUNG {suffix}");
+    let actor_b_mixed = format!("Tony Leung {suffix}");
+    for (ikey, nm) in [
+        (&actor_b1_key, &actor_b_upper),
+        (&actor_b2_key, &actor_b_mixed),
+    ] {
+        sqlx::query("INSERT INTO people (identity_key, name) VALUES ($1, $2)")
+            .bind(ikey)
+            .bind(nm)
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+    let m_b_id = items::insert(
+        &pool,
+        &movie_insert(
+            lib_b,
+            &format!("机器猫_{suffix}"),
+            format!("/tmp/lite_b_{suffix}/doraemon.mkv"),
+            json!([]),
+            json!([
+                {"Id": actor_b1_key, "Name": actor_b_upper, "Type": "Actor"},
+                {"Id": actor_b2_key, "Name": actor_b_mixed, "Type": "Actor"}
+            ]),
+        ),
+    )
+    .await
+    .unwrap();
+
+    // 3. Verify `ItemQuery { lite_projection: true }` omits wide JSONB columns while
+    //    retaining trigger-maintained `media_source_run_time_ticks` across browse & search.
+    for search_term in [None, Some("猫".to_string())] {
+        let lite_rows = items::query_items(
+            &pool,
+            &ItemQuery {
+                library_ids: Some(vec![lib_a]),
+                item_types: Some(vec!["Movie".into(), "Series".into()]),
+                name_contains: search_term.clone(),
+                enable_chinese_search: true,
+                collapse_media_versions: true,
+                lite_projection: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(lite_rows.items.len(), 1);
+        let r = &lite_rows.items[0];
+        assert_eq!(r.id, m_a_id);
+        assert_eq!(r.media_source_run_time_ticks, Some(45_000_000_000));
+        assert_eq!(r.people, json!([]));
+        assert_eq!(r.media_sources, json!([]));
+        assert_eq!(r.media_streams, json!([]));
+        assert_eq!(r.chapters, json!([]));
+        assert_eq!(r.genres, json!([]));
+        assert_eq!(r.studios, json!([]));
+        assert_eq!(r.tags, json!([]));
+    }
+
+    // Trigger updates `media_source_run_time_ticks` when `media_sources` mutates.
+    sqlx::query("UPDATE media_versions SET media_sources = $1 WHERE id = $2")
+        .bind(json!([{"Container": "mkv", "RunTimeTicks": 52_000_000_000_i64}]))
+        .bind(m_a_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    // HTTP lite browse/search vs explicit Fields=People,MediaSources,Genres parity:
+    let http_lite: serde_json::Value = app
+        .get_auth(
+            &format!(
+                "/Users/{admin_id}/Items?ParentId={lib_a}&IncludeItemTypes=Movie,Series&Recursive=true&SearchTerm=猫"
+            ),
+            &token,
+        )
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(http_lite["Items"][0]["RunTimeTicks"], 52_000_000_000_i64);
+    assert!(http_lite["Items"][0].get("People").is_none());
+
+    let http_full: serde_json::Value = app
+        .get_auth(
+            &format!(
+                "/Users/{admin_id}/Items?ParentId={lib_a}&IncludeItemTypes=Movie,Series&Recursive=true&SearchTerm=猫&Fields=People,MediaSources,Genres"
+            ),
+            &token,
+        )
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(http_full["Items"][0]["People"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        http_full["Items"][0]["MediaSources"][0]["RunTimeTicks"],
+        52_000_000_000_i64
+    );
+    assert_eq!(http_full["Items"][0]["Genres"].as_array().unwrap().len(), 2);
+
+    // 4. Verify `person_library_credits` read model + EXPLAIN plan (never scans `person_credits`).
+    assert_eq!(
+        emby_db::repo::taxonomy::count_person_taxonomy_fast(&pool, &[lib_a])
+            .await
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        emby_db::repo::taxonomy::count_person_taxonomy_fast(&pool, &[lib_b])
+            .await
+            .unwrap(),
+        1,
+        "case-insensitive duplicate names in lib_b collapse to 1 taxonomy entry"
+    );
+    assert_eq!(
+        emby_db::repo::taxonomy::count_person_taxonomy_fast(&pool, &[lib_a, lib_b])
+            .await
+            .unwrap(),
+        2
+    );
+
+    let mut tx = pool.begin().await.unwrap();
+    let count_plan = explain_plan(
+        &mut tx,
+        &format!(
+            "SELECT COUNT(*)::BIGINT FROM (SELECT DISTINCT LOWER(BTRIM(p.name)) FROM (SELECT DISTINCT identity_key FROM person_library_credits WHERE library_id = ANY(ARRAY[{lib_a},{lib_b}]::bigint[])) plc JOIN people p ON p.identity_key = plc.identity_key WHERE BTRIM(p.name) <> '') d"
+        ),
+    )
+    .await;
+    assert!(
+        count_plan.contains("person_library_credits"),
+        "expected person_library_credits scan, got:\n{count_plan}"
+    );
+    assert!(
+        !count_plan.contains("person_credits"),
+        "must not scan person_credits:\n{count_plan}"
+    );
+    tx.rollback().await.unwrap();
+
+    // Rename `actor_b1` and `actor_b2` to distinct names -> count in `lib_b` updates to 2!
+    let renamed_b2 = format!("Maggie Cheung {suffix}");
+    sqlx::query("UPDATE people SET name = $1 WHERE identity_key = $2")
+        .bind(&renamed_b2)
+        .bind(&actor_b2_key)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        emby_db::repo::taxonomy::count_person_taxonomy_fast(&pool, &[lib_b])
+            .await
+            .unwrap(),
+        2
+    );
+
+    // Deleting `m_b_id` prunes `lib_b` rollup rows automatically!
+    items::delete(&pool, m_b_id).await.unwrap();
+    assert_eq!(
+        emby_db::repo::taxonomy::count_person_taxonomy_fast(&pool, &[lib_b])
+            .await
+            .unwrap(),
+        0
+    );
+
+    // 4b. Concurrent two-connection READ COMMITTED verification:
+    //     (i) Concurrent first insert of `people` (tx1) and `media_entities`/`person_credits` (tx2)
+    //     (ii) Concurrent deletion of the last two movies crediting the same actor (tx1 & tx2)
+    let race_actor_key = format!("tmdb:race-actor-{suffix}");
+    let race_actor_name = format!("Concurrent Actor {suffix}");
+    let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(2));
+    let pool_ins_1 = pool.clone();
+    let pool_ins_2 = pool.clone();
+    let b1 = barrier.clone();
+    let b2 = barrier.clone();
+    let rk1 = race_actor_key.clone();
+    let rn1 = race_actor_name.clone();
+    let rk2 = race_actor_key.clone();
+    let rn2 = race_actor_name.clone();
+    let suffix_ins = suffix.clone();
+
+    let (ins_people_res, m_race_1_res) = tokio::join!(
+        tokio::spawn(async move {
+            let mut tx1 = pool_ins_1.begin().await.unwrap();
+            sqlx::query("INSERT INTO people (identity_key, name) VALUES ($1, $2)")
+                .bind(&rk1)
+                .bind(&rn1)
+                .execute(&mut *tx1)
+                .await
+                .unwrap();
+            b1.wait().await;
+            tx1.commit().await.unwrap();
+        }),
+        tokio::spawn(async move {
+            let mut tx2 = pool_ins_2.begin().await.unwrap();
+            let ent_id: i64 = sqlx::query_scalar(
+                "INSERT INTO media_entities (library_id, name, type, is_folder, people) VALUES ($1, $2, 'Movie', FALSE, $3) RETURNING id",
+            )
+            .bind(lib_b)
+            .bind(format!("RaceMovie1_{suffix_ins}"))
+            .bind(json!([{"Id": rk2, "Name": rn2, "Type": "Actor"}]))
+            .fetch_one(&mut *tx2)
+            .await
+            .unwrap();
+            b2.wait().await;
+            tx2.commit().await.unwrap();
+            ent_id
+        }),
+    );
+    ins_people_res.unwrap();
+    let race_ent_1 = m_race_1_res.unwrap();
+
+    // Add second movie crediting the exact same actor (`credit_count == 2` in `lib_b`).
+    let race_ent_2: i64 = sqlx::query_scalar(
+        "INSERT INTO media_entities (library_id, name, type, is_folder, people) VALUES ($1, $2, 'Movie', FALSE, $3) RETURNING id",
+    )
+    .bind(lib_b)
+    .bind(format!("RaceMovie2_{suffix}"))
+    .bind(json!([{"Id": race_actor_key, "Name": race_actor_name, "Type": "Actor"}]))
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+
+    assert_eq!(
+        emby_db::repo::taxonomy::count_person_taxonomy_fast(&pool, &[lib_b])
+            .await
+            .unwrap(),
+        1,
+        "concurrent people + person_credits insert must never drop presence count"
+    );
+    let (_, people_total_before) = emby_db::repo::people::people_page(
+        &pool,
+        &[lib_b],
+        VisibilityPolicy::default(),
+        None,
+        None,
+        true,
+        false,
+        false,
+        false,
+        0,
+        10,
+        true,
+    )
+    .await
+    .unwrap();
+    assert_eq!(people_total_before, 1);
+
+    // Concurrently delete both `race_ent_1` and `race_ent_2` on two separate connections:
+    // tx1 holds the `person_library_credits` row lock briefly before committing while tx2
+    // concurrently attempts its delete, verifying MVCC `EvalPlanQual` decrements 2 -> 1 -> 0
+    // and leaves ZERO ghost rows!
+    let (tx1_locked_tx, tx1_locked_rx) = tokio::sync::oneshot::channel::<()>();
+    let pool_del_1 = pool.clone();
+    let pool_del_2 = pool.clone();
+    let del_1 = tokio::spawn(async move {
+        let mut tx1 = pool_del_1.begin().await.unwrap();
+        sqlx::query("DELETE FROM media_entities WHERE id = $1")
+            .bind(race_ent_1)
+            .execute(&mut *tx1)
+            .await
+            .unwrap();
+        let _ = tx1_locked_tx.send(());
+        tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+        tx1.commit().await.unwrap();
+    });
+    let del_2 = tokio::spawn(async move {
+        let _ = tx1_locked_rx.await;
+        let mut tx2 = pool_del_2.begin().await.unwrap();
+        sqlx::query("DELETE FROM media_entities WHERE id = $1")
+            .bind(race_ent_2)
+            .execute(&mut *tx2)
+            .await
+            .unwrap();
+        tx2.commit().await.unwrap();
+    });
+    del_1.await.unwrap();
+    del_2.await.unwrap();
+
+    let remaining_rollup_rows: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM person_library_credits WHERE library_id = $1 AND identity_key = $2",
+    )
+    .bind(lib_b)
+    .bind(&race_actor_key)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        remaining_rollup_rows, 0,
+        "concurrent deletion of last two credits must leave zero ghost rows in person_library_credits"
+    );
+    assert_eq!(
+        emby_db::repo::taxonomy::count_person_taxonomy_fast(&pool, &[lib_b])
+            .await
+            .unwrap(),
+        0
+    );
+    let (_, people_total_after) = emby_db::repo::people::people_page(
+        &pool,
+        &[lib_b],
+        VisibilityPolicy::default(),
+        None,
+        None,
+        true,
+        false,
+        false,
+        false,
+        0,
+        10,
+        true,
+    )
+    .await
+    .unwrap();
+    assert_eq!(people_total_after, 0);
+    let _ = sqlx::query("DELETE FROM people WHERE identity_key = $1")
+        .bind(&race_actor_key)
+        .execute(&pool)
+        .await;
+
+    // 5. Maintenance ANALYZE freshness gate: after running ANALYZE once, immediate re-check skips.
+    let _ = emby_db::repo::activity::run_lock_free_maintenance_op(
+        &pool,
+        emby_db::repo::activity::LockFreeMaintenanceOp::AnalyzeImages,
+    )
+    .await
+    .unwrap();
+    // Wait briefly for pg_stat collector flush, then verify repeat call either skips or succeeds cleanly.
+    tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+    let should_rerun = emby_db::repo::activity::should_run_lock_free_maintenance_op(
+        &pool,
+        emby_db::repo::activity::LockFreeMaintenanceOp::AnalyzeImages,
+    )
+    .await
+    .unwrap();
+    assert!(
+        !should_rerun,
+        "freshly analyzed table with <1000 modified rows must skip redundant ANALYZE"
+    );
+
+    // Cleanup
+    let _ = emby_db::repo::libraries::delete(&pool, lib_a).await;
+    let _ = emby_db::repo::libraries::delete(&pool, lib_b).await;
+    for ikey in [&actor_a_key, &actor_b1_key, &actor_b2_key] {
+        let _ = sqlx::query("DELETE FROM people WHERE identity_key = $1")
+            .bind(ikey)
+            .execute(&pool)
+            .await;
+    }
+    let _ = emby_db::repo::users::delete(&pool, admin_id).await;
+}

@@ -490,17 +490,19 @@ async fn persons_fast_path_explain_uses_ascii_sort_index_without_seq_scans() {
         .await
         .unwrap();
         sqlx::query(
-            "INSERT INTO people (identity_key, name)
-             SELECT DISTINCT identity_key, name FROM person_credits",
+            "INSERT INTO people (identity_key, name, overview)
+             SELECT DISTINCT identity_key, name, repeat('biography ', 60) FROM person_credits",
         )
         .execute(&pool)
         .await
         .unwrap();
         // Committed VACUUM (ANALYZE) via simple query protocol sets visibility map
         // bits so PG18 uses Index Only Scans just as it does on a production catalog.
-        pool.execute("VACUUM (ANALYZE) media_entities, people, person_credits")
-            .await
-            .unwrap();
+        pool.execute(
+            "VACUUM (ANALYZE) media_entities, people, person_credits, person_library_credits",
+        )
+        .await
+        .unwrap();
 
         let visible = vec![movies];
 
@@ -577,9 +579,10 @@ async fn persons_fast_path_explain_uses_ascii_sort_index_without_seq_scans() {
             }
         }
 
-        // Verify fast count queries `people` + `EXISTS(person_credits)` (staying in
-        // lockstep with `list_person_page_fast`), never touches `media_entities`, and
-        // avoids any full external Sort.
+        // Verify fast count uses the single-table reference-counted
+        // `person_library_credits` rollup + `Index Only Scan` on
+        // `people_identity_name_cover_idx` (`Heap Fetches == 0`), never scanning
+        // `media_entities`, `person_credits`, or the `people` heap.
         {
             let mut conn = capture.acquire().await.unwrap();
             conn.clear_cached_statements().await.unwrap();
@@ -591,7 +594,7 @@ async fn persons_fast_path_explain_uses_ascii_sort_index_without_seq_scans() {
 
         let count_statements: Vec<String> = sqlx::query_scalar(
             "SELECT statement FROM pg_prepared_statements
-             WHERE statement LIKE '%FROM people p%'
+             WHERE statement LIKE '%FROM person_library_credits%'
                AND statement NOT LIKE '%pg_prepared_statements%'",
         )
         .fetch_all(&capture)
@@ -604,7 +607,7 @@ async fn persons_fast_path_explain_uses_ascii_sort_index_without_seq_scans() {
         );
 
         let count_explain_row = sqlx::query(sqlx::AssertSqlSafe(format!(
-            "EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, FORMAT JSON) {}",
+            "EXPLAIN (ANALYZE, BUFFERS, COSTS OFF, TIMING OFF, SUMMARY OFF, FORMAT JSON) {}",
             count_statements[0]
         )))
         .bind(&visible)
@@ -616,26 +619,35 @@ async fn persons_fast_path_explain_uses_ascii_sort_index_without_seq_scans() {
         assert!(
             count_nodes
                 .iter()
-                .any(|node| node["Relation Name"].as_str() == Some("people")),
-            "fast count must query people:\n{count_plan:#}"
+                .any(|node| node["Relation Name"].as_str() == Some("person_library_credits")),
+            "fast count must query person_library_credits:\n{count_plan:#}"
         );
+        let used_people_cover_ios = count_nodes.iter().any(|node| {
+            node["Node Type"].as_str() == Some("Index Only Scan")
+                && node["Index Name"].as_str() == Some("people_identity_name_cover_idx")
+                && node["Heap Fetches"].as_f64() == Some(0.0)
+        });
         assert!(
-            count_nodes
-                .iter()
-                .any(|node| node["Relation Name"].as_str() == Some("person_credits")),
-            "fast count must filter via person_credits:\n{count_plan:#}"
+            used_people_cover_ios,
+            "fast count must use Index Only Scan (0 heap fetches) on people_identity_name_cover_idx:\n{count_plan:#}"
         );
         for node in &count_nodes {
             let rel = node["Relation Name"].as_str();
-            assert_ne!(
-                rel,
-                Some("media_entities"),
-                "fast count must not touch media_entities:\n{count_plan:#}"
+            assert!(
+                !matches!(rel, Some("media_entities" | "person_credits")),
+                "fast count must not touch {rel:?}:\n{count_plan:#}"
             );
+            if rel == Some("people") {
+                assert_eq!(
+                    node["Node Type"].as_str(),
+                    Some("Index Only Scan"),
+                    "fast count must never heap-scan people:\n{count_plan:#}"
+                );
+            }
             assert_ne!(
                 node["Node Type"].as_str(),
                 Some("Sort"),
-                "fast count must avoid full external Sort on credits:\n{count_plan:#}"
+                "fast count must aggregate via HashAggregate without external Sort:\n{count_plan:#}"
             );
         }
     })

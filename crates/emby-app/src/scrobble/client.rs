@@ -220,10 +220,23 @@ pub(super) struct UpstreamOAuthError {
     pub(super) error_description: Option<String>,
 }
 
+pub(super) fn is_progress_too_low_response(text: &str) -> bool {
+    serde_json::from_str::<Value>(text)
+        .ok()
+        .and_then(|value| {
+            value
+                .get("error")
+                .and_then(Value::as_str)
+                .map(|err| err.eq_ignore_ascii_case("progress_too_low"))
+        })
+        .unwrap_or(false)
+}
+
 #[derive(Debug, Clone)]
 pub struct ScrobbleActionResult {
     pub action: String,
     pub duplicate: bool,
+    pub progress_too_low: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -858,6 +871,14 @@ impl ScrobbleClient {
             return Ok(ScrobbleActionResult {
                 action: "duplicate".into(),
                 duplicate: true,
+                progress_too_low: false,
+            });
+        }
+        if status == StatusCode::UNPROCESSABLE_ENTITY && is_progress_too_low_response(&text) {
+            return Ok(ScrobbleActionResult {
+                action: "progress_too_low".into(),
+                duplicate: false,
+                progress_too_low: true,
             });
         }
         ensure_success(status, &text)?;
@@ -870,6 +891,7 @@ impl ScrobbleClient {
         Ok(ScrobbleActionResult {
             action,
             duplicate: false,
+            progress_too_low: false,
         })
     }
 
@@ -1515,5 +1537,19 @@ mod tests {
         );
 
         server.abort();
+    }
+
+    #[test]
+    fn recognizes_trakt_422_progress_too_low_response_only() {
+        assert!(super::is_progress_too_low_response(
+            r#"{"error":"progress_too_low"}"#
+        ));
+        assert!(super::is_progress_too_low_response(
+            r#"{"error":"PROGRESS_TOO_LOW","description":"progress < 1%"}"#
+        ));
+        assert!(!super::is_progress_too_low_response(
+            r#"{"error":"validation_failed"}"#
+        ));
+        assert!(!super::is_progress_too_low_response("not json"));
     }
 }

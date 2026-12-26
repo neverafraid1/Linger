@@ -57,18 +57,14 @@ pub(super) fn parse_emby_media_source_sidecar(
     }
 
     source_info.run_time_ticks = source_info.run_time_ticks.filter(|ticks| *ticks > 0);
-    Ok(finalize_source(source_info, resolved_target, None))
+    Ok(finalize_source(source_info, resolved_target))
 }
 
-pub(super) fn finalize_source(
-    mut source_info: MediaSourceInfo,
-    target: &str,
-    remote: Option<bool>,
-) -> ProbeResult {
-    let protocol = crate::strm::remote_media_protocol(target).unwrap_or(MediaProtocol::File);
+pub(super) fn finalize_source(mut source_info: MediaSourceInfo, target: &str) -> ProbeResult {
+    let protocol = MediaProtocol::for_path(target);
     source_info.id = Some(generate_source_id(target));
     source_info.path = Some(target.to_owned());
-    source_info.is_remote = remote.unwrap_or(!matches!(protocol, MediaProtocol::File));
+    source_info.is_remote = protocol.is_remote();
     source_info.protocol = Some(protocol);
     source_info.source_type = Some(MediaSourceType::Default);
     source_info.supports_transcoding = true;
@@ -245,7 +241,6 @@ fn parse_ffprobe_json_sidecar(value: &Value, resolved_target: &str) -> Result<Pr
             ..Default::default()
         },
         resolved_target,
-        None,
     ))
 }
 

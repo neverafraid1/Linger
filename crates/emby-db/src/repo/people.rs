@@ -202,6 +202,26 @@ async fn query_people_count(
     search_term: Option<&str>,
     enable_chinese_search: bool,
 ) -> AppResult<i64> {
+    if library_ids.is_empty() {
+        return Ok(0);
+    }
+    let has_search = search_term.map(str::trim).is_some_and(|v| !v.is_empty());
+    let has_policy = policy.parental_rating_limit.is_some()
+        || normalize_policy_tags(policy.blocked_tags).is_some();
+    if favorite.is_none() && !has_search && !has_policy {
+        return Ok(sqlx::query_scalar(
+            r#"SELECT COUNT(*)::BIGINT
+                 FROM (
+                     SELECT DISTINCT identity_key
+                       FROM person_library_credits
+                      WHERE library_id = ANY($1)
+                 ) plc
+                 JOIN people p ON p.identity_key = plc.identity_key"#,
+        )
+        .bind(library_ids)
+        .fetch_one(pool)
+        .await?);
+    }
     let mut qb = QueryBuilder::<Postgres>::new("SELECT COUNT(*) FROM people AS person");
     push_people_where(
         &mut qb,

@@ -121,3 +121,40 @@ pub(super) async fn import_library_artwork(
     }
     Ok(())
 }
+
+/// Shared cancellation-aware primary-artwork import stage for both media
+/// libraries and the system `boxsets` collection library. Returns `false` when
+/// cancelled so the caller exits immediately without marking the library done.
+pub(super) async fn import_library_artwork_stage(
+    state: &AppState,
+    source: &SourceEmby,
+    source_library: &SourceLibrary,
+    library_id: i64,
+    library_failed: &mut bool,
+    cancel_rx: &mut ImportCancellation,
+    reporter: &mut ProgressReporter<'_>,
+) -> bool {
+    let artwork = import_library_artwork(state, source, source_library, library_id);
+    let Some(result) = until_cancelled(cancel_rx, artwork).await else {
+        return false;
+    };
+    if let Err(error) = result {
+        reporter
+            .progress
+            .record_library_failure("artwork", source_library, &error);
+        *library_failed = true;
+        reporter.progress.enter_phase(
+            "artwork",
+            Some(&source_library.name),
+            Some("Library"),
+            format!("媒体库 {} 的封面导入失败：{}", source_library.name, error),
+        );
+        tracing::warn!(
+            library = %source_library.name,
+            %error,
+            "Emby import could not import library artwork"
+        );
+        reporter.report_progress(true).await;
+    }
+    true
+}

@@ -780,7 +780,25 @@ async fn deliver_playback(
     let Some((mut payload, label)) = build_scrobble_media_payload(&target) else {
         return;
     };
-    payload["progress"] = json!((progress * 100.0).round() / 100.0);
+    let rounded_progress = (progress * 100.0).round() / 100.0;
+    // Trakt's `/scrobble/pause` endpoint rejects bookmarks below 1% progress
+    // with `HTTP 422 {"error":"progress_too_low"}`. Skip the wasted request
+    // upfront for Trakt pauses; `/scrobble/stop` still runs (and 422
+    // `progress_too_low` responses are handled benignly by the client).
+    if kind == ScrobblePlaybackKind::Pause
+        && policy.provider == crate::scrobble::ScrobbleProvider::Trakt
+        && rounded_progress < 1.0
+    {
+        debug!(
+            user_id = %policy.user_id,
+            provider = %policy.provider,
+            %item_id,
+            progress = rounded_progress,
+            "Skipping Trakt scrobble.pause below 1% minimum progress threshold"
+        );
+        return;
+    }
+    payload["progress"] = json!(rounded_progress);
 
     let action_path = playback_action_path(kind);
     let ctx = policy.request_context(app_state, rate_budget);
@@ -833,6 +851,8 @@ async fn handle_playback_scrobble_outcome(
         Ok(res) => {
             let detail = if res.duplicate {
                 format!("{label} ({progress:.1}%) — 1 小时内重复上报已幂等跳过")
+            } else if res.progress_too_low {
+                format!("{label} ({progress:.1}%) — 进度低于 1%，上游跳过保存进度")
             } else {
                 format!("{label} ({progress:.1}%) → {}", res.action)
             };
@@ -847,7 +867,7 @@ async fn handle_playback_scrobble_outcome(
             if should_deliver_multi_episode_completion_tail(
                 kind,
                 played_to_completion,
-                res.duplicate,
+                res.duplicate || res.progress_too_low,
             ) {
                 deliver_multi_episode_completion_tail(
                     app_state,

@@ -369,6 +369,16 @@ pub(super) fn strip_chapter_image_fields(chapters: JsonValue) -> JsonValue {
 /// media file is replaced in-place with a different file size) so subsequent
 /// scan or on-demand playback re-probes fresh codecs, dimensions, and streams.
 pub async fn invalidate_media_info_for_version(pool: &PgPool, id: i64) -> AppResult<()> {
+    replace_media_content(pool, id, None).await
+}
+
+/// Replace the target and invalidate facts about the old asset in one write.
+/// A failed update leaves the old target in place for the next scan to retry.
+pub async fn replace_media_content(
+    pool: &PgPool,
+    id: i64,
+    new_target: Option<&str>,
+) -> AppResult<()> {
     let mut tx = begin_version_change(pool, &[id]).await?;
     let (raw_streams, raw_chapters): (JsonValue, JsonValue) = sqlx::query_as(
         "SELECT media_streams, chapters FROM media_versions WHERE id = $1 FOR NO KEY UPDATE",
@@ -388,6 +398,7 @@ pub async fn invalidate_media_info_for_version(pool: &PgPool, id: i64) -> AppRes
                media_sources = '[]'::jsonb,
                media_streams = $2,
                chapters = $3,
+               strm_target = COALESCE($4, strm_target),
                video_codec = NULL,
                audio_codec = NULL,
                width = NULL,
@@ -403,36 +414,25 @@ pub async fn invalidate_media_info_for_version(pool: &PgPool, id: i64) -> AppRes
     .bind(id)
     .bind(JsonValue::Array(streams))
     .bind(chapters)
+    .bind(new_target)
     .execute(&mut *tx)
     .await?;
     tx.commit().await?;
     Ok(())
 }
 
-/// Patch the latest sources so a scan cannot restore stale nested MediaStreams.
-pub async fn update_strm_target(
-    pool: &PgPool,
-    id: i64,
-    strm_target: &str,
-    edit_sources: impl FnOnce(&JsonValue) -> JsonValue,
-) -> AppResult<()> {
-    let mut tx = pool.begin().await?;
-    let sources = sqlx::query_scalar::<_, JsonValue>(
-        "SELECT media_sources FROM media_versions WHERE id = $1 FOR UPDATE",
-    )
-    .bind(id)
-    .fetch_optional(&mut *tx)
-    .await?
-    .ok_or_else(|| AppError::NotFound(format!("Item {id} not found")))?;
-    sqlx::query(
-        "UPDATE media_versions SET strm_target = $2, media_sources = $3, date_modified = NOW()
-         WHERE id = $1",
+/// A signed URL refresh changes only the typed target. Source JSON is a
+/// probe snapshot, never the authority for a STRM item's current path.
+pub async fn update_strm_target(pool: &PgPool, id: i64, strm_target: &str) -> AppResult<()> {
+    let result = sqlx::query(
+        "UPDATE media_versions SET strm_target = $2, date_modified = NOW() WHERE id = $1",
     )
     .bind(id)
     .bind(strm_target)
-    .bind(edit_sources(&sources))
-    .execute(&mut *tx)
+    .execute(pool)
     .await?;
-    tx.commit().await?;
+    if result.rows_affected() == 0 {
+        return Err(AppError::NotFound(format!("Item {id} not found")));
+    }
     Ok(())
 }

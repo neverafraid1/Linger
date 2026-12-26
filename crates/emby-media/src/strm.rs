@@ -48,10 +48,7 @@ pub enum MediaSource {
 impl MediaSource {
     /// Parse the content of a .strm file and return the appropriate MediaSource.
     pub fn from_strm_content(content: &str) -> AppResult<Self> {
-        let line = content
-            .lines()
-            .map(str::trim)
-            .find(|l| !l.is_empty())
+        let line = first_target(content)
             .ok_or_else(|| AppError::ValidationError("STRM file is empty".into()))?;
 
         if is_remote_media_url(line) {
@@ -93,7 +90,7 @@ impl MediaSource {
     /// disagree about the same STRM entry.
     pub fn from_resolved_strm_target(target: impl Into<String>) -> Self {
         let target = target.into();
-        if target.contains("://") {
+        if is_remote_target(&target) {
             Self::Remote { url: target }
         } else {
             Self::Local {
@@ -103,28 +100,27 @@ impl MediaSource {
     }
 }
 
-/// Resolves the first non-empty line of a STRM file relative to the STRM
-/// file itself. URLs remain remote, while a relative filesystem target is
-/// resolved from the `.strm` parent directory.
-pub fn resolve_strm_target(strm_path: &std::path::Path, content: &str) -> Option<MediaSource> {
-    let target = content
+fn first_target(content: &str) -> Option<&str> {
+    content
+        .trim_start_matches('\u{feff}')
         .lines()
         .map(str::trim)
-        .find(|line| !line.is_empty())?;
-    if target.contains("://") {
+        .find(|line| !line.is_empty())
+}
+
+/// All URL schemes are remote for filesystem and extraction decisions.
+/// The smaller set of supported live inputs is checked by `is_remote_media_url`.
+pub fn is_remote_target(target: &str) -> bool {
+    target.contains("://")
+}
+
+/// Resolve relative files against their wrapper, preserving URLs verbatim.
+pub fn resolve_strm_target(strm_path: &Path, content: &str) -> Option<MediaSource> {
+    let target = first_target(content)?;
+    if is_remote_target(target) || is_local_path(target) {
         return Some(MediaSource::from_resolved_strm_target(target));
     }
-    let path = if is_local_path(target) {
-        PathBuf::from(target)
-    } else {
-        strm_path
-            .parent()
-            .unwrap_or_else(|| std::path::Path::new(""))
-            .join(target)
-    };
-    Some(MediaSource::from_resolved_strm_target(
-        path.to_string_lossy().into_owned(),
-    ))
+    Some(MediaSource::local(strm_path.parent()?.join(target)))
 }
 
 /// Determine if a string looks like a local filesystem path.
@@ -135,19 +131,10 @@ pub fn resolve_strm_target(strm_path: &std::path::Path, content: &str) -> Option
 /// - Windows UNC paths:      `\\server\share\movie.mkv`  or  `//server/share/movie.mkv`
 /// - Any path `std::path::Path::is_absolute()` considers absolute
 fn is_local_path(s: &str) -> bool {
-    // UNC: \\server\share or //server/share (not http://)
-    if (s.starts_with("\\\\") || s.starts_with("//"))
-        && !s.starts_with("http://")
-        && !s.starts_with("https://")
-    {
-        return true;
-    }
-    if looks_like_windows_drive_path(s) {
-        return true;
-    }
-    // Delegate everything else to the standard library.
-    // On Unix this catches `/…`; on Windows it catches `C:\…`, `C:/…`, `/…`.
-    std::path::Path::new(s).is_absolute()
+    s.starts_with("\\\\")
+        || s.starts_with("//")
+        || looks_like_windows_drive_path(s)
+        || Path::new(s).is_absolute()
 }
 
 fn looks_like_windows_drive_path(target: &str) -> bool {
@@ -255,6 +242,11 @@ impl StrmRelayHandler {
     /// Relay a remote URL, forwarding an optional Range header.
     /// Returns (status_code, content_type, content_length, byte_stream).
     pub async fn relay(&self, url: &str, range_header: Option<&str>) -> AppResult<RelayResponse> {
+        if !matches!(remote_media_protocol(url), Some(MediaProtocol::Http)) {
+            return Err(AppError::ValidationError(
+                "Direct relay requires an HTTP(S) URL".into(),
+            ));
+        }
         let client = self.client.as_ref().map_err(|error| {
             AppError::InternalError(format!("Failed to build STRM HTTP client: {error}"))
         })?;
@@ -281,7 +273,8 @@ impl StrmRelayHandler {
 
             let resp = response.map_err(|err| {
                 AppError::InternalError(format!(
-                    "STRM direct relay request failed for '{safe_url}': {err}"
+                    "STRM direct relay request failed for '{safe_url}': {}",
+                    err.without_url()
                 ))
             })?;
             if !resp.status().is_success() && resp.status().as_u16() != 206 {
@@ -346,6 +339,34 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     static PROXY_ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    #[test]
+    fn catalog_classification_does_not_expand_live_protocols() {
+        for (path, protocol) in [
+            ("file:///mnt/media/movie.mkv", MediaProtocol::Http),
+            ("FTP://server/movie", MediaProtocol::Ftp),
+            ("mms://server/movie", MediaProtocol::Mms),
+            ("s3://bucket/movie", MediaProtocol::Http),
+        ] {
+            assert_eq!(MediaProtocol::for_path(path), protocol);
+            assert!(MediaSource::from_resolved_strm_target(path).is_remote());
+            assert!(!is_remote_media_url(path));
+        }
+        for (path, expected) in [
+            ("http://origin/item", MediaProtocol::Http),
+            ("rtsp://camera/stream", MediaProtocol::Rtsp),
+            ("/mnt/movie", MediaProtocol::File),
+        ] {
+            assert_eq!(MediaProtocol::for_path(path), expected);
+            assert_eq!(
+                MediaSource::from_resolved_strm_target(path).is_remote(),
+                expected.is_remote()
+            );
+        }
+        let source =
+            resolve_strm_target(Path::new("/shows/link.strm"), "\u{feff} \n movie.mkv").unwrap();
+        assert_eq!(source.as_ffmpeg_input(), "/shows/movie.mkv");
+    }
 
     #[test]
     fn parse_https_url() {

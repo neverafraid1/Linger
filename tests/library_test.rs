@@ -1117,7 +1117,6 @@ async fn test_p0_data_safety_refresh_chapters_strm_and_task_triggers() {
         &pool,
         item_id,
         "https://cdn.example.invalid/stream.mkv",
-        |_| serde_json::json!([]),
     )
     .await
     .unwrap();
@@ -1437,14 +1436,9 @@ async fn test_xhigh_review_regressions() {
     assert_eq!(tag_body["Items"][0]["Id"], ep1_pub.to_string());
 
     // 2. update_tv_episode_structure preserves LockData & never copies StrmTarget to media_entities
-    emby_db::repo::items::update_strm_target(
-        &pool,
-        ep1_id,
-        "https://cdn.example.invalid/ep1.mkv",
-        |_| serde_json::json!([]),
-    )
-    .await
-    .unwrap();
+    emby_db::repo::items::update_strm_target(&pool, ep1_id, "https://cdn.example.invalid/ep1.mkv")
+        .await
+        .unwrap();
     emby_db::repo::items::update_tv_episode_structure(
         &pool,
         ep1_id,
@@ -1869,7 +1863,6 @@ async fn test_stage4_consolidation_regressions() {
         &pool,
         movie_id,
         "https://cdn.example.invalid/stage4.mp4",
-        |_| serde_json::json!([]),
     )
     .await
     .unwrap();

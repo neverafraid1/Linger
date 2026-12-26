@@ -878,23 +878,18 @@ async fn finish_media_library(
         reporter.dirty_libraries.remove(&library_id);
     }
 
-    let artwork = import_library_artwork(state, source, source_library, library_id);
-    let Some(result) = until_cancelled(cancel_rx, artwork).await else {
+    if !super::artwork::import_library_artwork_stage(
+        state,
+        source,
+        source_library,
+        library_id,
+        &mut library_failed,
+        cancel_rx,
+        reporter,
+    )
+    .await
+    {
         return;
-    };
-    if let Err(error) = result {
-        reporter
-            .progress
-            .record_library_failure("artwork", source_library, &error);
-        library_failed = true;
-        reporter.progress.enter_phase(
-            "artwork",
-            Some(&source_library.name),
-            Some("Library"),
-            format!("媒体库 {} 的封面导入失败：{}", source_library.name, error),
-        );
-        tracing::warn!(library = %source_library.name, %error, "Emby import could not import library artwork");
-        reporter.report_progress(true).await;
     }
 
     reporter

@@ -75,3 +75,14 @@ docker build --build-arg BUILD_MODE=debug \
 ```
 
 贡献规范见根目录 `AGENTS.md`。
+
+## 封面字体与授权文件
+
+`docker/fonts.sha256` 每行记录最终文件的 SHA-256、相对路径和固定版本的下载地址。
+更新字体时同时核对授权文件。Google Fonts 使用完整提交 SHA，其他上游使用版本标签。
+ZIP 地址可用 `#路径` 指定成员，默认成员名与目标路径相同。摘要针对解压后的文件。
+
+主分支 CI 按清单摘要预热 Actions 缓存。发版时 `fonts` 任务逐个核验缓存，缺失或损坏的
+文件由 `docker/prepare-fonts.sh` 补齐。两个架构共用该任务上传的一份产物，通过
+`fonts-assets` 构建上下文注入，镜像内的 `/app/fonts` 会再次核验。普通本地
+`docker build` 由 Dockerfile 在构建机架构下执行同一脚本，无需预备目录。

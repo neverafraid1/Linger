@@ -9,6 +9,7 @@ import { Select } from '../components/ui/select'
 import { Switch, SwitchRow } from '../components/ui/switch'
 import { formatDateTime } from '../lib/format'
 import { useCachedList } from '../lib/useCachedList'
+import { useLibraries } from '../lib/useLibraries'
 import { cn } from '../lib/utils'
 import {
   buildDirectLinkTest,
@@ -39,9 +40,7 @@ function OutcomeBadge({ outcome }: { outcome: string }) {
 }
 
 function LibraryPicker({ ids, onChange }: { ids: string[]; onChange: (ids: string[]) => void }) {
-  const { items, hasLoaded, loading, load, error } = useCachedList('direct-link:libraries', {
-    fetchPage: api.getLibraries,
-  })
+  const { items, hasLoaded, loading, load, error } = useLibraries()
   const names = directLinkLibraries(items)
   for (const id of ids) {
     if (!names.has(id)) names.set(id, `媒体库 #${id}`)

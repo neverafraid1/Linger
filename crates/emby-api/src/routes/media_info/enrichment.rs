@@ -108,7 +108,7 @@ fn media_info_is_missing(row: &emby_db::models::MediaItemRow) -> bool {
         });
     let is_remote = row
         .play_path()
-        .is_some_and(|p| p.trim_start().contains("://"));
+        .is_some_and(emby_media::strm::is_remote_target);
     !media_info_facts_are_complete(is_remote, size, has_audio_or_video)
 }
 

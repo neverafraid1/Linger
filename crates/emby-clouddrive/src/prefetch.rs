@@ -144,14 +144,41 @@ impl PlaybackInstanceKey {
     }
 }
 
+/// At most one next-file request per playing instance. The attempt budget
+/// belongs to the hint itself, not to periodic playback heartbeats.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NextHint {
+    Ready(u8),
+    InFlight(u8),
+    Done,
+}
+
+impl NextHint {
+    fn begin(&mut self) -> bool {
+        let Self::Ready(remaining) = *self else {
+            return false;
+        };
+        *self = Self::InFlight(remaining);
+        true
+    }
+
+    fn failed(&mut self) {
+        if let Self::InFlight(remaining) = *self {
+            *self = if remaining > 1 {
+                Self::Ready(remaining - 1)
+            } else {
+                Self::Done
+            };
+        }
+    }
+}
+
 struct ActivePlaybackInstance {
     generation: u64,
     canon_server_path: String,
     cloud_path: Option<String>,
     last_seen: Instant,
-    next_hint_done: bool,
-    next_hint_in_flight: bool,
-    next_hint_attempts: u8,
+    next_hint: NextHint,
 }
 
 #[derive(Debug, Clone)]
@@ -279,9 +306,7 @@ impl PrefetchState {
                 canon_server_path: canon_path,
                 cloud_path: preserved_cloud_path,
                 last_seen: now,
-                next_hint_done: false,
-                next_hint_in_flight: false,
-                next_hint_attempts: 0,
+                next_hint: NextHint::Ready(MAX_NEXT_HINT_ATTEMPTS),
             },
         );
         let released = prev
@@ -636,21 +661,8 @@ impl PlaybackPrefetchService {
         let inst = guard.instances.get_mut(&key)?;
         inst.last_seen = now;
         let generation = inst.generation;
-        let cached_cloud_path = inst.cloud_path.clone();
-
-        let trigger_next_hint = if past_threshold
-            && !inst.next_hint_done
-            && !inst.next_hint_in_flight
-            && inst.next_hint_attempts < MAX_NEXT_HINT_ATTEMPTS
-        {
-            inst.next_hint_in_flight = true;
-            true
-        } else {
-            false
-        };
-
-        if cached_cloud_path.is_some() && !trigger_next_hint && released_previous_cloud.is_none() {
-            // Fast path: instance is already resolved and not due for next-file hint.
+        let trigger_next_hint = past_threshold && inst.next_hint.begin();
+        if inst.cloud_path.is_some() && !trigger_next_hint && released_previous_cloud.is_none() {
             return None;
         }
 
@@ -658,7 +670,7 @@ impl PlaybackPrefetchService {
             key,
             canon_path: canon,
             generation,
-            cached_cloud_path,
+            cached_cloud_path: inst.cloud_path.clone(),
             trigger_next_hint,
             released_previous_cloud,
         })
@@ -682,8 +694,7 @@ impl PlaybackPrefetchService {
                     let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
                     if let Some(inst) = guard.current_instance_mut(&action.key, action.generation) {
                         if action.trigger_next_hint {
-                            inst.next_hint_in_flight = false;
-                            inst.next_hint_attempts = inst.next_hint_attempts.saturating_add(1);
+                            inst.next_hint.failed();
                         }
                         if inst.cloud_path.is_none() {
                             guard.instances.remove(&action.key);
@@ -708,11 +719,10 @@ impl PlaybackPrefetchService {
         let finish_attempt = |err: Option<String>| {
             let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(inst) = guard.current_instance_mut(&action.key, action.generation) {
-                inst.next_hint_in_flight = false;
                 if err.is_none() {
-                    inst.next_hint_done = true;
+                    inst.next_hint = NextHint::Done;
                 } else {
-                    inst.next_hint_attempts = inst.next_hint_attempts.saturating_add(1);
+                    inst.next_hint.failed();
                 }
             }
             if let Some(message) = err {
@@ -724,10 +734,12 @@ impl PlaybackPrefetchService {
             finish_attempt(None);
             return;
         };
-        if parent.is_empty() || current_name.is_empty() {
+        if current_name.is_empty() {
             finish_attempt(None);
             return;
         }
+
+        let parent = if parent.is_empty() { "/" } else { parent };
 
         // Stream only video filenames (ignoring .nfo, .srt, artwork) without buffering full file objects.
         let mut scanned = 0;
@@ -777,13 +789,13 @@ impl PlaybackPrefetchService {
                 )
             {
                 if let Some(inst) = guard.current_instance_mut(&action.key, action.generation) {
-                    inst.next_hint_in_flight = false;
+                    inst.next_hint = NextHint::Done;
                 }
                 return;
             }
         }
 
-        let next_path = format!("{parent}/{next_name}");
+        let next_path = format!("{}/{next_name}", parent.trim_end_matches('/'));
         let request = PrefetchFileRangesRequest {
             path: next_path.clone(),
             ranges: vec![ByteRange {
@@ -799,8 +811,7 @@ impl PlaybackPrefetchService {
             Ok(_) => {
                 let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
                 if let Some(inst) = guard.current_instance_mut(&action.key, action.generation) {
-                    inst.next_hint_in_flight = false;
-                    inst.next_hint_done = true;
+                    inst.next_hint = NextHint::Done;
                 }
                 guard.next_file_hints += 1;
                 guard.record(format!("next {next_path}"));
@@ -925,6 +936,17 @@ mod tests {
         proto::{ByteRange, MountPoint, PrefetchFileRangesRequest},
         test_mock::{MockCloudFile, MockServer, MockState},
     };
+
+    #[test]
+    fn only_failed_hints_can_retry_and_the_budget_is_finite() {
+        let mut hint = super::NextHint::Ready(3);
+        for _ in 0..3 {
+            assert!(hint.begin());
+            assert!(!hint.begin());
+            hint.failed();
+        }
+        assert!(!hint.begin());
+    }
 
     fn base_state() -> Arc<MockState> {
         let state = MockState::new();

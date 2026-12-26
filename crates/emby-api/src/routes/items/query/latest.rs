@@ -228,6 +228,10 @@ pub(in crate::routes::items) async fn get_latest_items(
     ) {
         return Ok(Json(Vec::<Value>::new()).into_response());
     }
+    query.lite_projection = crate::routes::items::can_use_lite_projection_for(
+        ItemProjection::Latest,
+        q.fields.as_deref(),
+    );
     // This projection is static only when the caller explicitly suppresses
     // UserData, does not filter by watched state, and is not evaluating a
     // dynamic virtual library.

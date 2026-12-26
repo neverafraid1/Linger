@@ -1,3 +1,4 @@
+import { useLibraries } from '../lib/useLibraries'
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react'
 import { useNavigate } from 'react-router-dom'
 import {
@@ -55,7 +56,6 @@ import {
 import { cn } from '../lib/utils'
 import { applyLibraryPathChange, libraryFolderState, type LibraryPathChange } from './librariesPathLogic'
 
-const LIBRARIES_CACHE_KEY = 'page:libraries'
 const IMPORT_JOBS_CACHE_KEY = 'page:libraries:jobs'
 
 import {
@@ -703,55 +703,32 @@ function libraryOptionsDraft(library: Library): LibraryOptions {
   }
 }
 
-function isPhysicalMediaLibrary(lib: Library): boolean {
-  return !lib.IsVirtual && lib.CollectionType?.toLowerCase() !== 'boxsets'
-}
-
 export default function LibrariesPage() {
   const { toast, confirm, confirmDelete, prompt } = useFeedback()
-  const cachedLibraries = getCachedView<Library[]>(LIBRARIES_CACHE_KEY)
-  const [libraries, setLibraries] = useState<Library[]>(() => cachedLibraries || [])
+  const {
+    items: libraries, load: loadLibraries, updateItems: updateLibraries, loading,
+    physicalLibraries, hasLoaded, refreshed, error: libraryError,
+  } = useLibraries()
   const [importJobs, setImportJobs] = useState<EmbyImportJob[]>(() => getCachedView<EmbyImportJob[]>(IMPORT_JOBS_CACHE_KEY) || [])
-  const [loading, setLoading] = useState(true)
-  const [hasLoaded, setHasLoaded] = useState(false)
-  const librariesSeqRef = useRef(0)
   const [scanning, setScanning] = useState(false)
   const [scanningLibraryId, setScanningLibraryId] = useState<string | null>(null)
   const navigate = useNavigate()
   const [showCreate, setShowCreate] = useState(false)
   const [coverDialog, setCoverDialog] = useState<CoverDialogState>(null)
   const [editor, setEditor] = useState<LibraryEditor | null>(null)
-  const physicalLibraries = useMemo(() => libraries.filter(isPhysicalMediaLibrary), [libraries])
   const hasVirtualLibraries = useMemo(() => libraries.some(lib => Boolean(lib.IsVirtual)), [libraries])
   const selectedLibrary = physicalLibraries.find(lib => lib.Id === editor?.id)
   const [savingOptions, setSavingOptions] = useState(false)
-  const [error, setError] = useState('')
-
-  const loadLibraries = useCallback(async () => {
-    const seq = ++librariesSeqRef.current
-    setLoading(true)
-    setError('')
-    try {
-      const { Items } = await api.getLibraries()
-      if (seq !== librariesSeqRef.current) return
-      setLibraries(Items)
-      setCachedView(LIBRARIES_CACHE_KEY, Items)
-      setHasLoaded(true)
-      setEditor(current => current && Items.some(lib => isPhysicalMediaLibrary(lib) && lib.Id === current.id) ? current : null)
-    } catch (err) {
-      if (seq === librariesSeqRef.current) {
-        setError(err instanceof Error ? err.message : '媒体库加载失败')
-      }
-    } finally {
-      if (seq === librariesSeqRef.current) setLoading(false)
-    }
-  }, [])
+  const [importError, setImportError] = useState('')
+  const error = libraryError || importError
+  useEffect(() => {
+    if (refreshed && !selectedLibrary) setEditor(null)
+  }, [refreshed, selectedLibrary])
 
   function commitLibraryChange(id: string, update: (library: Library) => Library) {
     // Keep successful writes even if reconciliation fails. The new GET supersedes older reads.
-    setLibraries(current => current.map(lib => lib.Id === id ? update(lib) : lib))
-    deleteCachedView(LIBRARIES_CACHE_KEY)
     invalidateLibraryRelatedCaches()
+    updateLibraries(current => current.map(lib => lib.Id === id ? update(lib) : lib))
     void loadLibraries()
   }
 
@@ -773,6 +750,7 @@ export default function LibrariesPage() {
           job => isLibraryMigrationJob(job) && (job.State === 'Queued' || job.State === 'Running'),
         )
         knownImportJobIdsRef.current = new Set(jobs.map(job => job.Id))
+        setImportError('')
         setImportJobs(jobs)
         setCachedView(IMPORT_JOBS_CACHE_KEY, jobs)
         if (hadActiveImportRef.current && !nextHasActive) {
@@ -781,7 +759,7 @@ export default function LibrariesPage() {
         }
       } catch (err) {
         if (seq !== importJobsSeqRef.current) return
-        if (surfaceError) setError(err instanceof Error ? err.message : '导入任务状态加载失败')
+        if (surfaceError) setImportError(err instanceof Error ? err.message : '导入任务状态加载失败')
       }
     },
     [loadLibraries],
@@ -790,14 +768,12 @@ export default function LibrariesPage() {
   const poller = useMemo(() => createSingleFlightPoller(readImportJobs), [readImportJobs])
   const loadImportJobs = poller.refresh
   useEffect(() => {
-    void loadLibraries()
     poller.start()
     return () => {
       poller.stop()
-      librariesSeqRef.current++
       importJobsSeqRef.current++
     }
-  }, [loadLibraries, poller])
+  }, [poller])
 
   useEffect(() => {
     return subscribeAdminEvents(event => {
@@ -886,7 +862,6 @@ export default function LibrariesPage() {
       remove: () => api.deleteLibrary(lib.Id),
       onSuccess: () => {
         invalidateLibraryRelatedCaches()
-        deleteCachedView(LIBRARIES_CACHE_KEY)
         toast.success('已删除媒体库')
         void loadLibraries()
       },
@@ -904,7 +879,6 @@ export default function LibrariesPage() {
     try {
       await api.renameLibrary(lib.Id, next)
       invalidateLibraryRelatedCaches()
-      deleteCachedView(LIBRARIES_CACHE_KEY)
       toast.success('已重命名')
       loadLibraries()
     } catch (err) {
@@ -933,7 +907,6 @@ export default function LibrariesPage() {
 
   function refreshCovers() {
     invalidateLibraryRelatedCaches()
-    deleteCachedView(LIBRARIES_CACHE_KEY)
     void loadLibraries()
   }
 
@@ -990,7 +963,7 @@ export default function LibrariesPage() {
       {error && (
         <AlertBanner
           tone="error"
-          action={!hasLoaded && <Button size="sm" onClick={() => void loadLibraries()}>重试</Button>}
+          action={<Button size="sm" onClick={() => libraryError ? void loadLibraries() : loadImportJobs()}>重试</Button>}
         >
           {error}
         </AlertBanner>
@@ -998,7 +971,7 @@ export default function LibrariesPage() {
 
       <ImportJobsPanel jobs={importJobs} onDismiss={job => void handleDismissImportJob(job)} />
 
-      {loading && !hasLoaded && !cachedLibraries ? (
+      {loading && !hasLoaded ? (
         <LoadingState />
       ) : physicalLibraries.length === 0 ? (
         <Card>
@@ -1069,7 +1042,7 @@ export default function LibrariesPage() {
                   <Button
                     variant="secondary"
                     size="sm"
-                    disabled={!hasLoaded || loading || savingOptions}
+                    disabled={!refreshed || loading || savingOptions}
                     onClick={() => setEditor({ kind: 'folders', id: lib.Id })}
                   >
                     <FolderCog className="h-3.5 w-3.5" />
@@ -1078,7 +1051,7 @@ export default function LibrariesPage() {
                   <Button
                     variant="secondary"
                     size="sm"
-                    disabled={!hasLoaded || loading || savingOptions}
+                    disabled={!refreshed || loading || savingOptions}
                     onClick={() => setEditor({
                       kind: 'options',
                       id: lib.Id,
@@ -1128,7 +1101,6 @@ export default function LibrariesPage() {
           onClose={() => setShowCreate(false)}
           onCreated={() => {
             invalidateLibraryRelatedCaches()
-            deleteCachedView(LIBRARIES_CACHE_KEY)
             loadLibraries()
           }}
         />

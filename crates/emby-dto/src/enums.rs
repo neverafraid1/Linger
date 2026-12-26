@@ -82,6 +82,29 @@ pub enum MediaProtocol {
     Mms,
 }
 
+impl MediaProtocol {
+    /// Emby has no catch-all URL protocol. Represent custom schemes as
+    /// remote Http for catalog compatibility, never as local files.
+    pub fn for_path(path: &str) -> Self {
+        let Some((scheme, _)) = path.trim_start().split_once("://") else {
+            return Self::File;
+        };
+        match scheme.to_ascii_lowercase().as_str() {
+            "rtmp" => Self::Rtmp,
+            "rtsp" => Self::Rtsp,
+            "udp" => Self::Udp,
+            "rtp" => Self::Rtp,
+            "ftp" => Self::Ftp,
+            "mms" => Self::Mms,
+            _ => Self::Http,
+        }
+    }
+
+    pub fn is_remote(&self) -> bool {
+        *self != Self::File
+    }
+}
+
 /// Emby enum: `MediaSourceType`
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 pub enum MediaSourceType {

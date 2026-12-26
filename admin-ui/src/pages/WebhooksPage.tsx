@@ -14,7 +14,6 @@ import {
 } from 'lucide-react'
 import {
   api,
-  type Library,
   type NotificationCategoryInfo,
   type NotificationSampleInfo,
   type User,
@@ -22,6 +21,7 @@ import {
   type WebhookDeliveryRecord,
 } from '../api'
 import { collectAllPages } from '../lib/pagination'
+import { useLibraries } from '../lib/useLibraries'
 import { useFeedback } from '../components/Feedback'
 import { Button, RefreshButton } from '../components/ui/button'
 import {
@@ -212,7 +212,7 @@ export default function WebhooksPage() {
   const [entries, setEntries] = useState<UserNotificationInfo[]>([])
   const [categories, setCategories] = useState<NotificationCategoryInfo[]>([])
   const [users, setUsers] = useState<User[]>([])
-  const [libraries, setLibraries] = useState<Library[]>([])
+  const { items: libraries, error: libraryError, load: reloadLibraries, refreshed: librariesReady } = useLibraries()
   const [deliveries, setDeliveries] = useState<WebhookDeliveryRecord[]>([])
 
   const [editorOpen, setEditorOpen] = useState(false)
@@ -233,18 +233,16 @@ export default function WebhooksPage() {
     const seq = ++loadSeqRef.current
     setError('')
     try {
-      const [configured, types, userList, libList, deliveryList] = await Promise.all([
+      const [configured, types, userList, deliveryList] = await Promise.all([
         api.getConfiguredNotifications(),
         api.getNotificationTypes(),
         collectAllPages(api.getUsers, 200),
-        api.getLibraries(),
         api.getWebhookDeliveries(),
       ])
       if (seq !== loadSeqRef.current) return
       setEntries(configured)
       setCategories(types)
       setUsers(userList)
-      setLibraries(libList.Items || [])
       setDeliveries(deliveryList)
     } catch (err) {
       if (seq === loadSeqRef.current) setError(err instanceof Error ? err.message : '无法加载 Webhook 配置')
@@ -451,7 +449,14 @@ export default function WebhooksPage() {
     }
   }
 
-  if (loading) return <LoadingState />
+  if (libraryError) {
+    return (
+      <AlertBanner tone="error" action={<Button size="sm" onClick={() => void reloadLibraries()}>重试</Button>}>
+        {libraryError}
+      </AlertBanner>
+    )
+  }
+  if (loading || !librariesReady) return <LoadingState />
 
   return (
     <div className="space-y-5">

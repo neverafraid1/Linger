@@ -24,15 +24,16 @@ use crate::state::ApiState;
 
 pub(crate) use dto::rows_to_list_dtos_with_server_id;
 pub use dto::{
-    display_media_source_name, normalize_media_sources, normalize_media_streams, row_to_dto,
-    row_to_dto_with_server_id,
+    display_media_source_name, normalize_media_streams, row_to_dto, row_to_dto_with_server_id,
 };
 pub use hierarchy::{
     ItemListOptions, attach_tv_folder_metadata, attach_tv_folder_metadata_for_projection,
     finalize_item_list, next_up_episode_rows, next_up_global_episode_rows,
     next_up_global_scoped_episode_rows,
 };
-pub(crate) use hierarchy::{ListUserData, sort_media_rows_by_requested_ids};
+pub(crate) use hierarchy::{
+    ListUserData, can_use_lite_projection_for, sort_media_rows_by_requested_ids,
+};
 pub use parent::apply_parent_or_library_filter;
 pub(crate) use parent::{ResolvedParent, apply_parent_or_library_filter_detailed};
 pub use people::{

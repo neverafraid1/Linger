@@ -498,10 +498,10 @@ pub async fn list_person_page_fast(
 }
 
 /// Fast count of distinct case-insensitive visible person names across
-/// `visible_library_ids` without joining `media_entities`.
-/// Reads the exact same canonical `people` + `EXISTS (person_credits)` source as
-/// [`list_person_page_fast`] so `TotalRecordCount` always matches paginated items
-/// even when refreshed `people.name` values differ from historical credit names.
+/// `visible_library_ids` using the single-table reference-counted
+/// `person_library_credits` rollup joined against `people_identity_name_cover_idx`
+/// (`Index Only Scan` + `HashAggregate`), avoiding cold heap scans across
+/// multi-million-row `person_credits` and `people`.
 pub async fn count_person_taxonomy_fast(
     pool: &PgPool,
     visible_library_ids: &[i64],
@@ -513,14 +513,13 @@ pub async fn count_person_taxonomy_fast(
         r#"SELECT COUNT(*)::BIGINT
              FROM (
                  SELECT DISTINCT LOWER(BTRIM(p.name))
-                   FROM people p
+                   FROM (
+                       SELECT DISTINCT identity_key
+                         FROM person_library_credits
+                        WHERE library_id = ANY($1)
+                   ) plc
+                   JOIN people p ON p.identity_key = plc.identity_key
                   WHERE BTRIM(p.name) <> ''
-                    AND EXISTS (
-                        SELECT 1
-                          FROM person_credits pc
-                         WHERE pc.identity_key = p.identity_key
-                           AND pc.library_id = ANY($1)
-                    )
              ) AS distinct_names"#,
     )
     .bind(visible_library_ids)

@@ -771,26 +771,6 @@ fn date_encoded_episode_does_not_become_a_truncated_index() {
 }
 
 #[test]
-fn strm_target_protocol_keeps_remote_semantics() {
-    assert_eq!(
-        media_protocol_for_strm_target("http://192.168.1.10:19798/movie.mkv"),
-        ("Http", true)
-    );
-    assert_eq!(
-        media_protocol_for_strm_target("rtsp://camera.example/stream"),
-        ("Rtsp", true)
-    );
-    assert_eq!(
-        media_protocol_for_strm_target("file:///mnt/media/movie.mkv"),
-        ("Http", true)
-    );
-    assert_eq!(
-        media_protocol_for_strm_target("/mnt/media/movie.mkv"),
-        ("File", false)
-    );
-}
-
-#[test]
 fn url_escaped_strm_filename_is_decoded_for_title_parsing_only() {
     let raw = "%E6%B3%95%E5%9B%BD%E8%B4%A9%E6%AF%92%E7%BD%91%20%281971%29";
 
@@ -1126,7 +1106,6 @@ fn hierarchy_metadata_items_are_identified_before_episode_work() {
         image_paths: Vec::new(),
         mediainfo_sidecar_path: None,
         sibling_sidecar_checked: false,
-        force_live_probe: false,
         force_title_search: false,
         is_new: false,
         ..Default::default()
@@ -1147,6 +1126,8 @@ async fn metadata_queue_deduplicates_in_constant_time_and_keeps_local_context() 
         .push(QueuedMetadataItem {
             id,
             name: "Example".into(),
+            metadata: MetadataPlan::Skip,
+            probe: ProbePlan::Live,
             year: Some(2024),
             item_type: "Movie".into(),
             ..Default::default()
@@ -1168,6 +1149,8 @@ async fn metadata_queue_deduplicates_in_constant_time_and_keeps_local_context() 
     assert_eq!(queue.media_items.len(), 1);
     assert_eq!(queue.media_indices.get(&id), Some(&0));
     assert_eq!(queue.media_items[0].name, "Example");
+    assert!(queue.media_items[0].needs_durable_scrape(true));
+    assert_eq!(queue.media_items[0].probe, ProbePlan::Live);
     assert_eq!(
         queue.media_items[0].media_path,
         Some(PathBuf::from("/media/example.mkv"))
@@ -1284,22 +1267,29 @@ fn remote_strm_media_info_is_deferred_until_playback() {
 
 #[test]
 fn strm_target_content_change_ignores_signed_query_token_rotations() {
-    assert!(!strm_target_content_changed(
-        Some("https://cdn.example/video.mkv?sign=old&exp=100"),
-        "https://cdn.example/video.mkv?sign=new&exp=200",
-    ));
-    assert!(!strm_target_content_changed(
-        Some("https://cdn.example/video.mkv#part1"),
-        "https://cdn.example/video.mkv#part2",
-    ));
-    assert!(strm_target_content_changed(
-        Some("https://cdn.example/video_1080p.mkv?sign=old"),
-        "https://cdn.example/video_4k.mkv?sign=new",
-    ));
-    assert!(!strm_target_content_changed(
-        None,
-        "https://cdn.example/video.mkv",
-    ));
+    use SourceChange::*;
+    for (previous, target, expected) in [
+        (None, "https://cdn.example/video.mkv", Updated),
+        (Some("/video.mkv"), "/video.mkv", Unchanged),
+        (
+            Some("https://cdn.example/video.mkv?sign=old&exp=100"),
+            "https://cdn.example/video.mkv?sign=new&exp=200",
+            Updated,
+        ),
+        (
+            Some("https://cdn.example/video.mkv#part1"),
+            "https://cdn.example/video.mkv#part2",
+            Updated,
+        ),
+        (
+            Some("https://cdn.example/video_1080p.mkv?sign=old"),
+            "https://cdn.example/video_4k.mkv?sign=new",
+            Replaced,
+        ),
+        (Some("/film#1.mkv"), "/film#2.mkv", Replaced),
+    ] {
+        assert_eq!(SourceChange::for_strm(previous, target), expected);
+    }
 }
 
 #[test]

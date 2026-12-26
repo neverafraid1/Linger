@@ -1,4 +1,5 @@
 use super::*;
+use emby_core::config::HARDWARE_TOGGLE;
 
 pub(super) async fn get_configuration(
     State(state): State<ApiState>,
@@ -30,6 +31,7 @@ pub(super) async fn get_configuration(
 
     // 从数据库读取其他持久化配置
     let db_settings = emby_db::repo::settings::get_all(&state.db).await?;
+    let hardware = resolved_hardware_acceleration_setting(&db_settings);
     let playback_track_preferences = db_settings
         .get(PLAYBACK_TRACK_PREFERENCES_SETTING_KEY)
         .map(String::as_str)
@@ -131,8 +133,8 @@ pub(super) async fn get_configuration(
         ),
         "ActiveDatabaseMaxConnections": i64::from(state.config.database_max_connections),
         "DatabaseMaxConnectionsEnvOverride": database_max_connections_env_override().is_some(),
-        "HardwareAcceleration": resolved_hardware_acceleration_setting(&db_settings),
-        "EnableHardwareEncoding": resolved_hardware_acceleration_setting(&db_settings) != "none",
+        "HardwareAcceleration": hardware,
+        "EnableHardwareEncoding": hardware != "none",
         "AllowHwTranscodeSoftwareFallback": bool_setting(
             "configuration_section_Encoding_AllowHwTranscodeSoftwareFallback",
             false,
@@ -239,12 +241,12 @@ pub(super) fn stage_bounded_i64(
 fn stage_playback_track_preferences(
     body: &Value,
     db_updates: &mut Vec<(&'static str, Option<String>)>,
-) -> AppResult<Option<PlaybackTrackPreferences>> {
+) -> AppResult<()> {
     let Some(raw) = body.get("PlaybackTrackPreferences") else {
-        return Ok(None);
+        return Ok(());
     };
     if raw.is_null() {
-        return Ok(None);
+        return Ok(());
     }
     if !raw.is_object() {
         return Err(AppError::ValidationError(
@@ -258,77 +260,282 @@ fn stage_playback_track_preferences(
         ))
     })?;
     db_updates.push((PLAYBACK_TRACK_PREFERENCES_SETTING_KEY, Some(encoded)));
-    Ok(Some(prefs))
+    Ok(())
 }
 
-#[expect(
-    clippy::cognitive_complexity,
-    reason = "subproject-3: decompose into emby-app"
-)]
-pub(super) async fn update_configuration(
-    State(state): State<ApiState>,
-    Extension(auth): Extension<AuthenticatedUser>,
-    Json(body): Json<Value>,
-) -> AppResult<impl IntoResponse> {
-    require_server_feature(&state, &auth, "ManageServer").await?;
-    let _config_guard = state.system_config_update_lock.lock().await;
+fn hardware_preference(
+    explicit: Option<&str>,
+    toggle: Option<bool>,
+    current: &str,
+) -> AppResult<Option<&'static str>> {
+    use emby_core::config::normalize_hardware_acceleration;
+    if let Some(raw) = explicit {
+        let normalized = normalize_hardware_acceleration(raw);
+        if normalized == "none" && !raw.trim().eq_ignore_ascii_case("none") {
+            return Err(AppError::ValidationError(
+                "Invalid HardwareAcceleration".into(),
+            ));
+        }
+        return Ok(Some(normalized));
+    }
+    let selected = normalize_hardware_acceleration(current);
+    Ok(toggle.map(|enabled| match (enabled, selected) {
+        (false, _) => "none",
+        (true, "none") => "auto",
+        (true, backend) => backend,
+    }))
+}
 
+/// Both Emby configuration endpoints commit the same encoding preferences.
+/// Keep all live changes behind the successful batch write.
+async fn commit_configuration(
+    state: &ApiState,
+    mut updates: Vec<(&str, Option<&str>)>,
+    explicit: Option<&str>,
+) -> AppResult<()> {
+    let toggle = updates
+        .iter()
+        .find(|(key, _)| *key == HARDWARE_TOGGLE)
+        .and_then(|(_, value)| *value)
+        .map(|raw| raw == "true");
+    let hardware = hardware_preference(
+        explicit,
+        toggle,
+        &state.runtime_config.read().await.hardware_acceleration,
+    )?;
+    if let Some(preference) = hardware {
+        updates.retain(|(key, _)| *key != HARDWARE_TOGGLE);
+        updates.push(("hardware_acceleration", Some(preference)));
+        updates.push((
+            HARDWARE_TOGGLE,
+            Some(if preference == "none" {
+                "false"
+            } else {
+                "true"
+            }),
+        ));
+    }
+    emby_db::repo::settings::apply_batch(&state.db, &updates).await?;
+    {
+        let mut rt = state.runtime_config.write().await;
+        for (key, value) in updates {
+            rt.apply_setting(key, value);
+        }
+    }
+    if let Some(preference) = hardware {
+        state
+            .transcode_manager
+            .refresh_hardware_acceleration(preference)
+            .await;
+    }
+    Ok(())
+}
+
+// Keep optional Emby fields typed. Omitted or differently typed fields
+// leave the stored value intact, including in a partial client update.
+fn stage_plain_settings(body: &Value, updates: &mut Vec<(&'static str, Option<String>)>) {
+    for (field, key) in [
+        ("UICulture", "ui_culture"),
+        ("LoginDisclaimer", "login_disclaimer"),
+        ("CustomCss", "custom_css"),
+        ("CachePath", "cache_path"),
+        ("ProxyHeaderMode", "proxy_header_mode"),
+        ("PreferredMetadataLanguage", "preferred_metadata_language"),
+        ("MetadataCountryCode", "metadata_country_code"),
+    ] {
+        if let Some(value) = body.get(field).and_then(Value::as_str) {
+            updates.push((key, Some(value.to_owned())));
+        }
+    }
+    for (field, key) in [
+        ("EnableHardwareEncoding", HARDWARE_TOGGLE),
+        (
+            "AllowHwTranscodeSoftwareFallback",
+            "configuration_section_Encoding_AllowHwTranscodeSoftwareFallback",
+        ),
+        (
+            "EnableSubtitleExtraction",
+            "configuration_section_Encoding_EnableSubtitleExtraction",
+        ),
+        (
+            "EnableOnTheFlyAttachmentExtraction",
+            "configuration_section_Encoding_EnableOnTheFlyAttachmentExtraction",
+        ),
+        ("EnableLanDiscovery", "discovery_enabled"),
+        ("EnableRemoteAccess", "enable_remote_access"),
+        ("IsBehindProxy", "is_behind_proxy"),
+        (
+            "EnableCaseSensitiveItemIds",
+            "enable_case_sensitive_item_ids",
+        ),
+        ("DownloadImagesInAdvance", "download_images_in_advance"),
+        ("SaveLocalMetadata", "save_local_metadata"),
+    ] {
+        if let Some(value) = body.get(field).and_then(Value::as_bool) {
+            updates.push((key, Some(value.to_string())));
+        }
+    }
+    for (field, key) in [
+        ("PublicPort", "public_port"),
+        ("RemoteClientBitrateLimit", "remote_client_bitrate_limit"),
+        (
+            "LibraryMonitorDelaySeconds",
+            "library_monitor_delay_seconds",
+        ),
+        ("SimultaneousStreamLimit", "simultaneous_stream_limit"),
+    ] {
+        if let Some(value) = body.get(field).and_then(Value::as_i64) {
+            updates.push((key, Some(value.to_string())));
+        }
+    }
+    for (field, key) in [
+        ("LocalNetworkSubnets", "local_network_subnets"),
+        ("LocalNetworkAddresses", "local_network_addresses"),
+        ("RemoteIPFilter", "remote_ip_filter"),
+        ("SortRemoveWords", "sort_remove_words"),
+    ] {
+        if let Some(value) = body.get(field).and_then(Value::as_array) {
+            updates.push((
+                key,
+                Some(
+                    value
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .collect::<Vec<_>>()
+                        .join(","),
+                ),
+            ));
+        }
+    }
+}
+
+fn stage_provider_settings(body: &Value, updates: &mut Vec<(&'static str, Option<String>)>) {
+    for (field, key) in [
+        ("TmdbApiKey", "tmdb_api_key"),
+        ("TvdbApiKey", "tvdb_api_key"),
+        ("FanartApiKey", "fanart_api_key"),
+        ("BangumiAccessToken", "bangumi_access_token"),
+        ("OpenSubtitlesApiKey", "opensubtitles_api_key"),
+        ("OpenSubtitlesPassword", "opensubtitles_password"),
+    ] {
+        if let Some(raw) = body.get(field).and_then(Value::as_str)
+            && !raw.contains("***")
+        {
+            let trimmed = raw.trim();
+            let value = if field == "OpenSubtitlesPassword" {
+                raw
+            } else {
+                trimmed
+            };
+            updates.push((key, (!trimmed.is_empty()).then(|| value.to_owned())));
+        }
+    }
+    if let Some(username) = body.get("OpenSubtitlesUsername").and_then(Value::as_str) {
+        updates.push(("opensubtitles_username", Some(username.trim().to_owned())));
+    }
+}
+
+struct StagedConfigurationUpdates {
+    db_updates: Vec<(&'static str, Option<String>)>,
+    branding_updated: bool,
+    log_level: Option<&'static str>,
+    max_concurrent_transcodes: Option<usize>,
+    image_render_concurrency: Option<usize>,
+    item_detail_cache_limit: Option<usize>,
+    item_dto_concurrency: Option<usize>,
+    password_verification_concurrency: Option<usize>,
+}
+
+fn apply_optional_limit(limit: Option<usize>, setting: &'static str, apply: impl FnOnce(usize)) {
+    if let Some(limit) = limit {
+        apply(limit);
+        tracing::info!(setting, limit, "Runtime limit updated live via admin UI");
+    }
+}
+
+impl StagedConfigurationUpdates {
+    fn apply_live_limits(self, state: &ApiState) -> AppResult<()> {
+        if let Some(level) = self.log_level {
+            state
+                .set_log_level(level)
+                .map_err(AppError::ValidationError)?;
+            tracing::info!(log_level = level, "Log level updated via admin UI");
+        }
+        apply_optional_limit(
+            self.max_concurrent_transcodes,
+            "max_concurrent_transcodes",
+            |limit| state.transcode_manager.set_max_concurrent(limit),
+        );
+        apply_optional_limit(
+            self.image_render_concurrency,
+            "image_render_concurrency",
+            |limit| state.set_image_render_concurrency(limit),
+        );
+        apply_optional_limit(
+            self.item_detail_cache_limit,
+            "item_detail_cache_limit",
+            |limit| state.set_item_detail_cache_limit(limit),
+        );
+        apply_optional_limit(self.item_dto_concurrency, "item_dto_concurrency", |limit| {
+            state.set_item_dto_concurrency(limit)
+        });
+        apply_optional_limit(
+            self.password_verification_concurrency,
+            "password_verification_concurrency",
+            |limit| state.set_password_verification_concurrency(limit),
+        );
+        Ok(())
+    }
+}
+
+fn stage_network_url_settings(
+    body: &Value,
+    db_updates: &mut Vec<(&'static str, Option<String>)>,
+) -> AppResult<()> {
+    if let Some(proxy) = body.get("HttpProxy").and_then(Value::as_str) {
+        let proxy = proxy.trim();
+        if !proxy.is_empty() {
+            reqwest::Proxy::all(proxy).map_err(|error| {
+                AppError::ValidationError(format!("Invalid HTTP proxy URL: {error}"))
+            })?;
+        }
+        db_updates.push(("http_proxy", Some(proxy.to_owned())));
+    }
+    if let Some(url) = body.get("LanDiscoveryAdvertiseUrl").and_then(Value::as_str) {
+        let url = url.trim().trim_end_matches('/');
+        if !url.is_empty() && !url.starts_with("http://") && !url.starts_with("https://") {
+            return Err(AppError::ValidationError(
+                "LanDiscoveryAdvertiseUrl must start with http:// or https://".into(),
+            ));
+        }
+        db_updates.push((
+            "discovery_advertise_url",
+            (!url.is_empty()).then(|| url.to_owned()),
+        ));
+    }
+    Ok(())
+}
+
+fn stage_configuration_updates(
+    state: &ApiState,
+    body: &Value,
+) -> AppResult<StagedConfigurationUpdates> {
     let mut db_updates: Vec<(&'static str, Option<String>)> = Vec::new();
 
-    // 辅助宏：从 body 提取字段并暂存到同一事务批次
-    macro_rules! save_str {
-        ($key:expr, $field:expr) => {
-            if let Some(v) = body.get($field).and_then(|v| v.as_str()) {
-                db_updates.push(($key, Some(v.to_string())));
-            }
-        };
-    }
-    macro_rules! save_bool {
-        ($key:expr, $field:expr) => {
-            if let Some(v) = body.get($field).and_then(|v| v.as_bool()) {
-                db_updates.push(($key, Some(if v { "true" } else { "false" }.to_string())));
-            }
-        };
-    }
-    macro_rules! save_num {
-        ($key:expr, $field:expr) => {
-            if let Some(v) = body.get($field).and_then(|v| v.as_i64()) {
-                db_updates.push(($key, Some(v.to_string())));
-            }
-        };
-    }
-    macro_rules! save_arr {
-        ($key:expr, $field:expr) => {
-            if let Some(arr) = body.get($field).and_then(|v| v.as_array()) {
-                let joined = arr
-                    .iter()
-                    .filter_map(|v| v.as_str())
-                    .collect::<Vec<_>>()
-                    .join(",");
-                db_updates.push(($key, Some(joined)));
-            }
-        };
-    }
-
-    // 1. 先完整校验所有输入，避免中途失败留下半更新状态
-    let server_name_update = match body.get("ServerName").and_then(|value| value.as_str()) {
-        Some(server_name) => {
-            let server_name = server_name.trim();
-            if server_name.is_empty() {
-                return Err(AppError::ValidationError(
-                    "ServerName cannot be empty".to_string(),
-                ));
-            }
-            db_updates.push(("server_name", Some(server_name.to_string())));
-            Some(server_name.to_string())
+    if let Some(name) = body.get("ServerName").and_then(Value::as_str) {
+        let name = name.trim();
+        if name.is_empty() {
+            return Err(AppError::ValidationError(
+                "ServerName cannot be empty".into(),
+            ));
         }
-        None => None,
-    };
+        db_updates.push(("server_name", Some(name.to_owned())));
+    }
 
-    let validated_log_level = match body.get("LogLevel").and_then(|value| value.as_str()) {
-        Some(log_level) => {
+    let log_level = match body.get("LogLevel").and_then(Value::as_str) {
+        Some(raw) => {
             let level = state
-                .validate_log_level(log_level)
+                .validate_log_level(raw)
                 .map_err(AppError::ValidationError)?;
             db_updates.push(("log_level", Some(level.to_ascii_uppercase())));
             Some(level)
@@ -336,8 +543,8 @@ pub(super) async fn update_configuration(
         None => None,
     };
 
-    let max_concurrent_transcodes_update = stage_bounded_i64(
-        &body,
+    let max_concurrent_transcodes = stage_bounded_i64(
+        body,
         &mut db_updates,
         "max_concurrent_transcodes",
         "MaxConcurrentTranscodes",
@@ -345,8 +552,8 @@ pub(super) async fn update_configuration(
         MAX_CONCURRENT_TRANSCODES_LIMIT as i64,
     )?
     .map(|value| value as usize);
-    let image_render_concurrency_update = stage_bounded_i64(
-        &body,
+    let image_render_concurrency = stage_bounded_i64(
+        body,
         &mut db_updates,
         "image_render_concurrency",
         "ImageRenderConcurrency",
@@ -354,8 +561,8 @@ pub(super) async fn update_configuration(
         MAX_IMAGE_RENDER_CONCURRENCY as i64,
     )?
     .map(|value| value as usize);
-    let item_detail_cache_limit_update = stage_bounded_i64(
-        &body,
+    let item_detail_cache_limit = stage_bounded_i64(
+        body,
         &mut db_updates,
         "item_detail_cache_limit",
         "ItemDetailCacheLimit",
@@ -363,8 +570,8 @@ pub(super) async fn update_configuration(
         MAX_ITEM_DETAIL_CACHE_LIMIT as i64,
     )?
     .map(|value| value as usize);
-    let item_dto_concurrency_update = stage_bounded_i64(
-        &body,
+    let item_dto_concurrency = stage_bounded_i64(
+        body,
         &mut db_updates,
         "item_dto_concurrency",
         "ItemDtoConcurrency",
@@ -372,8 +579,8 @@ pub(super) async fn update_configuration(
         MAX_ITEM_DTO_CONCURRENCY as i64,
     )?
     .map(|value| value as usize);
-    let password_verification_concurrency_update = stage_bounded_i64(
-        &body,
+    let password_verification_concurrency = stage_bounded_i64(
+        body,
         &mut db_updates,
         "password_verification_concurrency",
         "PasswordVerificationConcurrency",
@@ -382,7 +589,7 @@ pub(super) async fn update_configuration(
     )?
     .map(|value| value as usize);
     stage_bounded_i64(
-        &body,
+        body,
         &mut db_updates,
         "database_max_connections",
         "DatabaseMaxConnections",
@@ -390,7 +597,7 @@ pub(super) async fn update_configuration(
         i64::from(MAX_DATABASE_MAX_CONNECTIONS),
     )?;
     stage_bounded_i64(
-        &body,
+        body,
         &mut db_updates,
         "log_file_retention_days",
         "LogFileRetentionDays",
@@ -398,209 +605,28 @@ pub(super) async fn update_configuration(
         90,
     )?;
 
-    let http_proxy_update = match body.get("HttpProxy").and_then(|v| v.as_str()) {
-        Some(proxy) => {
-            let proxy = proxy.trim();
-            if !proxy.is_empty() {
-                reqwest::Proxy::all(proxy).map_err(|error| {
-                    AppError::ValidationError(format!("Invalid HTTP proxy URL: {error}"))
-                })?;
-            }
-            db_updates.push(("http_proxy", Some(proxy.to_string())));
-            Some(if proxy.is_empty() {
-                None
-            } else {
-                Some(proxy.to_string())
-            })
-        }
-        None => None,
-    };
+    stage_network_url_settings(body, &mut db_updates)?;
 
-    let hardware_acceleration_update: Option<&'static str> =
-        if let Some(raw) = body.get("HardwareAcceleration").and_then(Value::as_str) {
-            let trimmed = raw.trim().to_ascii_lowercase();
-            let normalized = match trimmed.as_str() {
-                "none" => "none",
-                "auto" => "auto",
-                "vaapi" => "vaapi",
-                "qsv" => "qsv",
-                "nvenc" => "nvenc",
-                _ => {
-                    return Err(AppError::ValidationError(
-                        "HardwareAcceleration must be one of: none, auto, vaapi, qsv, nvenc".into(),
-                    ));
-                }
-            };
-            db_updates.push(("hardware_acceleration", Some(normalized.to_string())));
-            db_updates.push((
-                "configuration_section_Encoding_EnableHardwareEncoding",
-                Some(
-                    if normalized != "none" {
-                        "true"
-                    } else {
-                        "false"
-                    }
-                    .to_string(),
-                ),
-            ));
-            Some(normalized)
-        } else if let Some(enabled) = body.get("EnableHardwareEncoding").and_then(Value::as_bool) {
-            let normalized = if enabled { "auto" } else { "none" };
-            db_updates.push(("hardware_acceleration", Some(normalized.to_string())));
-            db_updates.push((
-                "configuration_section_Encoding_EnableHardwareEncoding",
-                Some(if enabled { "true" } else { "false" }.to_string()),
-            ));
-            Some(normalized)
-        } else {
-            None
-        };
-
-    let hw_software_fallback_update = body
-        .get("AllowHwTranscodeSoftwareFallback")
-        .and_then(Value::as_bool);
-    if let Some(enabled) = hw_software_fallback_update {
-        db_updates.push((
-            "configuration_section_Encoding_AllowHwTranscodeSoftwareFallback",
-            Some(if enabled { "true" } else { "false" }.to_string()),
-        ));
-    }
-
-    let subtitle_extraction_update = body
-        .get("EnableSubtitleExtraction")
-        .and_then(Value::as_bool);
-    if let Some(enabled) = subtitle_extraction_update {
-        db_updates.push((
-            "configuration_section_Encoding_EnableSubtitleExtraction",
-            Some(if enabled { "true" } else { "false" }.to_string()),
-        ));
-    }
-
-    let attachment_extraction_update = body
-        .get("EnableOnTheFlyAttachmentExtraction")
-        .and_then(Value::as_bool);
-    if let Some(enabled) = attachment_extraction_update {
-        db_updates.push((
-            "configuration_section_Encoding_EnableOnTheFlyAttachmentExtraction",
-            Some(if enabled { "true" } else { "false" }.to_string()),
-        ));
-    }
-
-    let discovery_enabled_update = body.get("EnableLanDiscovery").and_then(Value::as_bool);
-    if let Some(enabled) = discovery_enabled_update {
-        db_updates.push((
-            "discovery_enabled",
-            Some(if enabled { "true" } else { "false" }.to_string()),
-        ));
-    }
-
-    let discovery_advertise_url_update =
-        match body.get("LanDiscoveryAdvertiseUrl").and_then(Value::as_str) {
-            Some(url) => {
-                let trimmed = url.trim().trim_end_matches('/');
-                if !trimmed.is_empty()
-                    && !trimmed.starts_with("http://")
-                    && !trimmed.starts_with("https://")
-                {
-                    return Err(AppError::ValidationError(
-                        "LanDiscoveryAdvertiseUrl must start with http:// or https://".into(),
-                    ));
-                }
-                if trimmed.is_empty() {
-                    db_updates.push(("discovery_advertise_url", None));
-                    Some(None)
-                } else {
-                    db_updates.push(("discovery_advertise_url", Some(trimmed.to_string())));
-                    Some(Some(trimmed.to_string()))
-                }
-            }
-            None => None,
-        };
-
-    let scan_delete_protect_min_items_update = stage_bounded_i64(
-        &body,
+    stage_bounded_i64(
+        body,
         &mut db_updates,
         "scan_delete_protect_min_items",
         "ScanDeleteProtectMinItems",
         0,
         1_000_000,
-    )?
-    .map(|value| value as usize);
-    let scan_delete_protect_max_ratio_update = stage_bounded_i64(
-        &body,
+    )?;
+    stage_bounded_i64(
+        body,
         &mut db_updates,
         "scan_delete_protect_max_ratio_percent",
         "ScanDeleteProtectMaxRatioPercent",
         0,
         100,
-    )?
-    .map(|value| value as u8);
+    )?;
 
-    let playback_track_preferences_update =
-        stage_playback_track_preferences(&body, &mut db_updates)?;
-
-    save_str!("ui_culture", "UICulture");
-    save_str!("login_disclaimer", "LoginDisclaimer");
-    save_str!("custom_css", "CustomCss");
-    save_str!("cache_path", "CachePath");
-    save_str!("proxy_header_mode", "ProxyHeaderMode");
-    save_str!("preferred_metadata_language", "PreferredMetadataLanguage");
-    save_str!("metadata_country_code", "MetadataCountryCode");
-    save_bool!("enable_remote_access", "EnableRemoteAccess");
-    save_bool!("is_behind_proxy", "IsBehindProxy");
-    save_bool!(
-        "enable_case_sensitive_item_ids",
-        "EnableCaseSensitiveItemIds"
-    );
-    save_bool!("download_images_in_advance", "DownloadImagesInAdvance");
-    save_bool!("save_local_metadata", "SaveLocalMetadata");
-    save_num!("public_port", "PublicPort");
-    save_num!("remote_client_bitrate_limit", "RemoteClientBitrateLimit");
-    save_num!(
-        "library_monitor_delay_seconds",
-        "LibraryMonitorDelaySeconds"
-    );
-    save_num!("simultaneous_stream_limit", "SimultaneousStreamLimit");
-    save_arr!("local_network_subnets", "LocalNetworkSubnets");
-    save_arr!("local_network_addresses", "LocalNetworkAddresses");
-    save_arr!("remote_ip_filter", "RemoteIPFilter");
-    save_arr!("sort_remove_words", "SortRemoveWords");
-
-    // TMDB/TVDB/fanart/Bangumi/OpenSubtitles key — 非脱敏值才更新；空值表示清除数据库覆盖项。
-    let mut extract_masked_secret =
-        |field: &str, db_key: &'static str, trim: bool| -> Option<Option<String>> {
-            let raw = body.get(field).and_then(|v| v.as_str())?;
-            let value = if trim { raw.trim() } else { raw };
-            if value.contains("***") {
-                return None;
-            }
-            if value.is_empty() {
-                db_updates.push((db_key, None));
-                Some(None)
-            } else {
-                db_updates.push((db_key, Some(value.to_string())));
-                Some(Some(value.to_string()))
-            }
-        };
-    let tmdb_update = extract_masked_secret("TmdbApiKey", "tmdb_api_key", true);
-    let tvdb_update = extract_masked_secret("TvdbApiKey", "tvdb_api_key", true);
-    let fanart_update = extract_masked_secret("FanartApiKey", "fanart_api_key", true);
-    let bangumi_update = extract_masked_secret("BangumiAccessToken", "bangumi_access_token", true);
-    let opensubtitles_key_update =
-        extract_masked_secret("OpenSubtitlesApiKey", "opensubtitles_api_key", true);
-    let opensubtitles_password_update =
-        extract_masked_secret("OpenSubtitlesPassword", "opensubtitles_password", false);
-    let opensubtitles_username_update = body
-        .get("OpenSubtitlesUsername")
-        .and_then(|v| v.as_str())
-        .map(|username| {
-            db_updates.push(("opensubtitles_username", Some(username.to_string())));
-            if username.is_empty() {
-                None
-            } else {
-                Some(username.to_string())
-            }
-        });
+    stage_playback_track_preferences(body, &mut db_updates)?;
+    stage_plain_settings(body, &mut db_updates);
+    stage_provider_settings(body, &mut db_updates);
 
     let branding_updated = body
         .get("LoginDisclaimer")
@@ -608,151 +634,44 @@ pub(super) async fn update_configuration(
         .is_some()
         || body.get("CustomCss").and_then(Value::as_str).is_some();
 
-    // 2. 单事务提交所有持久化配置
-    let batch_refs: Vec<(&str, Option<&str>)> = db_updates
+    Ok(StagedConfigurationUpdates {
+        db_updates,
+        branding_updated,
+        log_level,
+        max_concurrent_transcodes,
+        image_render_concurrency,
+        item_detail_cache_limit,
+        item_dto_concurrency,
+        password_verification_concurrency,
+    })
+}
+
+pub(super) async fn update_configuration(
+    State(state): State<ApiState>,
+    Extension(auth): Extension<AuthenticatedUser>,
+    Json(body): Json<Value>,
+) -> AppResult<impl IntoResponse> {
+    require_server_feature(&state, &auth, "ManageServer").await?;
+    let _config_guard = state.system_config_update_lock.lock().await;
+
+    let staged = stage_configuration_updates(&state, &body)?;
+
+    let batch_refs: Vec<(&str, Option<&str>)> = staged
+        .db_updates
         .iter()
         .map(|(key, value)| (*key, value.as_deref()))
         .collect();
-    emby_db::repo::settings::apply_batch(&state.db, &batch_refs).await?;
-    if branding_updated {
+    commit_configuration(
+        &state,
+        batch_refs,
+        body.get("HardwareAcceleration").and_then(Value::as_str),
+    )
+    .await?;
+    if staged.branding_updated {
         crate::routes::misc::invalidate_branding_cache(&state);
     }
 
-    // 3. 应用进程内日志级别并一次性获取写锁热更新 RuntimeConfig
-    if let Some(level) = validated_log_level {
-        state
-            .set_log_level(level)
-            .map_err(AppError::ValidationError)?;
-        tracing::info!(log_level = level, "Log level updated via admin UI");
-    }
-
-    {
-        let mut rt = state.runtime_config.write().await;
-        if let Some(value) = tmdb_update {
-            rt.tmdb_api_key = value;
-            tracing::info!("TMDB API key updated via admin UI");
-        }
-        if let Some(value) = tvdb_update {
-            rt.tvdb_api_key = value;
-            tracing::info!("TVDB API key updated via admin UI");
-        }
-        if let Some(value) = fanart_update {
-            rt.fanart_api_key = value;
-            tracing::info!("fanart.tv API key updated via admin UI");
-        }
-        if let Some(value) = bangumi_update {
-            rt.bangumi_access_token = value;
-            tracing::info!("Bangumi access token updated via admin UI");
-        }
-        if let Some(value) = opensubtitles_key_update {
-            rt.opensubtitles_api_key = value;
-            tracing::info!("OpenSubtitles API key updated via admin UI");
-        }
-        if let Some(value) = opensubtitles_username_update {
-            rt.opensubtitles_username = value;
-        }
-        if let Some(value) = opensubtitles_password_update {
-            rt.opensubtitles_password = value;
-            tracing::info!("OpenSubtitles password updated via admin UI");
-        }
-        if let Some(value) = http_proxy_update {
-            let configured = value.is_some();
-            rt.http_proxy = value;
-            tracing::info!(
-                "HTTP proxy updated: {}",
-                if configured { "configured" } else { "cleared" }
-            );
-        }
-        if let Some(v) = server_name_update {
-            rt.server_name = Some(v);
-        }
-        if let Some(v) = body
-            .get("PreferredMetadataLanguage")
-            .and_then(|v| v.as_str())
-        {
-            rt.preferred_metadata_language = Some(v.to_string());
-        }
-        if let Some(v) = body.get("MetadataCountryCode").and_then(|v| v.as_str()) {
-            rt.metadata_country_code = Some(v.to_string());
-        }
-        if let Some(v) = hardware_acceleration_update {
-            rt.hardware_acceleration = v.to_string();
-        }
-        if let Some(v) = hw_software_fallback_update {
-            rt.allow_hw_transcode_software_fallback = v;
-        }
-        if let Some(v) = subtitle_extraction_update {
-            rt.enable_subtitle_extraction = v;
-        }
-        if let Some(v) = attachment_extraction_update {
-            rt.enable_on_the_fly_attachment_extraction = v;
-        }
-        if body.get("IsBehindProxy").is_some()
-            || body.get("LocalNetworkSubnets").is_some()
-            || body.get("LocalNetworkAddresses").is_some()
-        {
-            rt.client_network = None;
-        }
-        if let Some(v) = discovery_enabled_update {
-            rt.discovery_enabled = v;
-        }
-        if let Some(v) = discovery_advertise_url_update {
-            rt.discovery_advertise_url = v;
-        }
-        if let Some(v) = scan_delete_protect_min_items_update {
-            rt.scan_delete_protect_min_items = v;
-        }
-        if let Some(v) = scan_delete_protect_max_ratio_update {
-            rt.scan_delete_protect_max_ratio_percent = v;
-        }
-        if let Some(prefs) = playback_track_preferences_update {
-            rt.playback_track_preferences = prefs;
-        }
-    }
-
-    if let Some(limit) = max_concurrent_transcodes_update {
-        state.transcode_manager.set_max_concurrent(limit);
-        tracing::info!(
-            max_concurrent_transcodes = limit,
-            "Max concurrent transcodes updated live via admin UI"
-        );
-    }
-
-    if let Some(limit) = image_render_concurrency_update {
-        state.set_image_render_concurrency(limit);
-        tracing::info!(
-            image_render_concurrency = limit,
-            "Image render concurrency updated live via admin UI"
-        );
-    }
-
-    if let Some(limit) = item_detail_cache_limit_update {
-        state.set_item_detail_cache_limit(limit);
-        tracing::info!(
-            item_detail_cache_limit = limit,
-            "Item detail local cache limit updated live via admin UI"
-        );
-    }
-
-    if let Some(limit) = item_dto_concurrency_update {
-        state.set_item_dto_concurrency(limit);
-        tracing::info!(
-            item_dto_concurrency = limit,
-            "Item DTO concurrency updated live via admin UI"
-        );
-    }
-
-    if let Some(limit) = password_verification_concurrency_update {
-        state.set_password_verification_concurrency(limit);
-        tracing::info!(
-            password_verification_concurrency = limit,
-            "Password verification concurrency updated live via admin UI"
-        );
-    }
-
-    if let Some(preference) = hardware_acceleration_update {
-        apply_hardware_acceleration(&state, preference).await;
-    }
+    staged.apply_live_limits(&state)?;
 
     Ok(StatusCode::NO_CONTENT)
 }
@@ -810,7 +729,7 @@ async fn read_config_section(state: &ApiState, key: &str) -> AppResult<Value> {
     let Some(fields) = section.as_object_mut() else {
         return Ok(section);
     };
-    for (field, value) in fields {
+    for (field, value) in fields.iter_mut() {
         let setting_key = config_section_setting_key(key, field);
         let Some(raw) = settings.get(&setting_key) else {
             continue;
@@ -831,6 +750,12 @@ async fn read_config_section(state: &ApiState, key: &str) -> AppResult<Value> {
         if config_value_matches_default(value, &stored) {
             *value = stored;
         }
+    }
+    if key == "Encoding" {
+        fields.insert(
+            "EnableHardwareEncoding".into(),
+            Value::Bool(resolved_hardware_acceleration_setting(&settings) != "none"),
+        );
     }
     Ok(section)
 }
@@ -865,10 +790,6 @@ pub(super) async fn update_config_section(
         .ok_or_else(|| AppError::InternalError("Invalid configuration section defaults".into()))?;
 
     let mut updates = Vec::new();
-    let mut hardware_encoding_toggle: Option<bool> = None;
-    let mut hw_software_fallback_toggle: Option<bool> = None;
-    let mut subtitle_extraction_toggle: Option<bool> = None;
-    let mut attachment_extraction_toggle: Option<bool> = None;
     for (field, value) in body {
         let Some(default) = default_fields.get(field) else {
             continue;
@@ -878,78 +799,82 @@ pub(super) async fn update_config_section(
                 "Invalid value for configuration field {field}"
             )));
         }
-        if key == "Encoding" {
-            match (field.as_str(), value.as_bool()) {
-                ("EnableHardwareEncoding", Some(enabled)) => {
-                    hardware_encoding_toggle = Some(enabled);
-                }
-                ("AllowHwTranscodeSoftwareFallback", Some(enabled)) => {
-                    hw_software_fallback_toggle = Some(enabled);
-                }
-                ("EnableSubtitleExtraction", Some(enabled)) => {
-                    subtitle_extraction_toggle = Some(enabled);
-                }
-                ("EnableOnTheFlyAttachmentExtraction", Some(enabled)) => {
-                    attachment_extraction_toggle = Some(enabled);
-                }
-                _ => {}
-            }
-        }
         let encoded = serde_json::to_string(value)
             .map_err(|error| AppError::InternalError(error.to_string()))?;
         updates.push((config_section_setting_key(&key, field), encoded));
-    }
-    let effective_hw_preference = if let Some(enabled) = hardware_encoding_toggle {
-        if enabled {
-            // Preserve an explicitly selected hardware backend (`vaapi`, `qsv`,
-            // `nvenc`) when the Encoding section is saved with hardware
-            // encoding still enabled.
-            let current = state
-                .runtime_config
-                .read()
-                .await
-                .hardware_acceleration
-                .clone();
-            if current.eq_ignore_ascii_case("none") || current.trim().is_empty() {
-                Some("auto".to_string())
-            } else {
-                Some(current)
-            }
-        } else {
-            Some("none".to_string())
-        }
-    } else {
-        None
-    };
-    if let Some(ref preference) = effective_hw_preference {
-        updates.push(("hardware_acceleration".to_string(), preference.clone()));
     }
     let refs: Vec<(&str, Option<&str>)> = updates
         .iter()
         .map(|(setting_key, encoded)| (setting_key.as_str(), Some(encoded.as_str())))
         .collect();
-    emby_db::repo::settings::apply_batch(&state.db, &refs).await?;
-    if effective_hw_preference.is_some()
-        || hw_software_fallback_toggle.is_some()
-        || subtitle_extraction_toggle.is_some()
-        || attachment_extraction_toggle.is_some()
-    {
-        let mut rt = state.runtime_config.write().await;
-        if let Some(ref preference) = effective_hw_preference {
-            rt.hardware_acceleration = preference.clone();
-        }
-        if let Some(enabled) = hw_software_fallback_toggle {
-            rt.allow_hw_transcode_software_fallback = enabled;
-        }
-        if let Some(enabled) = subtitle_extraction_toggle {
-            rt.enable_subtitle_extraction = enabled;
-        }
-        if let Some(enabled) = attachment_extraction_toggle {
-            rt.enable_on_the_fly_attachment_extraction = enabled;
-        }
-    }
-    if let Some(ref preference) = effective_hw_preference {
-        apply_hardware_acceleration(&state, preference).await;
-    }
+    commit_configuration(&state, refs, None).await?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn partial_settings_patch_distinguishes_false_zero_and_missing() {
+        let mut updates = vec![];
+        stage_plain_settings(
+            &json!({
+                "EnableRemoteAccess": false,
+                "PublicPort": 0,
+                "SortRemoveWords": ["the", "a"],
+                "LocalNetworkAddresses": [],
+                "UICulture": null,
+                "EnableSubtitleExtraction": "yes"
+            }),
+            &mut updates,
+        );
+        let stored: std::collections::HashMap<_, _> = updates.into_iter().collect();
+        assert_eq!(stored.len(), 4);
+        assert_eq!(stored["enable_remote_access"].as_deref(), Some("false"));
+        assert_eq!(stored["public_port"].as_deref(), Some("0"));
+        assert_eq!(stored["sort_remove_words"].as_deref(), Some("the,a"));
+        assert_eq!(stored["local_network_addresses"].as_deref(), Some(""));
+    }
+
+    #[test]
+    fn hardware_toggle_preserves_the_selected_backend() {
+        for (explicit, toggle, current, expected) in [
+            (None, None, "nvenc", None),
+            (None, Some(true), "qsv", Some("qsv")),
+            (None, Some(true), "none", Some("auto")),
+            (None, Some(false), "vaapi", Some("none")),
+            (Some(" NVENC "), Some(false), "none", Some("nvenc")),
+        ] {
+            assert_eq!(
+                hardware_preference(explicit, toggle, current).unwrap(),
+                expected
+            );
+        }
+        assert!(hardware_preference(Some("bad"), None, "qsv").is_err());
+    }
+
+    #[test]
+    fn credential_patch_distinguishes_masked_empty_and_literal_secrets() {
+        let mut updates = Vec::new();
+        stage_provider_settings(
+            &json!({
+                "TmdbApiKey": "********", "TvdbApiKey": "  ",
+                "FanartApiKey": " foo ", "OpenSubtitlesPassword": " secret "
+            }),
+            &mut updates,
+        );
+        assert_eq!(
+            updates,
+            vec![
+                ("tvdb_api_key", None),
+                ("fanart_api_key", Some("foo".into())),
+                ("opensubtitles_password", Some(" secret ".into())),
+            ]
+        );
+
+        let mut blank_pw = Vec::new();
+        stage_provider_settings(&json!({ "OpenSubtitlesPassword": "   " }), &mut blank_pw);
+        assert_eq!(blank_pw, vec![("opensubtitles_password", None)]);
+    }
 }

@@ -1,88 +1,65 @@
 #!/bin/bash
 # Usage: bash docker/prepare-fonts.sh OUTPUT [CACHE]
-# Only SHA-256-verified files from the manifest enter the build context.
+# Publish only verified manifest entries. Never expose the cache as a context.
 set -euo pipefail
 manifest="$(dirname "$0")/fonts.sha256"
 output="${1:?missing output directory}"
 cache="${2:-}"
-mkdir -p "$output/licenses"
 tmp="$(mktemp -d)"
-mkdir -p "$tmp/zips"
 trap 'rm -rf "$tmp"' EXIT
 
 matches() {
     [[ -f "$1" ]] && printf '%s  %s\n' "$2" "$1" | sha256sum --check --status
 }
 
-fetch_url() {
-    curl -fsSL --retry 4 --retry-all-errors --retry-max-time 120 \
+download() {
+    # Leaving --retry-delay unset gives curl exponential backoff (1s, 2s, 4s, ...).
+    # Fail over quickly from the mirror, allow a longer window on the origin.
+    curl -fsSL --retry "${3:-8}" --retry-all-errors --retry-max-time 600 \
         --connect-timeout 15 --max-time 120 "$1" -o "$2"
 }
 
+fetch_asset() {
+    local spec="$1" path="$2" digest="$3" destination="$4"
+    local url="${spec%%#*}" member="$path" archive mirror
+    if [[ "$url" == *.zip ]]; then
+        # A release archive may supply both a font and its license.
+        archive="$tmp/$(printf '%s' "$url" | sha256sum | cut -d' ' -f1).zip"
+        if [[ ! -f "$archive" ]]; then
+            download "$url" "$archive"
+        fi
+        if [[ "$spec" == *#* ]]; then
+            member="${spec#*#}"
+        fi
+        unzip -p "$archive" "$member" > "$destination"
+    elif [[ "$url" =~ ^https://raw\.githubusercontent\.com/([^/]+/[^/]+)/([^/]+)/(.+)$ ]]; then
+        mirror="https://cdn.jsdelivr.net/gh/${BASH_REMATCH[1]}@${BASH_REMATCH[2]}/${BASH_REMATCH[3]}"
+        if download "$mirror" "$destination" 2 && matches "$destination" "$digest"; then
+            return
+        fi
+        echo "Mirror unavailable or invalid for $path, trying origin" >&2
+        download "$url" "$destination"
+    else
+        download "$url" "$destination"
+    fi
+    if ! matches "$destination" "$digest"; then
+        echo "SHA-256 mismatch for $path" >&2
+        exit 1
+    fi
+}
+
 while read -r digest path spec; do
-    [[ "$digest" =~ ^[0-9a-f]{64}$ && "$spec" == https://* ]]
+    if [[ ! "$digest" =~ ^[0-9a-f]{64}$ || ! "$path" =~ ^(licenses/)?[a-zA-Z0-9_-]+\.(otf|ttf|txt)$ || "$spec" != https://* ]]; then
+        echo "Invalid font manifest entry for $path" >&2
+        exit 1
+    fi
     if [[ -n "$cache" ]] && matches "$cache/$path" "$digest"; then
-        install -m 644 "$cache/$path" "$output/$path"
+        install -Dm 644 "$cache/$path" "$output/$path"
         continue
     fi
-
-    base_url="${spec%%#*}"
-    zip_member="$path"
-    if [[ "$spec" == *#* ]]; then
-        zip_member="${spec#*#}"
-    fi
-
-    # Prefer immutable multi-CDN mirror ahead of raw.githubusercontent.com,
-    # whose Git packfile backend frequently returns HTTP 503 on large monorepos
-    # (google/fonts, notofonts/noto-cjk). Every response is SHA-256 verified.
-    candidates=()
-    if [[ "$base_url" =~ ^https://raw\.githubusercontent\.com/([^/]+)/([^/]+)/([^/]+)/(.+)$ ]]; then
-        candidates+=("https://cdn.jsdelivr.net/gh/${BASH_REMATCH[1]}/${BASH_REMATCH[2]}@${BASH_REMATCH[3]}/${BASH_REMATCH[4]}")
-    fi
-    candidates+=("$base_url")
-
     echo "Fetching $path"
-    rm -f "$tmp/download"
-    if [[ "$base_url" == *.zip ]]; then
-        zip_key="$(printf '%s' "$base_url" | sha256sum | awk '{print $1}')"
-        zip_file="$tmp/zips/$zip_key.zip"
-        if [[ ! -s "$zip_file" ]]; then
-            zip_ok=0
-            for candidate in "${candidates[@]}"; do
-                if fetch_url "$candidate" "$zip_file.part"; then
-                    mv "$zip_file.part" "$zip_file"
-                    zip_ok=1
-                    break
-                fi
-                echo "Retrying $path via fallback origin..." >&2
-            done
-            if (( ! zip_ok )); then
-                echo "Failed to download archive for $path" >&2
-                exit 1
-            fi
-        fi
-        unzip -p "$zip_file" "$zip_member" > "$tmp/download"
-        if ! matches "$tmp/download" "$digest"; then
-            rm -f "$zip_file"
-            echo "SHA-256 mismatch for $path" >&2
-            exit 1
-        fi
-    else
-        fetched=0
-        for candidate in "${candidates[@]}"; do
-            if fetch_url "$candidate" "$tmp/download" && matches "$tmp/download" "$digest"; then
-                fetched=1
-                break
-            fi
-            echo "Retrying $path via fallback origin..." >&2
-        done
-        if (( ! fetched )); then
-            echo "Failed to fetch or verify SHA-256 for $path" >&2
-            exit 1
-        fi
-    fi
-
-    install -m 644 "$tmp/download" "$output/$path"
+    fetch_asset "$spec" "$path" "$digest" "$tmp/download"
+    install -Dm 644 "$tmp/download" "$output/$path"
     if [[ -n "$cache" ]]; then
         install -Dm 644 "$tmp/download" "$cache/$path"
     fi

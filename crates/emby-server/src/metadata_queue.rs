@@ -42,6 +42,46 @@ impl HierarchyItem {
     }
 }
 
+// Each axis is ordered by the work required. A duplicate queue entry
+// upgrades either axis independently. Both plans survive a spill to disk.
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    Default,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    serde::Serialize,
+    serde::Deserialize,
+)]
+pub(crate) enum MetadataPlan {
+    Skip,
+    LocalSidecars,
+    #[default]
+    Scrape,
+}
+
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    Default,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    serde::Serialize,
+    serde::Deserialize,
+)]
+pub(crate) enum ProbePlan {
+    Skip,
+    #[default]
+    Resolve,
+    Live,
+}
+
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub(crate) struct QueuedMetadataItem {
     pub(crate) id: i64,
@@ -56,15 +96,13 @@ pub(crate) struct QueuedMetadataItem {
     #[serde(default)]
     pub(crate) sibling_sidecar_checked: bool,
     #[serde(default)]
-    pub(crate) force_live_probe: bool,
+    pub(crate) probe: ProbePlan,
     #[serde(default)]
     pub(crate) force_title_search: bool,
     #[serde(default)]
     pub(crate) is_new: bool,
-    /// Pure local sidecar refresh triggered by Watcher (`.nfo` / local artwork
-    /// modified): never issues online provider requests and skips durable queue.
     #[serde(default)]
-    pub(crate) local_sidecar_only: bool,
+    pub(crate) metadata: MetadataPlan,
     /// Specific local artwork paths reported changed by Watcher; ONLY these
     /// slots may overwrite an existing slot when their content hash differs.
     #[serde(default)]
@@ -94,6 +132,11 @@ pub(crate) struct MetadataWork {
 }
 
 impl QueuedMetadataItem {
+    pub(crate) fn needs_durable_scrape(&self, has_sources: bool) -> bool {
+        self.metadata == MetadataPlan::Scrape
+            && (has_sources || self.nfo_path.is_some() || !self.image_paths.is_empty())
+    }
+
     fn durable_scrape(&self, library_id: i64) -> ScrapeQueueItem {
         ScrapeQueueItem {
             item_id: self.id,
@@ -132,10 +175,6 @@ impl MetadataWork {
         cancel: Option<&watch::Receiver<bool>>,
     ) -> anyhow::Result<()> {
         let cancelled = || cancel.is_some_and(|rx| *rx.borrow());
-        let eligible = |item: &QueuedMetadataItem| {
-            !item.local_sidecar_only
-                && (has_sources || item.nfo_path.is_some() || !item.image_paths.is_empty())
-        };
         const BATCH: usize = 256;
         for chunk in self
             .hierarchy_items
@@ -147,7 +186,7 @@ impl MetadataWork {
             }
             let items: Vec<_> = chunk
                 .iter()
-                .filter(|item| eligible(item))
+                .filter(|item| item.needs_durable_scrape(has_sources))
                 .map(|item| item.durable_scrape(library_id))
                 .collect();
             enqueue_scrape_queue_items(pool, &items).await?;
@@ -160,7 +199,7 @@ impl MetadataWork {
                     return Ok(());
                 }
                 let item: QueuedMetadataItem = serde_json::from_str(&line)?;
-                if eligible(&item) {
+                if item.needs_durable_scrape(has_sources) {
                     batch.push(item.durable_scrape(library_id));
                 }
                 if batch.len() == BATCH {
@@ -282,9 +321,9 @@ pub(crate) fn merge_queued_metadata_item(
         existing.mediainfo_sidecar_path = incoming.mediainfo_sidecar_path;
     }
     existing.sibling_sidecar_checked |= incoming.sibling_sidecar_checked;
-    existing.force_live_probe |= incoming.force_live_probe;
+    existing.probe = existing.probe.max(incoming.probe);
     existing.is_new |= incoming.is_new;
-    existing.local_sidecar_only &= incoming.local_sidecar_only;
+    existing.metadata = existing.metadata.max(incoming.metadata);
     for path in incoming.replace_local_image_paths {
         if !existing.replace_local_image_paths.contains(&path) {
             existing.replace_local_image_paths.push(path);

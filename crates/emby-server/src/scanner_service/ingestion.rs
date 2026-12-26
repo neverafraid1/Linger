@@ -145,7 +145,7 @@ impl ScanIngestion {
 
         let replace_id = match existing {
             Some(mut existing) if tv.is_none() || existing.r#type == "Episode" => {
-                let content_changed = Self::refresh_source(
+                let source_change = Self::refresh_source(
                     scan,
                     &discovered,
                     &mut existing,
@@ -153,7 +153,7 @@ impl ScanIngestion {
                 )
                 .await?;
                 return self
-                    .update_existing(scan, &discovered, existing, &file_stem, content_changed, tv)
+                    .update_existing(scan, &discovered, existing, &file_stem, source_change, tv)
                     .await;
             }
             Some(existing) if !scan.delete_settings_ready => {
@@ -188,9 +188,10 @@ impl ScanIngestion {
         discovered: &DiscoveredItem,
         existing: &mut ScannerMediaItemRow,
         resolved_strm_target: Option<&str>,
-    ) -> anyhow::Result<bool> {
+    ) -> anyhow::Result<SourceChange> {
         let state = &scan.state;
         if let Some(strm_target) = resolved_strm_target {
+            let change = SourceChange::for_strm(existing.strm_target.as_deref(), strm_target);
             if let Some(decoded_name) = decode_percent_encoded_display_text(&existing.name) {
                 items::update_scanned_display_name(&state.db, existing.id, &decoded_name).await?;
                 info!(
@@ -198,34 +199,32 @@ impl ScanIngestion {
                     existing.name, decoded_name
                 );
                 existing.name = decoded_name;
+                if change == SourceChange::Unchanged {
+                    return Ok(SourceChange::Updated);
+                }
             }
-            let current_target = existing.strm_target.as_deref();
-            let target_changed = current_target != Some(strm_target);
-            let content_changed = strm_target_content_changed(current_target, strm_target);
-            let patch_paths =
-                |sources: &serde_json::Value| replace_media_source_paths(sources, strm_target);
-            if target_changed || patch_paths(&existing.media_sources) != existing.media_sources {
-                items::update_strm_target(&state.db, existing.id, strm_target, patch_paths).await?;
-                existing.strm_target = Some(strm_target.to_string());
-                info!(
-                    "Updated STRM target/media source for '{}': {}",
-                    existing.name,
-                    media_target_for_log(strm_target)
-                );
+            match change {
+                SourceChange::Unchanged => return Ok(change),
+                SourceChange::Updated => {
+                    items::update_strm_target(&state.db, existing.id, strm_target).await?
+                }
+                SourceChange::Replaced => {
+                    invalidate_version_media_info(
+                        state,
+                        existing.id,
+                        &discovered.media_path,
+                        Some(strm_target),
+                    )
+                    .await?;
+                    existing.size = None;
+                }
             }
-            if content_changed {
-                invalidate_version_media_info(state, existing.id, &discovered.media_path).await?;
-                existing.size = Some(0);
-                info!(
-                    item_id = %existing.id,
-                    name = %existing.name,
-                    "STRM target changed, invalidated stored media info and preview caches"
-                );
-            }
-            return Ok(content_changed);
+            existing.strm_target = Some(strm_target.to_owned());
+            info!(item_id = existing.id, ?change, target = %media_target_for_log(strm_target), "Updated STRM target");
+            return Ok(change);
         }
         if media_streams_are_missing(&existing.media_streams) {
-            return Ok(false);
+            return Ok(SourceChange::Unchanged);
         }
         Self::refresh_local_size(state, discovered, existing).await
     }
@@ -234,10 +233,10 @@ impl ScanIngestion {
     async fn refresh_local_size(
         state: &AppState,
         discovered: &DiscoveredItem,
-        existing: &mut ScannerMediaItemRow,
-    ) -> anyhow::Result<bool> {
+        existing: &ScannerMediaItemRow,
+    ) -> anyhow::Result<SourceChange> {
         let Some(stored_size) = existing.size.filter(|s| *s > 0) else {
-            return Ok(false);
+            return Ok(SourceChange::Unchanged);
         };
         let meta = probe_metadata(&discovered.media_path)
             .await
@@ -245,9 +244,9 @@ impl ScanIngestion {
         if !meta.is_file()
             || !i64::try_from(meta.len()).is_ok_and(|size| size > 0 && size != stored_size)
         {
-            return Ok(false);
+            return Ok(SourceChange::Unchanged);
         }
-        invalidate_version_media_info(state, existing.id, &discovered.media_path).await?;
+        invalidate_version_media_info(state, existing.id, &discovered.media_path, None).await?;
         info!(
             item_id = %existing.id,
             path = %discovered.media_path.display(),
@@ -255,7 +254,7 @@ impl ScanIngestion {
             disk_size = meta.len(),
             "Local media file size changed, invalidated stored media info and preview caches"
         );
-        Ok(true)
+        Ok(SourceChange::Replaced)
     }
 
     async fn update_existing(
@@ -264,7 +263,7 @@ impl ScanIngestion {
         discovered: &DiscoveredItem,
         existing: ScannerMediaItemRow,
         file_stem: &str,
-        content_changed: bool,
+        source_change: SourceChange,
         tv: Option<ResolvedTvHierarchy>,
     ) -> anyhow::Result<()> {
         let state = &scan.state;
@@ -272,20 +271,10 @@ impl ScanIngestion {
         // Technical invalidation retains external streams in the database.
         // Compare the original projection even when the media content changed.
         let siblings = build_external_subtitle_streams(&discovered.subtitle_paths, file_stem);
-        if existing
+        let content_changed = source_change == SourceChange::Replaced;
+        let subtitles_changed = existing
             .sync_external_subtitles(&state.db, &siblings, &scan.managed_subtitles_dir)
-            .await?
-        {
-            self.changes.updated_count += 1;
-            if self.changes.updated_ids.len() < MAX_LIBRARY_CHANGED_ITEM_IDS {
-                self.changes.updated_ids.push(existing.id);
-            }
-            debug!(
-                item_id = %existing.id,
-                name = %existing.name,
-                "Synced external subtitle streams during library scan"
-            );
-        }
+            .await?;
         let (episode_identity_reset, touched_tv_series, requeue_name, requeue_year, requeue_type) =
             if let Some(tv) = tv {
                 let parsed_episode_name = tv
@@ -337,20 +326,29 @@ impl ScanIngestion {
                 )
             };
 
+        if subtitles_changed
+            || source_change != SourceChange::Unchanged
+            || touched_tv_series.is_some_and(|(_, changed)| changed)
+        {
+            self.changes.updated_count += 1;
+            if self.changes.updated_ids.len() < MAX_LIBRARY_CHANGED_ITEM_IDS {
+                self.changes.updated_ids.push(existing.id);
+            }
+        }
+
         // 未刮削、未探测、集号/父剧变更拆分，或配置要求的封面仍缺失时重新入队。
         // ProviderIds 只能说明识别成功，不能说明图片下载也已完成。
         let has_sibling_sidecar = scan.enhancements.prefer_strm_mediainfo_sidecar
             && discovered.mediainfo_sidecar_path.is_some();
-        let has_sidecar_candidate = has_sibling_sidecar
-            || (scan.extract_media_info
-                && scan.enhancements.prefer_strm_mediainfo_sidecar
-                && scan.central_mediainfo_dir_exists);
+        let has_central_sidecar =
+            scan.enhancements.prefer_strm_mediainfo_sidecar && scan.central_mediainfo_dir_exists;
+        let has_offline_sidecar = has_sibling_sidecar || has_central_sidecar;
         let not_scraped = episode_identity_reset || existing.provider_ids == serde_json::json!({});
         let not_probed = media_info_requires_background_probe(
             &existing.media_streams,
             existing.strm_target.as_deref(),
             scan.enhancements.extract_remote_strm_media_info,
-            has_sidecar_candidate,
+            has_offline_sidecar,
         );
         let missing_images = episode_identity_reset
             || item_needs_image_scrape_with_backdrops(
@@ -367,10 +365,16 @@ impl ScanIngestion {
             opts,
             scan.tvdb_available,
         );
-        let needs_probe = not_probed || content_changed;
-        let wants_media_info = (scan.extract_media_info && needs_probe)
-            || (has_sibling_sidecar
-                && (media_streams_are_missing(&existing.media_streams) || content_changed));
+        // A replacement cannot reuse its old sidecar. For unchanged media,
+        // both sibling and central offline mediainfo sidecars remain usable
+        // under `ProbePlan::Resolve` even when live stream probing is disabled.
+        let probe = match (content_changed, scan.extract_media_info) {
+            (true, true) => ProbePlan::Live,
+            (false, _) if not_probed && (scan.extract_media_info || has_offline_sidecar) => {
+                ProbePlan::Resolve
+            }
+            _ => ProbePlan::Skip,
+        };
         let needs_metadata = episode_identity_reset
             || existing_item_needs_metadata_refresh(
                 scan.is_incremental_scan,
@@ -385,22 +389,32 @@ impl ScanIngestion {
             discovered.nfo_path.as_ref(),
             &discovered.image_paths,
         );
-        let sidecar_changed = changed_nfo.is_some() || !changed_images.is_empty();
+        let metadata = match (scan.refresh_metadata, needs_metadata) {
+            (true, true) => MetadataPlan::Scrape,
+            (true, false) if changed_nfo.is_some() || !changed_images.is_empty() => {
+                MetadataPlan::LocalSidecars
+            }
+            _ => MetadataPlan::Skip,
+        };
         if let Some((series_id, needs_structure_update)) = touched_tv_series
-            && (needs_structure_update || content_changed || wants_media_info)
+            && (needs_structure_update || content_changed || probe != ProbePlan::Skip)
         {
             self.changes.touched_series_ids.insert(series_id);
         }
-        if wants_media_info || (scan.refresh_metadata && (needs_metadata || sidecar_changed)) {
-            let local_sidecar_only = !needs_metadata && sidecar_changed;
+        if probe != ProbePlan::Skip || metadata != MetadataPlan::Skip {
             debug!(
                 item_id = existing.id,
-                local_sidecar_only, "Re-queuing existing item: {}", existing.name
+                ?metadata,
+                ?probe,
+                "Re-queuing existing item: {}",
+                existing.name
             );
-            let (nfo_path, image_paths) = if local_sidecar_only {
-                (changed_nfo, changed_images.clone())
-            } else {
-                (discovered.nfo_path.clone(), discovered.image_paths.clone())
+            let (nfo_path, image_paths) = match metadata {
+                MetadataPlan::Skip => (None, Vec::new()),
+                MetadataPlan::LocalSidecars => (changed_nfo, changed_images.clone()),
+                MetadataPlan::Scrape => {
+                    (discovered.nfo_path.clone(), discovered.image_paths.clone())
+                }
             };
             self.new_items
                 .push(QueuedMetadataItem {
@@ -414,8 +428,8 @@ impl ScanIngestion {
                     image_paths,
                     mediainfo_sidecar_path: discovered.mediainfo_sidecar_path.clone(),
                     sibling_sidecar_checked: true,
-                    force_live_probe: content_changed,
-                    local_sidecar_only,
+                    probe,
+                    metadata,
                     ..Default::default()
                 })
                 .await?;

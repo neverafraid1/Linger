@@ -1,6 +1,7 @@
 //! Emby user ID parsing, shared access checks and client network classification.
 
-use std::{collections::HashMap, net::IpAddr};
+use emby_core::state::ClientNetworkConfig;
+use std::net::IpAddr;
 
 use axum::http::{HeaderMap, StatusCode};
 use emby_core::error::{AppError, AppResult};
@@ -116,17 +117,6 @@ pub(crate) fn resolve_client_ip_with_networks(
     peer_ip
 }
 
-pub(crate) fn configured_local_networks(settings: &HashMap<String, String>) -> Vec<String> {
-    ["local_network_addresses", "local_network_subnets"]
-        .into_iter()
-        .filter_map(|key| settings.get(key))
-        .flat_map(|value| value.split(','))
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .map(str::to_owned)
-        .collect()
-}
-
 pub(crate) async fn client_network_settings_for_app_state(
     state: &emby_core::state::AppState,
 ) -> AppResult<(bool, Vec<String>)> {
@@ -134,16 +124,9 @@ pub(crate) async fn client_network_settings_for_app_state(
         return Ok((cached.is_behind_proxy, cached.local_networks));
     }
     let settings = emby_db::repo::settings::get_all(&state.db).await?;
-    let is_behind_proxy = settings
-        .get("is_behind_proxy")
-        .is_some_and(|value| value == "true");
-    let local_networks = configured_local_networks(&settings);
-    state.runtime_config.write().await.client_network =
-        Some(emby_core::state::ClientNetworkConfig {
-            is_behind_proxy,
-            local_networks: local_networks.clone(),
-        });
-    Ok((is_behind_proxy, local_networks))
+    let config = ClientNetworkConfig::from_settings(&settings);
+    state.runtime_config.write().await.client_network = Some(config.clone());
+    Ok((config.is_behind_proxy, config.local_networks))
 }
 
 pub(super) async fn client_network_settings(state: &ApiState) -> AppResult<(bool, Vec<String>)> {
@@ -429,11 +412,11 @@ mod tests {
         assert!(!is_in_local_network(wan, &["::/0".into()]));
         assert!(!is_in_local_network(None, &[]));
 
-        let settings = HashMap::from([
+        let settings = std::collections::HashMap::from([
             ("local_network_addresses".into(), " 198.51.100.7, ".into()),
             ("local_network_subnets".into(), "203.0.113.0/24, ::1".into()),
         ]);
-        let networks = configured_local_networks(&settings);
+        let networks = ClientNetworkConfig::from_settings(&settings).local_networks;
         assert_eq!(networks, ["198.51.100.7", "203.0.113.0/24", "::1"]);
         assert!(is_in_local_network(wan, &networks));
         assert!(is_in_local_network(wan, &["::ffff:203.0.113.0/120".into()]));

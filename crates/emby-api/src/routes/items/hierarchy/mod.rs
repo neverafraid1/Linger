@@ -56,9 +56,9 @@ pub struct ItemListOptions<'a> {
     pub include_tv_counts: bool,
 }
 
-/// DTO keys whose values depend on the wide JSONB columns omitted by
-/// `emby_db::repo::items::SELECT_COLS_EPISODE_LITE`.
-const EPISODE_LITE_OMITTED_KEYS: &[&str] = &[
+/// DTO keys whose values depend on the 10 wide JSONB columns omitted by
+/// `emby_db::repo::items::SELECT_COLS_LITE`.
+const LITE_OMITTED_KEYS: &[&str] = &[
     "People",
     "MediaSources",
     "MediaStreams",
@@ -73,7 +73,24 @@ const EPISODE_LITE_OMITTED_KEYS: &[&str] = &[
     "LockedFields",
     "Bitrate",
     "RealFrameRate",
+    "HasSubtitles",
+    "MediaSourceCount",
+    "MimeType",
 ];
+
+/// Returns `true` when `projection` + `fields` cannot expose any DTO field
+/// derived from the wide JSONB columns omitted by `SELECT_COLS_LITE` across
+/// catalog/media item types.
+pub(crate) fn can_use_lite_projection_for(
+    projection: ItemProjection,
+    fields: Option<&str>,
+) -> bool {
+    const CHECKED_TYPES: &[&str] = &["Movie", "Series", "Season", "Episode", "Video", "Trailer"];
+    CHECKED_TYPES.iter().all(|item_type| {
+        let allowed = projection_keys(projection, fields, item_type, true);
+        !LITE_OMITTED_KEYS.iter().any(|key| allowed.contains(key))
+    })
+}
 
 pub(crate) struct ListUserData {
     pub user_data: HashMap<i64, emby_db::models::UserItemDataRow>,
@@ -81,13 +98,17 @@ pub(crate) struct ListUserData {
 }
 
 impl<'a> ItemListOptions<'a> {
+    /// Returns `true` when the projected response across media item types does
+    /// not expose any column omitted by `emby_db::repo::items::SELECT_COLS_LITE`.
+    pub(crate) fn can_use_lite_projection(&self) -> bool {
+        can_use_lite_projection_for(self.projection, self.fields)
+    }
+
     /// Returns `true` when the projected `Episode` response does not expose any
     /// column omitted by `emby_db::repo::items::SELECT_COLS_EPISODE_LITE`.
     pub(crate) fn can_use_episode_lite_projection(&self) -> bool {
         let allowed = projection_keys(self.projection, self.fields, "Episode", true);
-        !EPISODE_LITE_OMITTED_KEYS
-            .iter()
-            .any(|key| allowed.contains(key))
+        !LITE_OMITTED_KEYS.iter().any(|key| allowed.contains(key))
     }
 
     /// Converts media item rows into projected Emby JSON values, offloading

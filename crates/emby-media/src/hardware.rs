@@ -8,20 +8,7 @@ use tracing::debug;
 
 use crate::process::media_command;
 
-pub fn resolved_hardware_acceleration_setting(
-    settings: &std::collections::HashMap<String, String>,
-) -> &'static str {
-    if let Some(raw) = settings.get("hardware_acceleration") {
-        return emby_core::config::normalize_hardware_acceleration(raw);
-    }
-    if settings
-        .get("configuration_section_Encoding_EnableHardwareEncoding")
-        .is_some_and(|v| v == "true")
-    {
-        return "auto";
-    }
-    "none"
-}
+pub use emby_core::config::resolved_hardware_acceleration_setting;
 
 /// A hardware backend which has completed Linlang's startup self-test.
 ///

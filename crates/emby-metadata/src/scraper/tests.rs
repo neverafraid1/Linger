@@ -1852,6 +1852,7 @@ mod decoupling_unit_tests {
             tokio::fs::read(&dest).await.unwrap(),
             b"initial-artwork-bytes"
         );
+        assert!(emby_scanner::is_recent_linlang_self_write_sync(&dest));
         let mut entries = tokio::fs::read_dir(&dir).await.unwrap();
         let mut names = Vec::new();
         while let Some(entry) = entries.next_entry().await.unwrap() {

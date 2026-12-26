@@ -7,6 +7,7 @@ pub(crate) struct ResumePage<'a> {
     pub start: i64,
     pub limit: i64,
     pub enable_total_record_count: Option<bool>,
+    pub lite_projection: bool,
 }
 
 pub(crate) async fn resume_item_page(
@@ -30,7 +31,7 @@ pub(crate) async fn resume_item_page(
         )
         .await? as i32
     };
-    let rows = emby_db::repo::playstate::get_resume_item_page(
+    let rows = emby_db::repo::playstate::get_resume_item_page_projected(
         &state.db,
         user_id,
         page.library_ids,
@@ -41,6 +42,7 @@ pub(crate) async fn resume_item_page(
         access.policy_inclusive(),
         page.start,
         page.limit,
+        page.lite_projection,
     )
     .await?;
     Ok((rows, total))
@@ -65,6 +67,15 @@ pub(in crate::routes::items) async fn get_resume_items(
     }
     let include_types_opt = (!include_types.is_empty()).then_some(include_types);
     let access = UserAccessContext::load(&state, user_id).await?;
+    let options = ItemListOptions {
+        projection: ItemProjection::Browse,
+        fields: q.fields.as_deref(),
+        enable_images: q.enable_images,
+        enable_image_types: q.enable_image_types.as_deref(),
+        image_type_limit: q.image_type_limit,
+        enable_user_data: q.enable_user_data,
+        include_tv_counts: false,
+    };
     let (ordered_rows, total) = resume_item_page(
         &state,
         user_id,
@@ -76,20 +87,13 @@ pub(in crate::routes::items) async fn get_resume_items(
             start,
             limit: take,
             enable_total_record_count: q.enable_total_record_count,
+            lite_projection: options.can_use_lite_projection(),
         },
     )
     .await?;
-    let items = ItemListOptions {
-        projection: ItemProjection::Browse,
-        fields: q.fields.as_deref(),
-        enable_images: q.enable_images,
-        enable_image_types: q.enable_image_types.as_deref(),
-        image_type_limit: q.image_type_limit,
-        enable_user_data: q.enable_user_data,
-        include_tv_counts: false,
-    }
-    .finalize_rows(&state, ordered_rows, user_id, None, &access, None)
-    .await?;
+    let items = options
+        .finalize_rows(&state, ordered_rows, user_id, None, &access, None)
+        .await?;
     Ok(Json(json!({
         "Items": items,
         "TotalRecordCount": total_record_count(&q, total)

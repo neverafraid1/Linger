@@ -339,6 +339,7 @@ pub(crate) async fn run_lock_free_pg_maintenance(pool: &emby_db::PgPool, activit
     let ops = [
         LockFreeMaintenanceOp::AnalyzeMediaEntities,
         LockFreeMaintenanceOp::AnalyzeMediaVersions,
+        LockFreeMaintenanceOp::AnalyzePersonLibraryCredits,
         LockFreeMaintenanceOp::AnalyzeImages,
         LockFreeMaintenanceOp::AnalyzeUserItemData,
         if activity_deleted > 0 {
@@ -350,12 +351,28 @@ pub(crate) async fn run_lock_free_pg_maintenance(pool: &emby_db::PgPool, activit
         LockFreeMaintenanceOp::VacuumAnalyzePlaybackActivity,
     ];
     for op in ops {
-        if let Err(error) = emby_db::repo::activity::run_lock_free_maintenance_op(pool, op).await {
-            warn!(
-                statement = op.sql(),
-                %error,
-                "Lock-free PostgreSQL maintenance statement failed"
-            );
+        let started = std::time::Instant::now();
+        match emby_db::repo::activity::run_lock_free_maintenance_op(pool, op).await {
+            Ok(true) => {
+                tracing::debug!(
+                    statement = op.sql(),
+                    elapsed_ms = started.elapsed().as_millis() as u64,
+                    "Completed lock-free PostgreSQL maintenance statement"
+                );
+            }
+            Ok(false) => {
+                tracing::debug!(
+                    statement = op.sql(),
+                    "Skipped PostgreSQL ANALYZE because planner statistics are fresh"
+                );
+            }
+            Err(error) => {
+                warn!(
+                    statement = op.sql(),
+                    %error,
+                    "Lock-free PostgreSQL maintenance statement failed"
+                );
+            }
         }
     }
 }

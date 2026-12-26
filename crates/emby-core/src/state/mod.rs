@@ -23,6 +23,7 @@ use tokio::sync::{Notify, RwLock, Semaphore, broadcast, mpsc, watch};
 use uuid::Uuid;
 
 mod media_cache;
+mod settings;
 use media_cache::*;
 mod auth_cache;
 pub use auth_cache::*;

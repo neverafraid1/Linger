@@ -21,6 +21,7 @@ jobs:
   # Caches produced on a release tag are scoped to that tag. Seed the
   # default-branch cache so subsequent tags can restore the same files.
   warm_fonts:
+    continue-on-error: true
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     permissions:
@@ -34,6 +35,7 @@ jobs:
         id: fonts
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
+          lookup-only: true
           path: ~/.cache/linlang-fonts
           key: linlang-fonts-v1-${{ hashFiles('docker/fonts.sha256') }}
 
@@ -58,6 +60,9 @@ jobs:
           fi
           runtime_references="$(grep -Ec '^COPY[[:space:]]+--from=ffmpeg-runtime[[:space:]]' docker/Dockerfile || true)"
           [[ "$runtime_references" -ge 2 ]]
+
+      - name: Test bundled font preparation offline
+        run: python3 -m unittest discover -s scripts -p 'test_prepare_fonts.py'
 
       - name: Validate Dockerfiles
         run: |
@@ -212,4 +217,5 @@ jobs:
         working-directory: admin-ui
         run: |
           npm ci
+          npm test
           npm run build

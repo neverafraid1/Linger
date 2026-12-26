@@ -15,62 +15,13 @@ use emby_core::error::{AppError, AppResult};
 use sqlx::{PgPool, Postgres, QueryBuilder};
 
 use super::{
-    ItemQuery, PagedResult,
+    ItemQuery, PagedResult, SELECT_COLS_EPISODE_LITE,
     sort::{SortKey, SortSpec, SqlSortTerm},
 };
 use crate::models::MediaItemRow;
 use crate::repo::{normalize_policy_tags, push_normalized_tag_filter, push_parental_rating_filter};
 
 const MAX_EPISODE_BROWSE_LIMIT: i64 = 100_000;
-
-/// Lightweight [`MediaItemRow`] projection for collapsed episode listings whose
-/// requested fields do not expose wide JSONB columns.
-///
-/// Must stay column-compatible with [`super::SELECT_COLS`] and [`MediaItemRow`].
-pub const SELECT_COLS_EPISODE_LITE: &str = r#"
-    version.id, version.entity_id, version.presentation_id,
-    media_items.guid, media_items.etag,
-    media_items.name, media_items.original_title, media_items.sort_name,
-    media_items.type as "type",
-    media_items.parent_id,
-    media_items.series_id,
-    media_items.season_id,
-    media_items.index_number, media_items.parent_index_number,
-    media_items.production_year, media_items.community_rating, media_items.official_rating,
-    media_items.date_created, GREATEST(media_items.date_modified, version.date_modified) AS date_modified,
-    media_items.premiere_date, media_items.end_date,
-    version.run_time_ticks, media_items.is_folder, version.path, media_items.library_id,
-    media_items.overview, media_items.tagline,
-    version.video_codec, version.audio_codec, version.width, version.height, version.average_frame_rate,
-    version.container, version.size,
-    CASE
-        WHEN jsonb_typeof(version.media_sources) <> 'array' OR jsonb_array_length(version.media_sources) = 0 THEN NULL
-        WHEN pg_input_is_valid(NULLIF(BTRIM(version.media_sources->0->>'RunTimeTicks'), ''), 'bigint')
-        THEN NULLIF(BTRIM(version.media_sources->0->>'RunTimeTicks'), '')::BIGINT
-        WHEN jsonb_array_length(version.media_sources) = 1 THEN NULL
-        ELSE (
-            SELECT NULLIF(BTRIM(source.value->>'RunTimeTicks'), '')::BIGINT
-            FROM jsonb_array_elements(version.media_sources) AS source(value)
-            WHERE pg_input_is_valid(NULLIF(BTRIM(source.value->>'RunTimeTicks'), ''), 'bigint')
-            LIMIT 1
-        )
-    END AS media_source_run_time_ticks,
-    '[]'::jsonb AS media_sources, '[]'::jsonb AS media_streams,
-    media_items.provider_ids, media_items.image_tags,
-    media_items.backdrop_image_tags,
-    '[]'::jsonb AS people, '[]'::jsonb AS genres, '[]'::jsonb AS studios,
-    '[]'::jsonb AS tags, '[]'::jsonb AS chapters,
-    '[]'::jsonb AS external_urls, '[]'::jsonb AS remote_trailers,
-    '[]'::jsonb AS locked_fields,
-    COALESCE(media_items.extra_data, '{}'::jsonb) || COALESCE(version.extra_data, '{}'::jsonb) AS extra_data,
-    media_items.is_locked,
-    media_items.tmdb_collection_id,
-    media_items.tmdb_collection_name,
-    version.strm_target,
-    version.intro_start_ticks,
-    version.intro_end_ticks,
-    version.credits_start_ticks
-"#;
 
 fn is_standard_episode_sort(sort_spec: &SortSpec) -> bool {
     !sort_spec.clauses.is_empty()

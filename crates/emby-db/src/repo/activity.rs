@@ -221,6 +221,7 @@ pub async fn delete_older_than_batched(
 pub enum LockFreeMaintenanceOp {
     AnalyzeMediaEntities,
     AnalyzeMediaVersions,
+    AnalyzePersonLibraryCredits,
     AnalyzeImages,
     AnalyzeUserItemData,
     AnalyzeActivityLog,
@@ -234,6 +235,7 @@ impl LockFreeMaintenanceOp {
         match self {
             Self::AnalyzeMediaEntities => "ANALYZE media_entities",
             Self::AnalyzeMediaVersions => "ANALYZE media_versions",
+            Self::AnalyzePersonLibraryCredits => "ANALYZE person_library_credits",
             Self::AnalyzeImages => "ANALYZE images",
             Self::AnalyzeUserItemData => "ANALYZE user_item_data",
             Self::AnalyzeActivityLog => "ANALYZE activity_log",
@@ -242,14 +244,79 @@ impl LockFreeMaintenanceOp {
             Self::VacuumAnalyzePlaybackActivity => "VACUUM (ANALYZE) playback_activity",
         }
     }
+
+    /// Returns the `public` table name for pure `ANALYZE` operations so daily
+    /// maintenance can skip expensive expression-index sampling when PostgreSQL
+    /// `autoanalyze` statistics are already fresh.
+    pub const fn analyze_only_table(self) -> Option<&'static str> {
+        match self {
+            Self::AnalyzeMediaEntities => Some("media_entities"),
+            Self::AnalyzeMediaVersions => Some("media_versions"),
+            Self::AnalyzePersonLibraryCredits => Some("person_library_credits"),
+            Self::AnalyzeImages => Some("images"),
+            Self::AnalyzeUserItemData => Some("user_item_data"),
+            Self::AnalyzeActivityLog => Some("activity_log"),
+            Self::VacuumAnalyzeActivityLog
+            | Self::VacuumAnalyzeSessions
+            | Self::VacuumAnalyzePlaybackActivity => None,
+        }
+    }
 }
 
-/// Executes a single lock-free PostgreSQL maintenance statement directly on
-/// `pool` via the simple query protocol outside any transaction block.
+/// Returns `true` when `op` should execute:
+/// - `VACUUM (ANALYZE)` on high-churn ephemeral tables always runs;
+/// - pure `ANALYZE` on catalog tables runs only when statistics have never been
+///   collected or at least `max(1000, 5% of live rows)` rows changed since the
+///   last manual `ANALYZE` or PostgreSQL `autoanalyze`.
+pub async fn should_run_lock_free_maintenance_op(
+    pool: &PgPool,
+    op: LockFreeMaintenanceOp,
+) -> AppResult<bool> {
+    let Some(table_name) = op.analyze_only_table() else {
+        return Ok(true);
+    };
+    let should_run: bool = sqlx::query_scalar(
+        r#"SELECT COALESCE(
+               (
+                   SELECT (last_analyze IS NULL AND last_autoanalyze IS NULL)
+                          OR n_mod_since_analyze >= GREATEST(
+                              1000::BIGINT,
+                              (GREATEST(n_live_tup, 0) / 20)::BIGINT
+                          )
+                     FROM pg_stat_user_tables
+                    WHERE schemaname = 'public'
+                      AND relname = $1
+               ),
+               FALSE
+           )"#,
+    )
+    .bind(table_name)
+    .fetch_one(pool)
+    .await?;
+    Ok(should_run)
+}
+
+/// Executes a single lock-free PostgreSQL maintenance statement outside any
+/// transaction block on a short-lived maintenance connection with OLTP
+/// 1-second slow-statement warnings suppressed (so background `ANALYZE` /
+/// `VACUUM` neither occupies a request-pool slot nor logs false-alarm OLTP
+/// warnings). Returns `Ok(true)` if executed, or `Ok(false)` if skipped because
+/// planner statistics were already fresh.
 pub async fn run_lock_free_maintenance_op(
     pool: &PgPool,
     op: LockFreeMaintenanceOp,
-) -> AppResult<()> {
-    pool.execute(op.sql()).await?;
-    Ok(())
+) -> AppResult<bool> {
+    use sqlx::{ConnectOptions, Connection};
+
+    if !should_run_lock_free_maintenance_op(pool, op).await? {
+        return Ok(false);
+    }
+    let options = (*pool.connect_options())
+        .clone()
+        .disable_statement_logging();
+    let mut conn = options.connect().await?;
+    let res = conn.execute(op.sql()).await;
+    let _ = conn.close().await;
+    res?;
+    Ok(true)
 }

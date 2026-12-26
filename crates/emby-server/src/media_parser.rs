@@ -539,71 +539,42 @@ pub(crate) async fn read_resolved_strm_source(
     Ok(source)
 }
 
-pub(crate) fn replace_media_source_paths(
-    media_sources: &serde_json::Value,
-    target: &str,
-) -> serde_json::Value {
-    let mut next = media_sources.clone();
-    let (protocol, is_remote) = media_protocol_for_strm_target(target);
-    if let Some(sources) = next.as_array_mut() {
-        for source in sources {
-            if let Some(obj) = source.as_object_mut() {
-                obj.insert("Path".into(), serde_json::json!(target));
-                obj.insert("Protocol".into(), serde_json::json!(protocol));
-                obj.insert("IsRemote".into(), serde_json::json!(is_remote));
-            }
-        }
-    }
-    next
-}
-
-pub(crate) fn media_protocol_for_strm_target(target: &str) -> (&'static str, bool) {
-    let lower = target.to_ascii_lowercase();
-    if lower.starts_with("http://") || lower.starts_with("https://") {
-        ("Http", true)
-    } else if lower.starts_with("rtmp://") {
-        ("Rtmp", true)
-    } else if lower.starts_with("rtsp://") {
-        ("Rtsp", true)
-    } else if target.contains("://") {
-        // Keep the DTO consistent with MediaSource: unsupported or custom
-        // URL schemes are still remote inputs, never filesystem paths.
-        ("Http", true)
-    } else {
-        ("File", false)
-    }
-}
-
 pub(crate) fn media_target_for_log(target: &str) -> String {
-    if target.contains("://") {
+    if emby_media::strm::is_remote_target(target) {
         emby_media::strm::redact_media_url(target)
     } else {
         target.to_owned()
     }
 }
 
-/// Strip volatile query parameters and fragments (such as expiring 115 / Alist
-/// signed tokens) before deciding whether a STRM target actually switched to a
-/// different underlying video asset.
-pub(crate) fn strm_target_content_changed(old_target: Option<&str>, new_target: &str) -> bool {
-    fn normalize(raw: &str) -> &str {
-        let trimmed = raw.trim();
-        let no_frag = trimmed.split('#').next().unwrap_or(trimmed);
-        no_frag.split('?').next().unwrap_or(no_frag)
+/// Rotating a URL signature must not invalidate codecs and preview caches.
+/// Local filenames may contain literal '?' and '#' characters.
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+pub(crate) enum SourceChange {
+    Unchanged,
+    Updated,
+    Replaced,
+}
+
+impl SourceChange {
+    pub(crate) fn for_strm(old: Option<&str>, target: &str) -> Self {
+        fn asset(path: &str) -> &str {
+            if emby_media::strm::is_remote_target(path) {
+                path.split(['?', '#']).next().unwrap_or(path)
+            } else {
+                path
+            }
+        }
+        match old.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(previous) if previous == target => Self::Unchanged,
+            Some(previous) if asset(previous) != asset(target) => Self::Replaced,
+            _ => Self::Updated,
+        }
     }
-    let Some(old) = old_target.map(str::trim).filter(|s| !s.is_empty()) else {
-        return false;
-    };
-    normalize(old) != normalize(new_target)
 }
 
 pub(crate) fn is_remote_strm_target(strm_target: Option<&str>) -> bool {
-    strm_target
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .is_some_and(|target| {
-            emby_media::strm::MediaSource::from_resolved_strm_target(target).is_remote()
-        })
+    strm_target.is_some_and(emby_media::strm::is_remote_target)
 }
 
 pub(crate) fn media_streams_are_missing(media_streams: &serde_json::Value) -> bool {

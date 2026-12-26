@@ -239,6 +239,7 @@ pub(in crate::routes::items) async fn collection_box_sets_with_projection(
     }
     let row_ids: Vec<i64> = page.items.iter().map(|row| row.collection.id).collect();
     let image_tags = collection_image_tags_for_ids(state, &row_ids).await?;
+    let child_count_requested = requested_fields(fields).contains("childcount");
     let mut items = Vec::with_capacity(page.items.len());
     for row in page.items {
         let collection = row.collection;
@@ -303,9 +304,12 @@ pub(in crate::routes::items) async fn collection_box_sets_with_projection(
         if matches!(projection, ItemProjection::Browse)
             && let Some(object) = item.as_object_mut()
         {
-            // Box sets do not expose the generic folder count in Emby's
-            // browse projection, and an unlocked collection omits LockData.
-            object.remove("ChildCount");
+            // Box sets omit the generic folder count in Emby's default browse
+            // projection unless explicitly requested via `Fields=ChildCount`,
+            // and an unlocked collection omits LockData.
+            if !child_count_requested {
+                object.remove("ChildCount");
+            }
             if !collection.is_locked {
                 object.remove("LockData");
             }
@@ -462,6 +466,7 @@ pub(in crate::routes::items) async fn collection_child_items(
     }
     query.collection_id = Some(collection_id);
     query.user_id = Some(viewer_user_id);
+    query.lite_projection = options.can_use_lite_projection();
     let result = emby_db::repo::items::query_items(&state.db, &query).await?;
     let items = options
         .finalize_rows(state, result.items, viewer_user_id, None, access, None)

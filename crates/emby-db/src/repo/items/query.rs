@@ -7,7 +7,7 @@ use sqlx::{PgPool, Postgres, QueryBuilder};
 use uuid::Uuid;
 
 use super::{
-    MEDIA_ITEM_FROM, SELECT_COLS, entity_search_text_sql, inherited_official_rating_sql,
+    MEDIA_ITEM_FROM, entity_search_text_sql, inherited_official_rating_sql, select_cols_for,
     sort::{SortDirection, SortKey, SortSpec, SqlSortTerm},
 };
 use crate::models::MediaItemRow;
@@ -119,13 +119,7 @@ pub(super) fn effective_item_query_limit(query: &ItemQuery) -> Option<i64> {
 }
 
 const EFFECTIVE_RUNTIME_TICKS_SQL: &str = r#"COALESCE(
-    CASE
-        WHEN jsonb_typeof(version.media_sources) = 'array'
-         AND jsonb_array_length(version.media_sources) > 0
-         AND pg_input_is_valid(NULLIF(BTRIM(version.media_sources->0->>'RunTimeTicks'), ''), 'bigint')
-        THEN NULLIF(BTRIM(version.media_sources->0->>'RunTimeTicks'), '')::BIGINT
-        ELSE NULL
-    END,
+    version.media_source_run_time_ticks,
     version.run_time_ticks,
     CASE
         WHEN media_items.type = 'Series' THEN (
@@ -940,6 +934,12 @@ pub struct ItemQuery {
     /// Avoid the separate aggregate query when the API caller does not need
     /// `TotalRecordCount`. This is significant for broad 500k-item browses.
     pub skip_total_count: bool,
+    /// When `true`, omits the 10 wide JSONB columns (`people`, `media_sources`,
+    /// `media_streams`, `chapters`, `genres`, `studios`, `tags`, `external_urls`,
+    /// `remote_trailers`, `locked_fields`) in SQL (`SELECT_COLS_LITE`), avoiding
+    /// TOAST reads and wire deserialization when the caller's Emby projection
+    /// cannot expose any of them.
+    pub lite_projection: bool,
     /// Dynamic virtual smart library rule filters, pinning, deterministic
     /// random pool sampling, and per-user taste ranking.
     pub virtual_rule: Option<VirtualLibraryQuery>,
@@ -1675,8 +1675,9 @@ fn build_date_played_desc_top_n_query(params: &DatePlayedTopNParams<'_>) -> Quer
     }
     outer_order.push("page._selected_version_id DESC".to_string());
 
+    let select_cols = select_cols_for(q.lite_projection);
     qb.push(format!(
-        ") SELECT {SELECT_COLS} \
+        ") SELECT {select_cols} \
              FROM page \
              JOIN media_versions version ON version.id = page._selected_version_id \
              JOIN media_entities media_items ON media_items.id = version.entity_id \
@@ -1993,6 +1994,7 @@ async fn execute_item_query(
         }
     }
 
+    let select_cols = select_cols_for(q.lite_projection);
     let window_total_col = if use_window_total_count {
         ", COUNT(*) OVER()::BIGINT AS __linlang_total_count"
     } else {
@@ -2062,7 +2064,7 @@ async fn execute_item_query(
                 ))
             } else {
                 QueryBuilder::new(format!(
-                    "SELECT {SELECT_COLS}{window_total_col} FROM {MEDIA_ITEM_FROM}{collection_join}"
+                    "SELECT {select_cols}{window_total_col} FROM {MEDIA_ITEM_FROM}{collection_join}"
                 ))
             };
         if !entity_fast_path {
@@ -2117,7 +2119,7 @@ async fn execute_item_query(
                 ));
             } else {
                 select_qb.push(format!(
-                    ") SELECT {SELECT_COLS}{page_window_total_col} \
+                    ") SELECT {select_cols}{page_window_total_col} \
                    FROM page \
                    JOIN media_versions version ON version.id = page._selected_version_id \
                    JOIN media_entities media_items ON media_items.id = version.entity_id \
@@ -2194,7 +2196,7 @@ async fn execute_item_query(
                     select_qb.push(") SELECT page._selected_version_id FROM page");
                 } else {
                     select_qb.push(format!(
-                        ") SELECT {SELECT_COLS}{page_window_total_col} \
+                        ") SELECT {select_cols}{page_window_total_col} \
                        FROM page \
                        JOIN media_versions version ON version.id = page._selected_version_id \
                        {entity_join}"

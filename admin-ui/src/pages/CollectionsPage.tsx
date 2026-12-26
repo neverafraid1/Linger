@@ -14,6 +14,7 @@ import {
 } from 'lucide-react'
 import { api, type BaseItem } from '../api'
 import { useCurrentUser } from '../lib/useCurrentUser'
+import { useLibraries } from '../lib/useLibraries'
 import { collectAllPages, pageAfterRemoval } from '../lib/pagination'
 import CoverDialogs, { type CoverDialogState } from '../components/CoverDialogs'
 import CreateNameDialog from '../components/CreateNameDialog'
@@ -145,6 +146,11 @@ export default function CollectionsPage() {
   const { confirmDelete, toast } = useFeedback()
 
   const { user, isAdmin, loading: userLoading } = useCurrentUser()
+  const { items: allLibraries, load: reloadLibraries } = useLibraries({ enabled: isAdmin })
+  const boxsetsLibrary = useMemo(
+    () => (isAdmin ? allLibraries.find(lib => lib.CollectionType?.toLowerCase() === 'boxsets') ?? null : null),
+    [allLibraries, isAdmin],
+  )
   const rawCachedSplit = getCachedView<CachedCollectionsSplit>(COLLECTIONS_CACHE_KEY)
   const cachedSplit =
     rawCachedSplit && user && rawCachedSplit.isAdmin === isAdmin
@@ -349,10 +355,11 @@ export default function CollectionsPage() {
       description: '不会删除媒体文件。',
       remove: () => api.deleteCollection(collection.Id),
       onSuccess: () => {
-        invalidateViewCache(['page:collections', 'page:media:'])
+        invalidateViewCache(['page:collections', 'page:media:', 'page:libraries'])
         toast.success('已删除合集')
         clearSelection(collection.Id)
         void loadCollections(false)
+        if (isAdmin) void reloadLibraries({ silent: true })
       },
     })
   }
@@ -360,10 +367,11 @@ export default function CollectionsPage() {
   async function finishCreateCollection(itemIds: string[]) {
     if (creation?.step !== 'media') return
     await api.createCollection(creation.name, itemIds)
-    invalidateViewCache(['page:collections', 'page:media:', 'page:home'])
+    invalidateViewCache(['page:collections', 'page:media:', 'page:home', 'page:libraries'])
     toast.success('合集已创建')
     setCollectionPage(0)
     void loadCollections(false)
+    if (isAdmin) void reloadLibraries({ silent: true })
   }
 
   async function addItems(itemIds: string[]) {
@@ -386,12 +394,30 @@ export default function CollectionsPage() {
         actions={
           <>
             <RefreshButton
-              onClick={() => void loadCollections(true)}
+              onClick={() => {
+                void loadCollections(true)
+                if (isAdmin) void reloadLibraries({ silent: true })
+              }}
               spinning={isBusy}
               disabled={isBusy}
             />
             {isAdmin && (
               <>
+                {boxsetsLibrary && (
+                  <Button
+                    variant="secondary"
+                    onClick={() =>
+                      setCoverDialog({
+                        mode: 'single',
+                        key: `library:${boxsetsLibrary.Id}`,
+                        name: boxsetsLibrary.Name,
+                      })
+                    }
+                  >
+                    <Layers className="h-4 w-4" />
+                    合集入口封面
+                  </Button>
+                )}
                 <Button variant="secondary" onClick={() => navigate('/smart-curation?create=collection')}>
                   <Sparkles className="h-4 w-4" />
                   按条件生成合集

@@ -16,11 +16,10 @@ pub(crate) use emby_app::item_dto::container_to_mime;
 use emby_app::item_dto::media_mime_type;
 pub use emby_app::temp_file::TempFileGuard;
 use std::io::ErrorKind;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use crate::routes::range::RangePlan;
-pub(crate) use emby_media::strm::is_remote_media_url as is_remote_media_target;
-use emby_media::strm::{StrmRelayHandler, redact_media_url};
+use emby_media::strm::{MediaSource, StrmRelayHandler, redact_media_url, resolve_strm_target};
 
 use axum::{
     body::Body,
@@ -143,7 +142,7 @@ pub(crate) async fn media_source_for_probe(
     row: &emby_db::models::MediaItemRow,
 ) -> emby_core::error::AppResult<Option<emby_media::strm::MediaSource>> {
     if let Some(target) = row.strm_target() {
-        return Ok(Some(media_source_from_path_or_url(target)));
+        return Ok(Some(MediaSource::from_resolved_strm_target(target)));
     }
 
     let Some(path) = row
@@ -154,7 +153,7 @@ pub(crate) async fn media_source_for_probe(
     else {
         return Ok(None);
     };
-    if path.to_ascii_lowercase().ends_with(".strm") {
+    if emby_scanner::formats::is_strm_file(Path::new(path)) {
         let content = emby_media::strm::read_strm_file(Path::new(path))
             .await
             .map_err(|error| {
@@ -162,21 +161,13 @@ pub(crate) async fn media_source_for_probe(
                     "Failed to read STRM file '{path}': {error}"
                 ))
             })?;
-        return Ok(Some(emby_media::strm::MediaSource::from_strm_content(
-            &content,
-        )?));
+        return resolve_strm_target(Path::new(path), &content)
+            .map(Some)
+            .ok_or_else(|| {
+                emby_core::error::AppError::ValidationError("STRM file is empty".into())
+            });
     }
-    Ok(Some(media_source_from_path_or_url(path)))
-}
-
-pub(crate) fn media_source_from_path_or_url(path: &str) -> emby_media::strm::MediaSource {
-    if is_remote_media_target(path) {
-        emby_media::strm::MediaSource::Remote {
-            url: path.to_string(),
-        }
-    } else {
-        emby_media::strm::MediaSource::local(PathBuf::from(path))
-    }
+    Ok(Some(MediaSource::from_resolved_strm_target(path)))
 }
 
 pub(crate) async fn serve_local_media(

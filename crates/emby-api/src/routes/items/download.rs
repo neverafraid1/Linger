@@ -10,7 +10,6 @@ use axum::{
 use emby_app::direct_link::DirectLinkRequestType;
 use emby_core::error::{AppError, AppResult};
 
-use super::dto::media_protocol_for_path;
 use super::query::parse_item_resource_id;
 use crate::middleware::auth::AuthenticatedUser;
 use crate::routes::access::require_item_with_permissions;
@@ -96,7 +95,7 @@ pub(super) async fn serve_item_file(
         return Ok(response);
     }
 
-    if media_protocol_for_path(path).1 {
+    if emby_media::strm::is_remote_target(path) {
         let download_name = safe_remote_download_filename(&row);
         return Ok(crate::media_io::relay_remote_media(
             &state.strm_relay,

@@ -105,7 +105,7 @@ async fn enqueue_folder(
         }
         item.nfo_path = nfo;
         item.image_paths = images.clone();
-        item.local_sidecar_only = true;
+        item.metadata = MetadataPlan::LocalSidecars;
         item.force_title_search = false;
     }
     item.replace_local_image_paths = images;

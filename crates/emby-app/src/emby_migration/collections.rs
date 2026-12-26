@@ -388,6 +388,45 @@ pub(super) async fn import_collection_library(
         }
     }
 
+    let Some(ensure_result) = until_cancelled(
+        cancel_rx,
+        emby_db::repo::libraries::ensure_system_boxsets_library(&state.db),
+    )
+    .await
+    else {
+        return;
+    };
+    match ensure_result {
+        Ok((Some(boxsets_lib), _)) => {
+            if !super::artwork::import_library_artwork_stage(
+                state,
+                source,
+                source_library,
+                boxsets_lib.id,
+                &mut library_failed,
+                cancel_rx,
+                reporter,
+            )
+            .await
+            {
+                return;
+            }
+        }
+        Ok((None, _)) => {}
+        Err(error) => {
+            reporter
+                .progress
+                .record_library_failure("artwork", source_library, &error);
+            library_failed = true;
+            tracing::warn!(
+                library = %source_library.name,
+                %error,
+                "Emby import could not resolve system boxsets library for artwork"
+            );
+            reporter.report_progress(true).await;
+        }
+    }
+
     budget.finish(&mut reporter.progress);
     reporter
         .finish_library(source_library, LibraryStage::Collections, library_failed)

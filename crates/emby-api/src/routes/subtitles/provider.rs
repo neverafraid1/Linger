@@ -170,7 +170,7 @@ async fn build_opensubtitles_client(state: &ApiState) -> AppResult<OpenSubtitles
     OpenSubtitlesClient::new(OpenSubtitlesConfig {
         api_key: non_empty_config_value(rt.opensubtitles_api_key.clone()).unwrap_or_default(),
         username: non_empty_config_value(rt.opensubtitles_username.clone()),
-        password: non_empty_config_value(rt.opensubtitles_password.clone()),
+        password: rt.opensubtitles_password.clone(),
         http_proxy: rt.http_proxy.clone(),
     })
 }
@@ -181,7 +181,7 @@ async fn opensubtitles_is_configured(state: &ApiState) -> bool {
         return true;
     }
     let username = non_empty_config_value(rt.opensubtitles_username.clone());
-    let password = non_empty_config_value(rt.opensubtitles_password.clone());
+    let password = rt.opensubtitles_password.clone();
     username.is_some() && password.is_some()
 }
 

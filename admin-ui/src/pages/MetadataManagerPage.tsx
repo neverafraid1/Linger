@@ -1,7 +1,8 @@
+import { useLibraries } from '../lib/useLibraries'
 import { type ChangeEvent, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { FolderPlus, ImagePlus, Lock, LockOpen, PenLine, Search, Trash2, Upload } from 'lucide-react'
 import {
-  api, type BaseItem, type ItemMetadataUpdate, type Library,
+  api, type BaseItem, type ItemMetadataUpdate,
   type MetadataIssueFilter, type MetadataIssueItem, type MetadataIssuePage,
   type ImageEntry, type RemoteImage,
 } from '../api'
@@ -24,7 +25,6 @@ import { getCachedView, invalidateViewCache, setCachedView } from '../lib/viewCa
 import { cn } from '../lib/utils'
 
 const METADATA_CACHE_KEY = 'page:metadata:default'
-const METADATA_LIBS_CACHE_KEY = 'page:metadata:libraries'
 
 const VIDEO_TYPES = [
   { value: '', label: '全部类型' },
@@ -445,7 +445,7 @@ function ScrapeStatus({ item }: { item: MetadataIssueItem }) {
 export default function MetadataManagerPage() {
   const { toast, prompt, confirm } = useFeedback()
   const cachedList = getCachedView<MetadataIssuePage>(METADATA_CACHE_KEY)
-  const [libraries, setLibraries] = useState<Library[]>(() => getCachedView<Library[]>(METADATA_LIBS_CACHE_KEY) || [])
+  const { items: libraries, error: libraryError } = useLibraries()
   const [libraryId, setLibraryId] = useState('')
   const [itemType, setItemType] = useState('')
   const [search, setSearch] = useState('')
@@ -514,19 +514,6 @@ export default function MetadataManagerPage() {
       if (requestId === loadRequest.current) setLoading(false)
     }
   }, [libraryId, itemType, issueFilter, search, genre, studio, page, filterKey])
-
-  useEffect(() => {
-    api.getLibraries()
-      .then(result => {
-        const libs = result.Items || []
-        setLibraries(libs)
-        setCachedView(METADATA_LIBS_CACHE_KEY, libs)
-      })
-      .catch(err => {
-        setLibraries([])
-        setError(err instanceof Error ? err.message : '读取媒体库失败')
-      })
-  }, [])
 
   function updateFilter<T>(setter: (value: T) => void) {
     return (value: T) => {
@@ -684,6 +671,7 @@ export default function MetadataManagerPage() {
         }
       />
 
+      {libraryError && <AlertBanner tone="error">{libraryError}</AlertBanner>}
       {error && <AlertBanner tone="error">{error}</AlertBanner>}
 
       <Card className="mb-4 p-3.5">

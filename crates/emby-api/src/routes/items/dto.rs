@@ -14,14 +14,13 @@ use super::projection::{ItemProjection, project_item_dto_with_image_options, pro
 use super::user_data::{default_user_data_json, user_data_json};
 pub(super) use crate::routes::library::stable_tag;
 use crate::state::ApiState;
+pub(super) use emby_app::item_dto::decode_jsonb_or_default;
 #[cfg(test)]
 pub(super) use emby_app::item_dto::{
     canonical_parent_thumb, is_emby_hd_width, movie_entity_unique_key,
 };
-pub(super) use emby_app::item_dto::{decode_jsonb_or_default, media_protocol_for_path};
 pub use emby_app::item_dto::{
-    display_media_source_name, normalize_media_sources, normalize_media_streams, row_to_dto,
-    row_to_dto_with_server_id,
+    display_media_source_name, normalize_media_streams, row_to_dto, row_to_dto_with_server_id,
 };
 
 /// Builds a playable-item detail DTO from every physical version in its
@@ -137,7 +136,7 @@ fn row_to_list_dto_with_allowed(
     let empty_array = || Value::Array(Vec::new());
     let empty_object = || Value::Object(Map::new());
 
-    if !allowed.contains("People") && row.r#type != "Series" {
+    if !allowed.contains("People") {
         row.people = empty_array();
     }
     if !allowed.contains("Chapters") {

@@ -61,7 +61,7 @@ async fn ensure_delete_settings(state: &AppState, protection: &SharedMountProtec
     let read = emby_db::repo::settings::get_all(&state.db);
     match tokio::time::timeout(Duration::from_secs(2), read).await {
         Ok(Ok(settings)) => {
-            crate::apply_delete_settings(&mut rt, &settings);
+            rt.load_delete_settings(&settings);
             with_mount_protection(protection, |guard| guard.delete_settings_ready = true);
             info!("Loaded persisted scanner deletion protection after startup failure");
             true
@@ -81,8 +81,9 @@ async fn invalidate_version_media_info(
     state: &AppState,
     version_id: i64,
     media_path: &Path,
+    new_target: Option<&str>,
 ) -> anyhow::Result<()> {
-    emby_db::repo::items::invalidate_media_info_for_version(&state.db, version_id).await?;
+    items::replace_media_content(&state.db, version_id, new_target).await?;
     remove_version_caches(&state.config.cache_dir, version_id).await;
     emby_media::probe::delete_central_mediainfo_sidecar(&state.config.data_dir, media_path).await;
     Ok(())
@@ -3604,7 +3605,7 @@ mod tests {
         }
         rt.scan_delete_protect_min_items = 1;
         rt.scan_delete_protect_max_ratio_percent = 0;
-        crate::apply_delete_settings(&mut rt, &Default::default());
+        rt.load_delete_settings(&Default::default());
         assert_eq!(rt.scan_delete_protect_min_items, 50);
         assert_eq!(rt.scan_delete_protect_max_ratio_percent, 20);
     }

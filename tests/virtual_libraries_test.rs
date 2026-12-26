@@ -2040,6 +2040,75 @@ async fn smart_collection_adopt_external_ids_boxsets_view_library_scope_and_date
     let boxsets_ids = item_ids_from_envelope(&boxsets_children);
     assert!(boxsets_ids.contains(&static_col_id));
     assert!(boxsets_ids.contains(&tv_col_id));
+    assert!(
+        boxsets_children["Items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|item| item.get("ChildCount").is_none()),
+        "Default browse without Fields=ChildCount omits ChildCount on BoxSet cards"
+    );
+
+    // Real third-party client (CapyPlayer/Infuse) & WebUI MediaPage parameter matrix
+    // against `CollectionType == "boxsets"` parent view:
+    for client_qs in [
+        format!("ParentId={boxsets_view_id}&Recursive=true&IncludeItemTypes=Movie"),
+        format!("ParentId={boxsets_view_id}&Recursive=true&IncludeItemTypes=Movie,Series"),
+        format!(
+            "ParentId={boxsets_view_id}&Recursive=false&IncludeItemTypes=Movie,Series&ExcludeItemTypes=Folder,CollectionFolder&Fields=ChildCount,Overview"
+        ),
+    ] {
+        let resp_body: Value = app
+            .get_auth(
+                &format!("/Users/{member_id}/Items?{client_qs}"),
+                &member_token,
+            )
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let ids = item_ids_from_envelope(&resp_body);
+        assert!(
+            ids.contains(&static_col_id) && ids.contains(&tv_col_id),
+            "boxsets view must ignore generic IncludeItemTypes for `{client_qs}`, got {resp_body}"
+        );
+        if client_qs.contains("ChildCount") {
+            let static_card = resp_body["Items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|item| item["Id"].as_str() == Some(&static_col_id.to_string()))
+                .unwrap();
+            assert_eq!(
+                static_card["ChildCount"], 2,
+                "Fields=ChildCount must expose visible child count on BoxSet browse cards"
+            );
+        }
+    }
+    for empty_qs in [
+        format!("ParentId={boxsets_view_id}&Recursive=true&ExcludeItemTypes=BoxSet"),
+        format!("ParentId={boxsets_view_id}&Recursive=true&MediaTypes=Video"),
+        format!("ParentId={boxsets_view_id}&Recursive=true&IsFolder=false"),
+    ] {
+        let empty_body: Value = app
+            .get_auth(
+                &format!("/Users/{member_id}/Items?{empty_qs}"),
+                &member_token,
+            )
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(
+            empty_body["Items"].as_array().unwrap().len(),
+            0,
+            "explicit BoxSet exclusion `{empty_qs}` must return empty list"
+        );
+    }
 
     let home_sections: Value = app
         .get_auth(&format!("/Users/{member_id}/HomeSections"), &member_token)

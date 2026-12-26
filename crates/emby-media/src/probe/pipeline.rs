@@ -34,6 +34,14 @@ pub async fn resolve_media_probe(req: MediaProbeRequest<'_>) -> AppResult<Option
         return Ok(None);
     }
 
+    // Unknown schemes can have valid offline sidecars, but must not be
+    // passed to libavformat as local paths or implicitly enabled protocols.
+    if req.source.is_remote() && !crate::strm::is_remote_media_url(&resolved_target) {
+        return Err(AppError::ValidationError(
+            "Unsupported remote media protocol".into(),
+        ));
+    }
+
     // 2. Acquire background concurrency permits BEFORE taking the shared
     // process-wide FFmpeg `probe_semaphore` so waiting/sleeping background
     // scan tasks never starve foreground `PlaybackInfo` probes:

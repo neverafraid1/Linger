@@ -36,7 +36,7 @@ use emby_app::direct_link::DirectLinkRequestType;
 use emby_core::error::{AppError, AppResult};
 use emby_media::{
     command::{HlsClock, TranscodeParams},
-    strm::is_remote_media_url as is_remote_play_path,
+    strm::is_remote_target as is_remote_play_path,
 };
 use serde::Deserialize;
 use serde_json::Value;
@@ -62,7 +62,7 @@ pub(crate) fn clouddrive_local_media_path(row: &emby_db::models::MediaItemRow) -
 }
 
 fn local_clouddrive_target(path: &str) -> Option<String> {
-    (!path.contains("://")).then(|| path.to_owned())
+    (!is_remote_play_path(path)).then(|| path.to_owned())
 }
 
 fn bitrate_kbps(bits_per_second: Option<u32>) -> Option<u32> {

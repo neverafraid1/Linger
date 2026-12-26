@@ -148,7 +148,7 @@ pub(super) async fn cached_extraction(
     let input = row
         .play_path()
         .ok_or_else(|| AppError::NotFound(format!("Item {} has no file path", row.id)))?;
-    if input.contains("://") {
+    if emby_media::strm::is_remote_target(input) {
         let kind = if subtitle {
             "Embedded subtitle"
         } else {

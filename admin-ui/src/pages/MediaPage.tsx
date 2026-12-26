@@ -4,6 +4,7 @@ import {
   ArrowUp,
   ChevronRight,
   Film,
+  Layers,
   ListVideo,
   Star,
   Tv,
@@ -102,6 +103,11 @@ const SORT_OPTIONS = [
   { value: 'ProductionYear', label: '年份' },
 ]
 
+const BOXSET_SORT_OPTIONS = [
+  { value: 'Default', label: '默认顺序' },
+  ...SORT_OPTIONS,
+]
+
 function ItemCard({ item, onClick, onContextMenu }: {
   item: BaseItem
   onClick: () => void
@@ -126,7 +132,11 @@ function ItemCard({ item, onClick, onContextMenu }: {
           loading="lazy"
           fallback={
             <div className="flex h-full w-full flex-col items-center justify-center gap-2 p-3 text-center text-ink-faint">
-              {item.Type === 'Series' ? <Tv className="h-6 w-6" /> : <Film className="h-6 w-6" />}
+              {item.Type === 'Series'
+                ? <Tv className="h-6 w-6" />
+                : item.Type === 'BoxSet'
+                  ? <Layers className="h-6 w-6" />
+                  : <Film className="h-6 w-6" />}
               <span className="line-clamp-2 text-xs">{item.Name}</span>
             </div>
           }
@@ -141,7 +151,11 @@ function ItemCard({ item, onClick, onContextMenu }: {
       <div className="px-2.5 py-2">
         <div className="truncate text-[13px] font-medium text-ink">{item.Name}</div>
         <div className="mt-0.5 flex items-center gap-1.5 text-[11.5px] text-ink-faint tabular-nums">
-          <span>{item.ProductionYear || ''}</span>
+          <span>
+            {item.Type === 'BoxSet' && typeof item.ChildCount === 'number'
+              ? `${item.ChildCount} 项`
+              : (item.ProductionYear || '')}
+          </span>
           {item.OfficialRating && <Badge className="px-1.5 py-0 text-[10px]">{item.OfficialRating}</Badge>}
         </div>
       </div>
@@ -184,6 +198,7 @@ export default function MediaPage() {
   const [loading, setLoading] = useState(false)
   const [page, setPage] = useState(0)
   const [sortBy, setSortBy] = useState('SortName')
+  const [boxSetSortBy, setBoxSetSortBy] = useState('Default')
   const [sortOrder, setSortOrder] = useState<'Ascending' | 'Descending'>('Ascending')
   const [search, setSearch] = useState('')
   const [searchInput, setSearchInput] = useState('')
@@ -220,11 +235,13 @@ export default function MediaPage() {
   const requestedPage = Number.isFinite(requestedPageValue) && requestedPageValue > 0
     ? requestedPageValue
     : 0
+  const isBoxSetParent = currentParent?.Type === 'BoxSet'
+  const effectiveSortKey = isBoxSetParent ? boxSetSortBy : sortBy
   const browseViewKey = JSON.stringify({
     library: requestedLibraryId || '',
     parents: requestedParentKey,
     page: requestedPage,
-    sortBy,
+    sortBy: effectiveSortKey,
     sortOrder,
     search,
   })
@@ -238,10 +255,12 @@ export default function MediaPage() {
   const showLibrarySections = !search && !activeLibrary && navigation.length === 0 && !requestedLibraryId && !requestedParentKey
 
   useEffect(() => {
+    let active = true
     Promise.all([
       api.getUserViews(api.getCurrentUserId()),
       api.getItemCounts(),
     ]).then(([viewsResult, c]) => {
+      if (!active) return
       const libs: Library[] = (viewsResult.Items || []).map(view => ({
         Id: view.Id,
         Name: view.Name,
@@ -257,9 +276,12 @@ export default function MediaPage() {
       setCachedView<MediaRootCache>(MEDIA_ROOT_CACHE_KEY, {
         libraries: libs,
         counts: c,
-        librarySections: prev?.librarySections || [],
+        librarySections: prev?.librarySections.filter(section => libs.some(lib => lib.Id === section.library.Id)) ?? [],
       })
-    }).catch(error => setErrorMsg(error instanceof Error ? error.message : '媒体页面初始化失败'))
+    }).catch(error => {
+      if (active) setErrorMsg(error instanceof Error ? error.message : '媒体页面初始化失败')
+    })
+    return () => { active = false }
   }, [])
 
   useEffect(() => {
@@ -328,7 +350,7 @@ export default function MediaPage() {
     api.getItem(requestedItemId, ITEM_FIELDS)
       .then(mediaItem => {
         if (cancelled) return
-        if (mediaItem.Type === 'Series' || mediaItem.Type === 'Season') {
+        if (mediaItem.Type === 'Series' || mediaItem.Type === 'Season' || mediaItem.Type === 'BoxSet') {
           setSearch('')
           setSearchInput('')
           setNavigation([{ Id: mediaItem.Id, Name: mediaItem.Name, Type: mediaItem.Type }])
@@ -354,15 +376,18 @@ export default function MediaPage() {
   }, [])
 
   function includeTypesForLibrary(library?: Library | null): string {
-    if (library?.CollectionType === 'tvshows') return 'Series'
-    if (library?.CollectionType === 'movies') return 'Movie'
+    const kind = library?.CollectionType?.toLowerCase()
+    if (kind === 'tvshows') return 'Series'
+    if (kind === 'movies') return 'Movie'
+    if (kind === 'boxsets') return 'BoxSet'
     return 'Movie,Series'
   }
 
-  function includeTypesForCurrentView(): string {
+  function includeTypesForCurrentView(): string | undefined {
     if (search) return 'Movie,Series,Season,Episode'
     if (currentParent?.Type === 'Series') return 'Season'
     if (currentParent?.Type === 'Season') return 'Episode'
+    if (currentParent?.Type === 'BoxSet') return undefined
     return includeTypesForLibrary(activeLibrary)
   }
 
@@ -429,6 +454,8 @@ export default function MediaPage() {
     const request = ++listRequest.current
     sectionRequests.current = {}
     if (!libraries.length) {
+      setLibrarySections([])
+      setTotal(0)
       setLoading(false)
       return
     }
@@ -490,15 +517,26 @@ export default function MediaPage() {
     if (!silent) setLoading(true)
     setErrorMsg('')
     setPage(pageNum)
+    const isOrderedTvParent = currentParent?.Type === 'Series' || currentParent?.Type === 'Season'
+    const includeTypes = includeTypesForCurrentView()
     const params: Record<string, string | number | boolean> = {
       Recursive: !!search,
-      SortBy: currentParent ? 'IndexNumber' : sortBy,
-      SortOrder: currentParent ? 'Ascending' : sortOrder,
       StartIndex: pageNum * PAGE_SIZE,
       Limit: PAGE_SIZE,
       Fields: BROWSE_FIELDS,
-      IncludeItemTypes: includeTypesForCurrentView(),
       ExcludeItemTypes: 'Folder,CollectionFolder',
+    }
+    if (includeTypes) {
+      params.IncludeItemTypes = includeTypes
+    }
+    if (currentParent?.Type === 'BoxSet') {
+      if (boxSetSortBy !== 'Default') {
+        params.SortBy = boxSetSortBy
+        params.SortOrder = sortOrder
+      }
+    } else {
+      params.SortBy = isOrderedTvParent ? 'IndexNumber' : sortBy
+      params.SortOrder = isOrderedTvParent ? 'Ascending' : sortOrder
     }
     const userId = api.getCurrentUserId()
     if (userId) params.UserId = userId
@@ -525,7 +563,7 @@ export default function MediaPage() {
       .finally(() => {
         if (request === listRequest.current) setLoading(false)
       })
-  }, [sortBy, sortOrder, search, currentParent, activeLibrary, requestedLibraryId])
+  }, [sortBy, boxSetSortBy, sortOrder, search, currentParent, activeLibrary, requestedLibraryId])
 
   useEffect(() => {
     if (navigationError) {
@@ -545,7 +583,7 @@ export default function MediaPage() {
       const restored = restoreViewSnapshot(browseViewKey)
       loadItems(requestedPage, restored)
     }
-  }, [librariesKey, sortBy, sortOrder, search, currentParent?.Id, currentParent?.Type, activeLibrary?.Id, hierarchyRoutePending, navigationError, showLibrarySections, requestedPage, browseViewKey])
+  }, [librariesKey, sortBy, boxSetSortBy, sortOrder, search, currentParent?.Id, currentParent?.Type, activeLibrary?.Id, hierarchyRoutePending, navigationError, showLibrarySections, requestedPage, browseViewKey])
 
   useEffect(() => {
     if (!contextMenu) return
@@ -579,7 +617,7 @@ export default function MediaPage() {
   }
 
   function handleItemClick(item: BaseItem, library?: Library) {
-    if (!search && (item.Type === 'Series' || item.Type === 'Season')) {
+    if (!search && (item.Type === 'Series' || item.Type === 'Season' || item.Type === 'BoxSet')) {
       rememberCurrentView()
       const nextLibrary = library || activeLibrary
       const nextNavigation = [...navigation, { Id: item.Id, Name: item.Name, Type: item.Type }]
@@ -632,7 +670,6 @@ export default function MediaPage() {
       const error = typeof event.Data?.Error === 'string' ? event.Data.Error : ''
       if (status === 'Failed') toast.error(error || '元数据刷新失败')
       else toast.success('元数据刷新完成')
-      getSharedSnapshots().clear()
       invalidateUserMediaStateCaches()
       if (showLibrarySections) {
         loadLibrarySections()
@@ -648,7 +685,6 @@ export default function MediaPage() {
     try {
       const recursive = item.Type === 'Series' || item.Type === 'Season'
       await api.refreshItemMetadata(item.Id, replaceAll, recursive)
-      getSharedSnapshots().clear()
       invalidateUserMediaStateCaches()
       toast.info(replaceAll ? '重新刮削请求已提交' : '刷新元数据请求已提交')
     } catch (e) {
@@ -667,7 +703,6 @@ export default function MediaPage() {
         await api.setPlayed(item.Id, !item.UserData?.Played)
         toast.success(item.UserData?.Played ? '已标记为未播放' : '已标记为已播放')
       }
-      getSharedSnapshots().clear()
       invalidateUserMediaStateCaches()
       if (activeBrowseKeyRef.current !== browseViewKey) return
       if (showLibrarySections) loadLibrarySections()
@@ -726,7 +761,6 @@ export default function MediaPage() {
   }
 
   function handleDetailRefresh() {
-    getSharedSnapshots().clear()
     invalidateUserMediaStateCaches()
     handleRefresh()
   }
@@ -769,19 +803,25 @@ export default function MediaPage() {
       )}
 
       <div className="mb-4 flex flex-wrap items-center gap-2">
-        {!currentParent && (
+        {(!currentParent || isBoxSetParent) && (
           <>
-            <div className="w-32">
-              <Select value={sortBy} onValueChange={setSortBy} options={SORT_OPTIONS} />
+            <div className="w-36">
+              <Select
+                value={isBoxSetParent ? boxSetSortBy : sortBy}
+                onValueChange={isBoxSetParent ? setBoxSetSortBy : setSortBy}
+                options={isBoxSetParent ? BOXSET_SORT_OPTIONS : SORT_OPTIONS}
+              />
             </div>
-            <Button
-              variant="secondary"
-              size="icon"
-              onClick={() => setSortOrder(o => (o === 'Ascending' ? 'Descending' : 'Ascending'))}
-              title={sortOrder === 'Ascending' ? '升序' : '降序'}
-            >
-              {sortOrder === 'Ascending' ? <ArrowUp className="h-4 w-4" /> : <ArrowDown className="h-4 w-4" />}
-            </Button>
+            {(!isBoxSetParent || boxSetSortBy !== 'Default') && (
+              <Button
+                variant="secondary"
+                size="icon"
+                onClick={() => setSortOrder(o => (o === 'Ascending' ? 'Descending' : 'Ascending'))}
+                title={sortOrder === 'Ascending' ? '升序' : '降序'}
+              >
+                {sortOrder === 'Ascending' ? <ArrowUp className="h-4 w-4" /> : <ArrowDown className="h-4 w-4" />}
+              </Button>
+            )}
           </>
         )}
 
@@ -853,6 +893,9 @@ export default function MediaPage() {
           <div className="min-w-0 flex-1">
             <h2 className="text-xl font-bold text-ink">{parentDetail.Name}</h2>
             <div className="mt-1 flex items-center gap-3 text-xs text-ink-muted">
+              {parentDetail.Type === 'BoxSet' && typeof parentDetail.ChildCount === 'number' && (
+                <span>{parentDetail.ChildCount} 项</span>
+              )}
               {parentDetail.ProductionYear && <span>{parentDetail.ProductionYear}</span>}
               {parentDetail.CommunityRating && (
                 <span className="inline-flex items-center gap-1 text-accent">
@@ -951,7 +994,7 @@ export default function MediaPage() {
           style={{ left: contextMenu.x, top: contextMenu.y }}
           onClick={event => event.stopPropagation()}
         >
-          {(contextMenu.item.Type === 'Series' || contextMenu.item.Type === 'Season') && !search && (
+          {(contextMenu.item.Type === 'Series' || contextMenu.item.Type === 'Season' || contextMenu.item.Type === 'BoxSet') && !search && (
             <button
               type="button"
               className="flex w-full items-center rounded-lg px-2.5 py-2 text-left text-[13px] text-ink hover:bg-subtle"
@@ -963,7 +1006,7 @@ export default function MediaPage() {
               打开
             </button>
           )}
-          {isAdmin && (
+          {isAdmin && contextMenu.item.Type !== 'BoxSet' && (
             <button
               type="button"
               className="flex w-full items-center rounded-lg px-2.5 py-2 text-left text-[13px] text-ink hover:bg-subtle"
@@ -982,13 +1025,15 @@ export default function MediaPage() {
           >
             {contextMenu.item.UserData?.IsFavorite ? '取消收藏' : '收藏'}
           </button>
-          <button
-            type="button"
-            className="flex w-full items-center rounded-lg px-2.5 py-2 text-left text-[13px] text-ink hover:bg-subtle"
-            onClick={() => void handleUserState(contextMenu.item, 'played')}
-          >
-            {contextMenu.item.UserData?.Played ? '标为未播放' : '标为已播放'}
-          </button>
+          {contextMenu.item.Type !== 'BoxSet' && (
+            <button
+              type="button"
+              className="flex w-full items-center rounded-lg px-2.5 py-2 text-left text-[13px] text-ink hover:bg-subtle"
+              onClick={() => void handleUserState(contextMenu.item, 'played')}
+            >
+              {contextMenu.item.UserData?.Played ? '标为未播放' : '标为已播放'}
+            </button>
+          )}
           <button
             type="button"
             className="flex w-full items-center rounded-lg px-2.5 py-2 text-left text-[13px] text-ink hover:bg-subtle"
@@ -996,7 +1041,7 @@ export default function MediaPage() {
           >
             查看详情
           </button>
-          {isAdmin && (
+          {isAdmin && contextMenu.item.Type !== 'BoxSet' && (
             <>
               <button
                 type="button"

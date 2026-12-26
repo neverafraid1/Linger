@@ -406,3 +406,47 @@ fn bitrate_test_size_matches_emby_query_parsing() {
         other => panic!("expected plain-text error, got {other:?}"),
     }
 }
+
+#[test]
+fn playback_urls_are_derived_from_this_request() {
+    let query = PlaybackInfoQuery::default();
+    let ctx = PlaybackSourceConfigContext {
+        fallback_item_id: "1",
+        device_id: "device",
+        play_session_id: "current",
+        token: "new",
+        query: &query,
+        enable_subtitle_extraction: false,
+        allow_direct_play: true,
+        allow_direct_stream: true,
+        allow_transcoding: true,
+        video_transcoding_allowed: true,
+        audio_transcoding_allowed: true,
+    };
+    let mut source = MediaSourceInfo {
+        direct_stream_url: Some("/obsolete".into()),
+        transcoding_url: Some("/obsolete".into()),
+        video_type: Some("VideoFile".into()),
+        read_at_native_framerate: true,
+        supports_direct_stream: true,
+        supports_transcoding: true,
+        ..Default::default()
+    };
+    configure_media_source_for_playback(
+        &mut source,
+        &ctx,
+        false,
+        emby_app::track_selection::SelectedTracks {
+            audio_index: Some(2),
+            subtitle_index: None,
+        },
+    );
+    let value = json!(source);
+    for key in ["DirectStreamUrl", "TranscodingUrl"] {
+        let url = value[key].as_str().unwrap();
+        assert!(url.contains("PlaySessionId=current") && url.contains("api_key=new"));
+    }
+    assert_eq!(value["ItemId"], "1");
+    assert_eq!(value["ReadAtNativeFramerate"], false);
+    assert!(value.get("VideoType").is_none());
+}

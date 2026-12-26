@@ -2,6 +2,8 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import {
   clearViewCache,
+  LIBRARIES_CACHE_KEY,
+  readView,
   deleteCachedView,
   getCachedView,
   invalidateAllCurationCaches,
@@ -111,4 +113,62 @@ test('curation evicts both tabs and library jobs while retaining unrelated lists
   assert.equal(getCachedView('page:playlists'), true)
   assert.equal(getCachedView('page:users'), true)
   clearViewCache()
+})
+
+test('library subscribers share one read and a mutation supersedes the previous result', async () => {
+  clearViewCache()
+  const key = LIBRARIES_CACHE_KEY
+  let resolve!: (value: string[]) => void
+  let calls = 0
+  const fetchList = () => {
+    calls++
+    return new Promise<string[]>(done => { resolve = done })
+  }
+  const pending = readView(key, fetchList)
+  assert.equal(readView(key, fetchList), pending)
+  assert.equal(calls, 1)
+  invalidateLibraryRelatedCaches()
+  const fresh = await readView(key, async () => ['new'])
+  resolve(['old'])
+  assert.equal((await pending).current(), false)
+  assert.equal(fresh.current(), true)
+  assert.deepEqual(getCachedView(key), ['new'])
+  invalidateLibraryRelatedCaches()
+  assert.equal(getCachedView(key), undefined)
+})
+
+test('a refresh replaces an in-flight read and logout discards its eventual result', async () => {
+  const key = 'page:home'
+  const first = readView(key, async () => 'old')
+  const fresh = readView(key, async () => 'new', true)
+  assert.equal((await first).current(), false)
+  assert.equal((await fresh).current(), true)
+  const afterLogout = readView(key, async () => 'private')
+  clearViewCache()
+  const loggedOutSnap = await afterLogout
+  assert.equal(loggedOutSnap.current(), false)
+  assert.equal(loggedOutSnap.sameSession(), false)
+  assert.equal(getCachedView(key), undefined)
+})
+
+test('in-session invalidation marks snapshot stale while preserving sameSession for seamless re-read', async () => {
+  clearViewCache()
+  const key = LIBRARIES_CACHE_KEY
+  let resolveFirst!: (value: string[]) => void
+  const firstPromise = readView(key, () => new Promise<string[]>(done => { resolveFirst = done }))
+
+  // Invalidate mid-flight within the same user session (e.g. library rename while WebhooksPage mounts).
+  invalidateLibraryRelatedCaches()
+  resolveFirst(['stale-libs'])
+
+  const firstSnap = await firstPromise
+  assert.equal(firstSnap.current(), false)
+  assert.equal(firstSnap.sameSession(), true)
+  assert.equal(getCachedView(key), undefined)
+
+  // Re-attaching immediately fetches and caches the fresh snapshot in the same session.
+  const secondSnap = await readView(key, async () => ['fresh-libs'])
+  assert.equal(secondSnap.current(), true)
+  assert.equal(secondSnap.sameSession(), true)
+  assert.deepEqual(getCachedView(key), ['fresh-libs'])
 })

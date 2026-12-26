@@ -4,6 +4,7 @@ import { deleteCachedView, getCachedView, setCachedView } from './viewCache'
 export const PAGE_SIZE = 50
 
 interface PageSnapshot<T> {
+  page: number
   items: T[]
   total: number
 }
@@ -12,23 +13,17 @@ interface CachedPageOptions<T> {
   cacheKey: string
   fetchPage: (startIndex: number, limit: number) => Promise<{ Items: T[]; TotalRecordCount: number }>
   errorMessage?: string
-  fallbackItems?: boolean
-  fallbackTotal?: boolean
 }
 
 export function useCachedPage<T>({
   cacheKey,
   fetchPage,
   errorMessage = '加载失败',
-  fallbackItems = true,
-  fallbackTotal = true,
 }: CachedPageOptions<T>) {
-  const cached = getCachedView<PageSnapshot<T>>(cacheKey)
-  const [items, setItems] = useState<T[]>(() => cached?.items || [])
-  const [total, setTotal] = useState(() => cached?.total || 0)
-  const [page, setPage] = useState(0)
-  const [loading, setLoading] = useState(!cached)
-  const [hasLoaded, setHasLoaded] = useState(Boolean(cached))
+  const [snapshot, setSnapshot] = useState(() => getCachedView<PageSnapshot<T>>(cacheKey))
+  const { items = [], page = 0, total = 0 } = snapshot ?? {}
+  const [loading, setLoading] = useState(!snapshot)
+  const hasLoaded = snapshot !== undefined
   const [error, setError] = useState('')
   const loadSeqRef = useRef(0)
 
@@ -40,17 +35,13 @@ export function useCachedPage<T>({
     fetchPage(nextPage * PAGE_SIZE, PAGE_SIZE)
       .then(result => {
         if (seq !== loadSeqRef.current) return
-        const list = fallbackItems ? result.Items || [] : result.Items
-        const count = fallbackTotal ? result.TotalRecordCount || 0 : result.TotalRecordCount
-        setItems(list)
-        setTotal(count)
-        setPage(nextPage)
-        setHasLoaded(true)
+        const next = { items: result.Items ?? [], total: result.TotalRecordCount ?? 0, page: nextPage }
+        setSnapshot(next)
         if (nextPage === 0) {
-          setCachedView(cacheKey, { items: list, total: count })
+          setCachedView(cacheKey, next)
         } else {
           const cachedFirstPage = getCachedView<PageSnapshot<T>>(cacheKey)
-          if (cachedFirstPage && count !== cachedFirstPage.total) {
+          if (cachedFirstPage && next.total !== cachedFirstPage.total) {
             deleteCachedView(cacheKey)
           }
         }
@@ -62,7 +53,7 @@ export function useCachedPage<T>({
       .finally(() => {
         if (seq === loadSeqRef.current) setLoading(false)
       })
-  }, [cacheKey, fetchPage, errorMessage, fallbackItems, fallbackTotal])
+  }, [cacheKey, fetchPage, errorMessage])
 
   useEffect(() => {
     load()
@@ -71,10 +62,5 @@ export function useCachedPage<T>({
     }
   }, [load])
 
-  function replaceItems(next: T[]) {
-    setItems(next)
-    if (page === 0) setCachedView(cacheKey, { items: next, total })
-  }
-
-  return { items, total, page, loading, hasLoaded, error, setError, load, replaceItems }
+  return { items, total, page, loading, hasLoaded, error, setError, load }
 }

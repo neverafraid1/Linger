@@ -372,6 +372,21 @@ pub fn auto_probe_concurrency() -> usize {
     auto_worker_concurrency_for_cpus(available_logical_cpus())
 }
 
+pub const HARDWARE_TOGGLE: &str = "configuration_section_Encoding_EnableHardwareEncoding";
+
+/// Explicit backend preferences take precedence over the legacy Emby toggle.
+pub fn resolved_hardware_acceleration_setting(
+    settings: &std::collections::HashMap<String, String>,
+) -> &'static str {
+    if let Some(raw) = settings.get("hardware_acceleration") {
+        return normalize_hardware_acceleration(raw);
+    }
+    if settings.get(HARDWARE_TOGGLE).is_some_and(|v| v == "true") {
+        return "auto";
+    }
+    "none"
+}
+
 pub fn normalize_hardware_acceleration(value: &str) -> &'static str {
     match value.trim().to_ascii_lowercase().as_str() {
         "auto" => "auto",

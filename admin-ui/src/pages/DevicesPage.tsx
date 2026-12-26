@@ -31,11 +31,9 @@ function DeviceIcon({ appName }: { appName?: string }) {
 
 export default function DevicesPage() {
   const { confirmDelete, toast } = useFeedback()
-  const { items: devices, total, page, loading, hasLoaded, error, load, replaceItems } = useCachedPage({
+  const { items: devices, total, page, loading, hasLoaded, error, load } = useCachedPage({
     cacheKey: DEVICES_CACHE_KEY,
     fetchPage: fetchDevices,
-    fallbackItems: false,
-    fallbackTotal: false,
   })
   const [editing, setEditing] = useState<Device | null>(null)
   const [detail, setDetail] = useState<Device | null>(null)
@@ -90,16 +88,8 @@ export default function DevicesPage() {
     const trimmed = customName.trim()
     try {
       await api.updateDeviceOptions(editing.Id, trimmed ? { CustomName: trimmed } : {})
-      const editingId = editing.Id
       closeEdit()
-      if (!trimmed) {
-        load(page)
-      } else {
-        const next = devices.map(device =>
-          device.Id === editingId ? { ...device, Name: trimmed } : device,
-        )
-        replaceItems(next)
-      }
+      load(page)
       toast.success('已保存')
     } catch (e) {
       toast.exception(e, '保存失败')

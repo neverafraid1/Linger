@@ -10,14 +10,19 @@ use std::path::Path;
 
 use crate::types::{emby_date, stable_tag};
 
-pub fn decode_jsonb_or_default<T>(item_id: i64, field: &str, value: Value) -> T
+pub fn decode_jsonb_or_default<T>(
+    item_id: i64,
+    field: &str,
+    value: impl std::borrow::Borrow<Value>,
+) -> T
 where
     T: serde::de::DeserializeOwned + Default,
 {
+    let value = value.borrow();
     if value.is_null() {
         return T::default();
     }
-    serde_json::from_value(value).unwrap_or_else(|error| {
+    T::deserialize(value).unwrap_or_else(|error| {
         tracing::warn!(%item_id, field, %error, "Corrupt JSONB column; falling back to default");
         T::default()
     })
@@ -39,8 +44,7 @@ fn trimmed_extra_string(extra: &Value, key: &str) -> Option<String> {
 fn extra_or_default<T: serde::de::DeserializeOwned + Default>(extra: &Value, key: &str) -> T {
     extra
         .get(key)
-        .cloned()
-        .and_then(|value| serde_json::from_value(value).ok())
+        .and_then(|value| T::deserialize(value).ok())
         .unwrap_or_default()
 }
 
@@ -64,8 +68,7 @@ pub fn row_to_dto_with_server_id(
         media_streams,
         media_sources,
         chapters,
-        is_strm_item,
-        strm_has_target_info,
+        kind,
     } = media_description(&row);
     let real_frame_rate = media_streams
         .iter()
@@ -73,7 +76,7 @@ pub fn row_to_dto_with_server_id(
         .and_then(|stream| stream.real_frame_rate);
     let people = normalize_people_for_item(
         &item_type,
-        decode_jsonb_or_default(row_id, "people", row.people.clone()),
+        decode_jsonb_or_default(row_id, "people", row.people),
     );
     let has_subtitles = media_streams
         .iter()
@@ -139,7 +142,10 @@ pub fn row_to_dto_with_server_id(
         .filter_map(|s| s.bitrate)
         .max()
         .or_else(|| {
-            let sum: i32 = media_streams.iter().filter_map(|s| s.bit_rate).sum();
+            let sum = media_streams
+                .iter()
+                .filter_map(|s| s.bit_rate)
+                .fold(0i32, i32::saturating_add);
             (sum > 0).then_some(sum)
         });
     let is_video_item = video_item_media_type(&item_type).is_some();
@@ -162,7 +168,7 @@ pub fn row_to_dto_with_server_id(
         }
     };
     let normalized_container = normalize_container_name(row.container.as_deref());
-    let mime_type = if is_video_item && (!is_strm_item || strm_has_target_info) {
+    let mime_type = if is_video_item && kind != SourceKind::StrmPlaceholder {
         media_sources
             .first()
             .and_then(|source| source.mime_type.clone())
@@ -181,12 +187,12 @@ pub fn row_to_dto_with_server_id(
                 .find_map(|source| source.run_time_ticks)
         })
         .or(row.run_time_ticks);
-    let size = if is_strm_item && !strm_has_target_info {
+    let size = if kind == SourceKind::StrmPlaceholder {
         Some(0)
     } else {
         row.size
     };
-    let run_time_ticks = if is_strm_item && !strm_has_target_info {
+    let run_time_ticks = if kind == SourceKind::StrmPlaceholder {
         None
     } else {
         canonical_run_time_ticks
@@ -393,225 +399,162 @@ pub fn normalize_media_streams(mut streams: Vec<MediaStream>) -> Vec<MediaStream
     streams
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SourceKind {
+    File,
+    StrmPlaceholder,
+    StrmWithMetadata,
+}
+
 struct MediaDescription {
     media_streams: Vec<MediaStream>,
     media_sources: Vec<MediaSourceInfo>,
     chapters: Vec<emby_dto::media_source::ChapterInfo>,
-    is_strm_item: bool,
-    strm_has_target_info: bool,
+    kind: SourceKind,
 }
 
 pub fn row_to_media_sources(row: &emby_db::models::MediaItemRow) -> Vec<MediaSourceInfo> {
     media_description(row).media_sources
 }
 
+pub fn playback_media_sources_for_row(row: &emby_db::models::MediaItemRow) -> Vec<MediaSourceInfo> {
+    let mut description = media_description(row);
+    if description.kind != SourceKind::File {
+        // Browsing may show the STRM wrapper. Playback needs a real container.
+        let fallback = strm_playback_container(&description.media_sources, row);
+        for source in &mut description.media_sources {
+            if source.container.as_deref().is_none_or(|c| c == "strm") {
+                source.container.clone_from(&fallback);
+            }
+            source.size.get_or_insert(0);
+        }
+    }
+    description.media_sources
+}
+
 fn media_description(row: &emby_db::models::MediaItemRow) -> MediaDescription {
-    let is_strm_item = is_strm_item_row(row);
-    let stored_streams: Vec<MediaStream> =
-        decode_jsonb_or_default(row.id, "media_streams", row.media_streams.clone());
-    let stored_sources: Vec<MediaSourceInfo> =
-        decode_jsonb_or_default(row.id, "media_sources", row.media_sources.clone());
-    let strm_has_target_info =
-        is_strm_item && strm_item_has_target_media_info(row, &stored_sources, &stored_streams);
-    let media_streams = if is_strm_item && !strm_has_target_info {
-        Vec::new()
+    let mut sources: Vec<MediaSourceInfo> =
+        decode_jsonb_or_default(row.id, "media_sources", &row.media_sources);
+    let streams = normalize_media_streams(decode_jsonb_or_default(
+        row.id,
+        "media_streams",
+        &row.media_streams,
+    ));
+    let kind = if !is_strm_item_row(row) {
+        SourceKind::File
+    } else if strm_item_has_target_media_info(row, &sources, &streams) {
+        SourceKind::StrmWithMetadata
     } else {
-        normalize_media_streams(stored_streams)
+        SourceKind::StrmPlaceholder
     };
     let chapters = normalized_chapters_for_item(row.id, &row.chapters);
-    let media_sources = normalize_sources(
-        stored_sources,
-        row,
-        &media_streams,
-        None,
-        None,
-        &chapters,
-        is_strm_item,
-        strm_has_target_info,
-    );
-    MediaDescription {
-        media_streams,
-        media_sources,
-        chapters,
-        is_strm_item,
-        strm_has_target_info,
-    }
-}
-
-pub fn normalize_media_sources(
-    sources: Vec<MediaSourceInfo>,
-    row: &emby_db::models::MediaItemRow,
-    streams: &[MediaStream],
-    direct_stream_url: Option<String>,
-    transcoding_url: Option<String>,
-) -> Vec<MediaSourceInfo> {
-    let is_strm_item = is_strm_item_row(row);
-    let strm_has_target_info =
-        is_strm_item && strm_item_has_target_media_info(row, &sources, streams);
-    normalize_sources(
-        sources,
-        row,
-        streams,
-        direct_stream_url,
-        transcoding_url,
-        &normalized_chapters_for_item(row.id, &row.chapters),
-        is_strm_item,
-        strm_has_target_info,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-fn normalize_sources(
-    mut sources: Vec<MediaSourceInfo>,
-    row: &emby_db::models::MediaItemRow,
-    streams: &[MediaStream],
-    direct_stream_url: Option<String>,
-    transcoding_url: Option<String>,
-    chapters: &[emby_dto::media_source::ChapterInfo],
-    is_strm_item: bool,
-    strm_has_target_info: bool,
-) -> Vec<MediaSourceInfo> {
-    if sources.is_empty() && video_item_media_type(&row.r#type).is_some() {
+    if sources.is_empty()
+        && (kind != SourceKind::File || video_item_media_type(&row.r#type).is_some())
+    {
         sources.push(MediaSourceInfo::default());
     }
-    let default_path = row.play_path().map(String::from);
-
-    for (source_index, source) in sources.iter_mut().enumerate() {
-        let path = source.path.clone().or_else(|| default_path.clone());
-        let (protocol, is_remote) = path
-            .as_deref()
-            .map(media_protocol_for_path)
-            .unwrap_or((MediaProtocol::File, false));
-        let media_streams = if source.media_streams.is_empty() {
-            streams.to_vec()
-        } else {
-            normalize_media_streams(std::mem::take(&mut source.media_streams))
-        };
-
-        // Emby derives the primary source ID from the item ID. Preserve an
-        // explicitly stored alternate-source ID after the primary source.
-        let canonical_source_id = format!("mediasource_{}", row.id);
-        let raw_source_id = row.id.to_string();
-        if source_index == 0
-            || source.id.is_none()
-            || source.id.as_deref() == Some(raw_source_id.as_str())
-        {
-            source.id = Some(canonical_source_id);
+    let item_id = row.id.to_string();
+    for (index, source) in sources.iter_mut().enumerate() {
+        // Preserve explicit alternate IDs, always derive the primary from its version.
+        if index == 0 || source.id.as_deref().is_none_or(|id| id == item_id) {
+            source.id = Some(format!("mediasource_{item_id}"));
         }
-        source.item_id = Some(row.id.to_string());
-        source.path = path;
+        source.item_id = Some(item_id.clone());
+        // Never let a signed URL captured by an old probe override the current target.
+        if let Some(target) = row.strm_target() {
+            source.path = Some(target.to_owned());
+        } else if source.path.is_none() {
+            source.path.clone_from(&row.path);
+        }
+        let protocol = source
+            .path
+            .as_deref()
+            .map(MediaProtocol::for_path)
+            .unwrap_or_default();
+        source.is_remote = protocol.is_remote();
         source.protocol = Some(protocol);
         source.source_type.get_or_insert(MediaSourceType::Default);
-        if is_strm_item && !strm_has_target_info {
+        source.supports_transcoding = true;
+        source.supports_direct_stream = true;
+        source.supports_direct_play = true;
+        source.supports_probing = true;
+        source.add_api_key_to_direct_stream_url.get_or_insert(false);
+        source.has_mixed_protocols.get_or_insert(false);
+        // Delivery URLs are request-specific, including the session, token and selected tracks.
+        source.direct_stream_url = None;
+        source.transcoding_url = None;
+        if source.chapters.is_empty() {
+            source.chapters.clone_from(&chapters);
+        }
+        if kind == SourceKind::File {
+            if source.name.as_deref().is_none_or(|s| s.trim().is_empty()) {
+                source.name = media_source_name(row, source.path.as_deref());
+            }
+            source.video_type.get_or_insert_with(|| "VideoFile".into());
+        } else {
+            source.name = source.path.as_deref().and_then(display_media_source_name);
+            source.video_type = None;
+            source.default_subtitle_stream_index = None;
+        }
+        if kind == SourceKind::StrmPlaceholder {
             source.container = Some("strm".into());
             source.mime_type = None;
             source.size = Some(0);
             source.run_time_ticks = None;
             source.bitrate = None;
-            source.video_type = None;
             source.default_audio_stream_index = None;
-            source.default_subtitle_stream_index = None;
-        } else {
-            source.container = source
-                .container
-                .as_deref()
-                .and_then(|container| normalize_container_name(Some(container)))
-                .or_else(|| normalize_container_name(row.container.as_deref()));
-            if source
-                .mime_type
-                .as_deref()
-                .map(str::trim)
-                .unwrap_or("")
-                .is_empty()
-            {
-                source.mime_type =
-                    media_mime_type(source.container.as_deref(), source.path.as_deref())
-                        .map(str::to_string);
-            }
-            source.size = source.size.or(row.size);
+            continue;
         }
-        if is_strm_item {
-            // A STRM source name is a presentation value derived from its
-            // target. Regenerate it on every response so legacy rows that
-            // stored a URL-escaped name cannot leak that encoding to clients.
-            source.name = source.path.as_deref().and_then(display_media_source_name);
-        } else if source
-            .name
-            .as_deref()
-            .map(str::trim)
-            .unwrap_or("")
-            .is_empty()
-        {
-            source.name = media_source_name(row, source.path.as_deref());
-        }
-        source.is_remote = is_remote;
-        if !is_strm_item || strm_has_target_info {
-            source.run_time_ticks = source.run_time_ticks.or(row.run_time_ticks);
-        }
-        source.supports_transcoding = true;
-        source.supports_direct_stream = true;
-        source.supports_direct_play = true;
-        source.supports_probing = true;
-        if !is_strm_item {
-            source.video_type.get_or_insert_with(|| "VideoFile".into());
-        } else {
-            source.video_type = None;
-        }
-        source.media_streams = if is_strm_item && !strm_has_target_info {
-            Vec::new()
-        } else {
-            media_streams
-        };
-        if source.chapters.is_empty() {
-            source.chapters = chapters.to_vec();
-        }
-        source.add_api_key_to_direct_stream_url.get_or_insert(false);
-        source.has_mixed_protocols.get_or_insert(false);
-        if !is_strm_item || strm_has_target_info {
-            source.bitrate = source
-                .bitrate
-                .or_else(|| source.media_streams.iter().filter_map(|s| s.bit_rate).max());
-            source.default_audio_stream_index = source.default_audio_stream_index.or_else(|| {
-                source
-                    .media_streams
-                    .iter()
-                    .find(|s| s.stream_type == Some(MediaStreamType::Audio) && s.is_default)
-                    .or_else(|| {
-                        source
-                            .media_streams
-                            .iter()
-                            .find(|s| s.stream_type == Some(MediaStreamType::Audio))
-                    })
-                    .map(|s| s.index)
-            });
-            if !is_strm_item {
-                source.default_subtitle_stream_index =
-                    source.default_subtitle_stream_index.or_else(|| {
-                        source
-                            .media_streams
-                            .iter()
-                            .find(|s| {
-                                s.stream_type == Some(MediaStreamType::Subtitle) && s.is_default
-                            })
-                            .map(|s| s.index)
-                    });
-            } else {
-                source.default_subtitle_stream_index = None;
-            }
-        } else if is_strm_item {
-            source.default_subtitle_stream_index = None;
-        }
-        source.direct_stream_url = source
-            .direct_stream_url
-            .clone()
-            .or_else(|| direct_stream_url.clone());
-        source.transcoding_url = source
-            .transcoding_url
-            .clone()
-            .or_else(|| transcoding_url.clone());
-    }
 
-    sources
+        source.container = normalize_container_name(source.container.as_deref())
+            .or_else(|| normalize_container_name(row.container.as_deref()));
+        if source
+            .mime_type
+            .as_deref()
+            .is_none_or(|s| s.trim().is_empty())
+        {
+            source.mime_type = media_mime_type(source.container.as_deref(), source.path.as_deref())
+                .map(str::to_owned);
+        }
+        source.size = source.size.or(row.size);
+        source.run_time_ticks = source.run_time_ticks.or(row.run_time_ticks);
+        source.media_streams = if source.media_streams.is_empty() {
+            streams.clone()
+        } else {
+            normalize_media_streams(std::mem::take(&mut source.media_streams))
+        };
+        fill_stream_defaults(source, kind);
+    }
+    MediaDescription {
+        media_streams: streams,
+        media_sources: sources,
+        chapters,
+        kind,
+    }
+}
+
+fn fill_stream_defaults(source: &mut MediaSourceInfo, kind: SourceKind) {
+    let streams = &source.media_streams;
+    source.bitrate = source
+        .bitrate
+        .or_else(|| streams.iter().filter_map(|s| s.bit_rate).max());
+    source.default_audio_stream_index = source.default_audio_stream_index.or_else(|| {
+        streams
+            .iter()
+            .find(|s| s.stream_type == Some(MediaStreamType::Audio) && s.is_default)
+            .or_else(|| {
+                streams
+                    .iter()
+                    .find(|s| s.stream_type == Some(MediaStreamType::Audio))
+            })
+            .map(|s| s.index)
+    });
+    if kind == SourceKind::File && source.default_subtitle_stream_index.is_none() {
+        source.default_subtitle_stream_index = streams
+            .iter()
+            .find(|s| s.stream_type == Some(MediaStreamType::Subtitle) && s.is_default)
+            .map(|s| s.index);
+    }
 }
 
 fn normalized_chapters_for_item(
@@ -619,22 +562,11 @@ fn normalized_chapters_for_item(
     value: &Value,
 ) -> Vec<emby_dto::media_source::ChapterInfo> {
     let mut chapters: Vec<emby_dto::media_source::ChapterInfo> =
-        decode_jsonb_or_default(item_id, "chapters", value.clone());
+        decode_jsonb_or_default(item_id, "chapters", value);
     for (index, chapter) in chapters.iter_mut().enumerate() {
         chapter.chapter_index.get_or_insert(index as i32);
     }
     chapters
-}
-
-pub fn media_protocol_for_path(path: &str) -> (MediaProtocol, bool) {
-    if let Some(protocol) = emby_media::strm::remote_media_protocol(path) {
-        return (protocol, true);
-    }
-    match path.split_once("://") {
-        Some((scheme, _)) if scheme.eq_ignore_ascii_case("ftp") => (MediaProtocol::Ftp, true),
-        Some((scheme, _)) if scheme.eq_ignore_ascii_case("mms") => (MediaProtocol::Mms, true),
-        _ => (MediaProtocol::File, false),
-    }
 }
 
 fn video_item_media_type(item_type: &str) -> Option<&'static str> {
@@ -676,82 +608,12 @@ fn strm_playback_container(
         .or_else(|| row.play_path().and_then(container_from_path))
 }
 
-fn normalize_strm_playback_media_sources(
-    mut sources: Vec<MediaSourceInfo>,
-    row: &emby_db::models::MediaItemRow,
-    streams: &[MediaStream],
-) -> Vec<MediaSourceInfo> {
-    if sources.is_empty() {
-        sources.push(MediaSourceInfo::default());
-    }
-
-    let target = row.play_path();
-    let (protocol, is_remote) = target
-        .map(media_protocol_for_path)
-        .unwrap_or((MediaProtocol::File, false));
-    let container = strm_playback_container(&sources, row);
-
-    for source in &mut sources {
-        source.id = Some(format!("mediasource_{}", row.id));
-        source.item_id = Some(row.id.to_string());
-        source.path = target.map(str::to_owned);
-        source.protocol = Some(protocol.clone());
-        source.source_type.get_or_insert(MediaSourceType::Default);
-        source.container = source
-            .container
-            .as_deref()
-            .filter(|v| !v.eq_ignore_ascii_case("strm"))
-            .and_then(|v| normalize_container_name(Some(v)))
-            .or_else(|| container.clone());
-        source.size = source.size.or(row.size).or(Some(0));
-        source.is_remote = is_remote;
-        source.run_time_ticks = source.run_time_ticks.or(row.run_time_ticks);
-        source.supports_direct_play = true;
-        source.supports_direct_stream = true;
-        source.supports_transcoding = true;
-        source.supports_probing = true;
-        source.video_type = None;
-        // See `normalize_media_sources`: STRM source names are derived values,
-        // not persisted user labels. This also corrects URL-escaped legacy
-        // source names for every PlaybackInfo response.
-        source.name = target.and_then(display_media_source_name);
-
-        let source_streams = if source.media_streams.is_empty() {
-            streams.to_vec()
-        } else {
-            normalize_media_streams(std::mem::take(&mut source.media_streams))
-        };
-        source.media_streams = source_streams;
-        source.bitrate = source
-            .bitrate
-            .or_else(|| source.media_streams.iter().filter_map(|s| s.bit_rate).max());
-        source.add_api_key_to_direct_stream_url.get_or_insert(false);
-        source.has_mixed_protocols.get_or_insert(false);
-    }
-
-    sources
-}
-
-pub fn playback_media_sources_for_row(row: &emby_db::models::MediaItemRow) -> Vec<MediaSourceInfo> {
-    let is_strm_item = is_strm_item_row(row);
-    let stored_streams = serde_json::from_value(row.media_streams.clone()).unwrap_or_default();
-    let media_streams = normalize_media_streams(stored_streams);
-    let stored_sources: Vec<MediaSourceInfo> =
-        serde_json::from_value(row.media_sources.clone()).unwrap_or_default();
-    if is_strm_item {
-        normalize_strm_playback_media_sources(stored_sources, row, &media_streams)
-    } else {
-        normalize_media_sources(stored_sources, row, &media_streams, None, None)
-    }
-}
-
 fn is_strm_item_row(row: &emby_db::models::MediaItemRow) -> bool {
-    row.path.as_deref().is_some_and(|path| {
-        std::path::Path::new(path)
-            .extension()
-            .and_then(|e| e.to_str())
-            .is_some_and(|e| e.eq_ignore_ascii_case("strm"))
-    }) || row.strm_target().is_some()
+    row.strm_target().is_some()
+        || row
+            .path
+            .as_deref()
+            .is_some_and(|path| emby_scanner::formats::is_strm_file(Path::new(path)))
 }
 
 fn strm_item_has_target_media_info(
@@ -772,6 +634,16 @@ fn strm_item_has_target_media_info(
             .media_source_run_time_ticks
             .is_some_and(|ticks| ticks > 0)
         || has_non_strm_container(row.container.as_deref())
+        || row
+            .video_codec
+            .as_deref()
+            .is_some_and(|codec| !codec.trim().is_empty())
+        || row
+            .audio_codec
+            .as_deref()
+            .is_some_and(|codec| !codec.trim().is_empty())
+        || row.width.is_some_and(|width| width > 0)
+        || row.height.is_some_and(|height| height > 0)
         || !streams.is_empty()
         || sources.iter().any(|source| {
             source.size.is_some_and(|size| size > 0)
@@ -1164,6 +1036,36 @@ pub fn media_mime_type(container: Option<&str>, path: Option<&str>) -> Option<&'
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn catalog_and_playback_share_the_current_target_and_version_identity() {
+        use serde_json::json;
+        let mut row = crate::sample_media_row(false, json!([]), json!({}));
+        row.path = Some("/movie.strm".into());
+        row.strm_target = Some("https://cdn/movie.mkv?token=new".into());
+        row.media_sources = json!([{
+            "Path": "https://cdn/movie.mkv?token=old", "Protocol": "File",
+            "DirectStreamUrl": "/old", "TranscodingUrl": "/old-session",
+        }]);
+        let catalog = row_to_media_sources(&row);
+        let playback = playback_media_sources_for_row(&row);
+        for source in [&catalog[0], &playback[0]] {
+            assert_eq!(source.path.as_deref(), row.play_path());
+            assert_eq!(source.id.as_deref(), Some("mediasource_1"));
+            assert_eq!(source.item_id.as_deref(), Some("1"));
+            assert!(source.is_remote);
+            assert_eq!(source.protocol, Some(MediaProtocol::Http));
+            assert!(source.direct_stream_url.is_none() && source.transcoding_url.is_none());
+        }
+        assert_eq!(catalog[0].container.as_deref(), Some("strm"));
+        assert_eq!(playback[0].container.as_deref(), Some("mkv"));
+        row.strm_target = Some("/files/new.mp4".into());
+        row.media_streams = json!([{"Type":"Audio", "Index":3, "IsDefault":true}]);
+        let playback = playback_media_sources_for_row(&row);
+        assert!(!playback[0].is_remote);
+        assert_eq!(playback[0].default_audio_stream_index, Some(3));
+        assert_eq!(playback[0].container.as_deref(), Some("mp4"));
+    }
 
     #[test]
     fn extra_fields_keep_distinct_string_and_typed_defaults() {

@@ -97,8 +97,8 @@ impl ProbeResult {
         let has_av_stream = self.has_av_stream();
         let media_streams = serde_json::to_value(&source_info.media_streams)
             .unwrap_or_else(|_| serde_json::json!([]));
-        let media_sources = serde_json::json!([
-            serde_json::to_value(source_info).unwrap_or_else(|_| serde_json::json!({}))
+        let media_sources = Value::Array(vec![
+            serde_json::to_value(source_info).unwrap_or_else(|_| serde_json::json!({})),
         ]);
 
         emby_core::media_info::ProbedMediaFields {
