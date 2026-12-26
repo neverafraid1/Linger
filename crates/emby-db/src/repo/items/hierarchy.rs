@@ -6,7 +6,7 @@ use sqlx::PgPool;
 use std::collections::HashMap;
 use uuid::Uuid;
 
-use super::SELECT_COLS;
+use super::select_cols_for;
 use crate::models::MediaItemRow;
 
 #[derive(Debug, Clone, Copy, sqlx::FromRow)]
@@ -307,9 +307,40 @@ pub async fn get_next_up_for_series(
     limit: i64,
     include_total_count: bool,
 ) -> AppResult<(Vec<MediaItemRow>, i32)> {
+    get_next_up_for_series_projected(
+        pool,
+        user_id,
+        series_id,
+        visible_library_ids,
+        policy_tags,
+        policy_inclusive,
+        rating_limit,
+        start_index,
+        limit,
+        include_total_count,
+        false,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn get_next_up_for_series_projected(
+    pool: &PgPool,
+    user_id: Uuid,
+    series_id: i64,
+    visible_library_ids: &[i64],
+    policy_tags: Option<&[String]>,
+    policy_inclusive: bool,
+    rating_limit: Option<i32>,
+    start_index: i64,
+    limit: i64,
+    include_total_count: bool,
+    lite_projection: bool,
+) -> AppResult<(Vec<MediaItemRow>, i32)> {
     if !include_total_count && limit <= 0 {
         return Ok((Vec::new(), 0));
     }
+    let select_cols = select_cols_for(lite_projection);
     let count_sql = if include_total_count {
         "COUNT(*) OVER ()"
     } else {
@@ -371,7 +402,7 @@ pub async fn get_next_up_for_series(
     let rows_sql = format!(
         r#"
         {series_cte}
-        SELECT {count_sql} AS __total_count, {SELECT_COLS}
+        SELECT {count_sql} AS __total_count, {select_cols}
         {series_from_where}
         ORDER BY COALESCE(media_items.parent_index_number, 0) ASC,
                  COALESCE(media_items.index_number, 0) ASC,
@@ -458,9 +489,41 @@ pub async fn get_next_up_global_scoped(
     limit: i64,
     include_total_count: bool,
 ) -> AppResult<(Vec<MediaItemRow>, i32)> {
+    get_next_up_global_scoped_projected(
+        pool,
+        user_id,
+        visible_library_ids,
+        allowed_series_ids,
+        policy_tags,
+        policy_inclusive,
+        rating_limit,
+        start_index,
+        limit,
+        include_total_count,
+        false,
+    )
+    .await
+}
+
+/// Projection-aware variant of [`get_next_up_global_scoped`].
+#[allow(clippy::too_many_arguments)]
+pub async fn get_next_up_global_scoped_projected(
+    pool: &PgPool,
+    user_id: Uuid,
+    visible_library_ids: &[i64],
+    allowed_series_ids: Option<&[i64]>,
+    policy_tags: Option<&[String]>,
+    policy_inclusive: bool,
+    rating_limit: Option<i32>,
+    start_index: i64,
+    limit: i64,
+    include_total_count: bool,
+    lite_projection: bool,
+) -> AppResult<(Vec<MediaItemRow>, i32)> {
     if !include_total_count && limit <= 0 {
         return Ok((Vec::new(), 0));
     }
+    let select_cols = select_cols_for(lite_projection);
     let count_sql = if include_total_count {
         "COUNT(*) OVER ()"
     } else {
@@ -575,7 +638,7 @@ pub async fn get_next_up_global_scoped(
                      candidates.item_id ASC
             LIMIT $7 OFFSET $8
         )
-        SELECT paged_candidates.__total_count, {SELECT_COLS}
+        SELECT paged_candidates.__total_count, {select_cols}
         FROM paged_candidates
         JOIN media_versions version ON version.id = paged_candidates.item_id
         JOIN media_entities media_items ON media_items.id = version.entity_id

@@ -671,37 +671,34 @@ async fn cached_fast_person_taxonomy_rows_page(
     include_total: bool,
 ) -> AppResult<PersonTaxonomyPage> {
     let scope = std::sync::LazyLock::new(scope);
-    let page_cache_key = || {
-        format!(
-            "person-taxonomy-rows-page:{}:desc={descending}:start={start}:limit={limit}",
-            scope.as_str()
-        )
-    };
-    let mut page_value = state
-        .get_or_compute_media_read_json(page_cache_key, PERSON_TAXONOMY_CACHE_TTL, || async {
-            let rows = emby_db::repo::taxonomy::list_person_rows_page_fast(
-                &state.db,
-                visible_library_ids,
-                descending,
-                start,
-                limit,
+    let page_fut = async {
+        let page_cache_key = || {
+            format!(
+                "person-taxonomy-rows-page:{}:desc={descending}:start={start}:limit={limit}",
+                scope.as_str()
             )
+        };
+        let mut page_value = state
+            .get_or_compute_media_read_json(page_cache_key, PERSON_TAXONOMY_CACHE_TTL, || async {
+                let rows = emby_db::repo::taxonomy::list_person_rows_page_fast(
+                    &state.db,
+                    visible_library_ids,
+                    descending,
+                    start,
+                    limit,
+                )
+                .await?;
+                Ok(json!({ "Items": rows }))
+            })
             .await?;
-            Ok(json!({ "Items": rows }))
-        })
-        .await?;
-    let rows: Vec<emby_db::repo::people::PersonRow> = page_value
-        .get_mut("Items")
-        .map(Value::take)
-        .and_then(|items| serde_json::from_value(items).ok())
-        .unwrap_or_default();
-    let total = if !include_total {
-        0
-    } else if start == 0 && (rows.len() as i64) < limit {
-        // Exhaustive first page: no additional visible people can exist beyond
-        // what was just returned from the same canonical `people` fast path.
-        rows.len()
-    } else {
+        let rows: Vec<emby_db::repo::people::PersonRow> = page_value
+            .get_mut("Items")
+            .map(Value::take)
+            .and_then(|items| serde_json::from_value(items).ok())
+            .unwrap_or_default();
+        Ok::<_, AppError>(rows)
+    };
+    let total_fut = async {
         let total_cache_key = || format!("person-taxonomy-total:{}", scope.as_str());
         let total_value = state
             .get_or_compute_media_read_json(total_cache_key, PERSON_TAXONOMY_CACHE_TTL, || async {
@@ -713,10 +710,30 @@ async fn cached_fast_person_taxonomy_rows_page(
                 Ok(json!({ "TotalRecordCount": total }))
             })
             .await?;
-        total_value
-            .get("TotalRecordCount")
-            .and_then(Value::as_u64)
-            .unwrap_or(0) as usize
+        Ok::<_, AppError>(
+            total_value
+                .get("TotalRecordCount")
+                .and_then(Value::as_u64)
+                .unwrap_or(0) as usize,
+        )
+    };
+
+    if !include_total {
+        let rows = page_fut.await?;
+        return Ok(PersonTaxonomyPage::FastRows { rows, total: 0 });
+    }
+    if start > 0 || limit <= 500 {
+        let (rows, total) = tokio::try_join!(page_fut, total_fut)?;
+        return Ok(PersonTaxonomyPage::FastRows { rows, total });
+    }
+
+    let rows = page_fut.await?;
+    let total = if (rows.len() as i64) < limit {
+        // Exhaustive first page on unbounded/wide limit: no additional visible
+        // people can exist beyond what was just returned.
+        rows.len()
+    } else {
+        total_fut.await?
     };
     Ok(PersonTaxonomyPage::FastRows { rows, total })
 }

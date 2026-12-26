@@ -28,8 +28,9 @@ pub use dto::{
 };
 pub use hierarchy::{
     ItemListOptions, attach_tv_folder_metadata, attach_tv_folder_metadata_for_projection,
-    finalize_item_list, next_up_episode_rows, next_up_global_episode_rows,
-    next_up_global_scoped_episode_rows,
+    finalize_item_list, next_up_episode_rows, next_up_episode_rows_projected,
+    next_up_global_episode_rows, next_up_global_scoped_episode_rows,
+    next_up_global_scoped_episode_rows_projected,
 };
 pub(crate) use hierarchy::{
     ListUserData, can_use_lite_projection_for, sort_media_rows_by_requested_ids,

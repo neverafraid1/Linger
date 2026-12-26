@@ -159,22 +159,40 @@ async fn attach_tv_folder_metadata_opts(
     series_path_ids.dedup();
     season_path_ids.sort_unstable();
     season_path_ids.dedup();
-    let child_paths = emby_db::repo::items::get_tv_folder_child_paths(
-        &state.db,
-        &series_path_ids,
-        &season_path_ids,
-    )
-    .await?;
-
     backdrop_series_ids.sort_unstable();
     backdrop_series_ids.dedup();
-    let backdrop_tags_by_series =
-        emby_db::repo::items::get_series_backdrop_tags(&state.db, &backdrop_series_ids).await?;
-
     people_series_ids.sort_unstable();
     people_series_ids.dedup();
-    let people_rows =
-        emby_db::repo::items::get_series_child_people(&state.db, &people_series_ids).await?;
+
+    let (child_paths, backdrop_tags_by_series, people_rows) = tokio::try_join!(
+        async {
+            if series_path_ids.is_empty() && season_path_ids.is_empty() {
+                Ok(HashMap::new())
+            } else {
+                emby_db::repo::items::get_tv_folder_child_paths(
+                    &state.db,
+                    &series_path_ids,
+                    &season_path_ids,
+                )
+                .await
+            }
+        },
+        async {
+            if backdrop_series_ids.is_empty() {
+                Ok(HashMap::new())
+            } else {
+                emby_db::repo::items::get_series_backdrop_tags(&state.db, &backdrop_series_ids)
+                    .await
+            }
+        },
+        async {
+            if people_series_ids.is_empty() {
+                Ok(Vec::new())
+            } else {
+                emby_db::repo::items::get_series_child_people(&state.db, &people_series_ids).await
+            }
+        },
+    )?;
     let mut people_by_series: HashMap<i64, Vec<Value>> = HashMap::new();
     for (item_id, people) in people_rows {
         people_by_series.entry(item_id).or_default().push(people);
@@ -263,7 +281,8 @@ async fn attach_parent_series_artwork(
     }
     series_ids.retain(|id| !series_by_id.contains_key(id));
     if !series_ids.is_empty() {
-        let series_rows = emby_db::repo::items::get_by_ids(&state.db, &series_ids).await?;
+        let series_rows =
+            emby_db::repo::items::get_by_ids_projected(&state.db, &series_ids, true).await?;
         for row in series_rows {
             let image_tags: HashMap<String, String> =
                 serde_json::from_value(row.image_tags).unwrap_or_default();

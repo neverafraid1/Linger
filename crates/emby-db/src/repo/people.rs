@@ -210,13 +210,23 @@ async fn query_people_count(
         || normalize_policy_tags(policy.blocked_tags).is_some();
     if favorite.is_none() && !has_search && !has_policy {
         return Ok(sqlx::query_scalar(
-            r#"SELECT COUNT(*)::BIGINT
-                 FROM (
-                     SELECT DISTINCT identity_key
-                       FROM person_library_credits
-                      WHERE library_id = ANY($1)
-                 ) plc
-                 JOIN people p ON p.identity_key = plc.identity_key"#,
+            r#"SELECT CASE
+                   WHEN NOT EXISTS (SELECT 1 FROM person_count_dirty LIMIT 1)
+                   THEN (
+                       SELECT COALESCE(SUM(identity_count), 0)::BIGINT
+                         FROM person_library_set_counts
+                        WHERE library_ids && $1
+                   )
+                   ELSE (
+                       SELECT COUNT(*)::BIGINT
+                         FROM (
+                             SELECT DISTINCT identity_key
+                               FROM person_library_credits
+                              WHERE library_id = ANY($1)
+                         ) plc
+                         JOIN people p ON p.identity_key = plc.identity_key
+                   )
+               END"#,
         )
         .bind(library_ids)
         .fetch_one(pool)
@@ -683,7 +693,7 @@ fn mixed_people_order(sort_by_date_created: bool, descending: bool) -> String {
     let ascii_sort_name = "translate(person.name, 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz') COLLATE \"C\"";
     if sort_by_date_created {
         format!(
-            "person.date_created {direction} NULLS LAST, {ascii_sort_name} {direction}, person.identity_key {direction}"
+            "person.date_created {direction}, {ascii_sort_name} {direction}, person.identity_key {direction}"
         )
     } else {
         format!("{ascii_sort_name} {direction}, person.identity_key {direction}")

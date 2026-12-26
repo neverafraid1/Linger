@@ -5,16 +5,24 @@ use serde_json::Value as JsonValue;
 use sqlx::PgPool;
 use std::collections::HashMap;
 
-use super::{MEDIA_ITEM_FROM, SELECT_COLS};
+use super::{MEDIA_ITEM_FROM, SELECT_COLS, select_cols_for};
 use crate::models::MediaItemRow;
 
 pub async fn get_by_id(pool: &PgPool, id: i64) -> AppResult<Option<MediaItemRow>> {
-    let row = sqlx::query_as::<_, MediaItemRow>(trusted_sql!(
-        "SELECT {SELECT_COLS} FROM {MEDIA_ITEM_FROM} WHERE version.id = $1"
-    ))
-    .bind(id)
-    .fetch_optional(pool)
-    .await?;
+    get_by_id_projected(pool, id, false).await
+}
+
+pub async fn get_by_id_projected(
+    pool: &PgPool,
+    id: i64,
+    lite: bool,
+) -> AppResult<Option<MediaItemRow>> {
+    let cols = select_cols_for(lite);
+    let sql = format!("SELECT {cols} FROM {MEDIA_ITEM_FROM} WHERE version.id = $1");
+    let row = sqlx::query_as::<_, MediaItemRow>(sqlx::AssertSqlSafe(sql))
+        .bind(id)
+        .fetch_optional(pool)
+        .await?;
     Ok(row)
 }
 
@@ -47,15 +55,23 @@ pub async fn cover_candidates(pool: &PgPool, ids: &[i64]) -> AppResult<Vec<Cover
 }
 
 pub async fn get_by_ids(pool: &PgPool, ids: &[i64]) -> AppResult<Vec<MediaItemRow>> {
+    get_by_ids_projected(pool, ids, false).await
+}
+
+pub async fn get_by_ids_projected(
+    pool: &PgPool,
+    ids: &[i64],
+    lite: bool,
+) -> AppResult<Vec<MediaItemRow>> {
     if ids.is_empty() {
         return Ok(Vec::new());
     }
-    let rows = sqlx::query_as::<_, MediaItemRow>(trusted_sql!(
-        "SELECT {SELECT_COLS} FROM {MEDIA_ITEM_FROM} WHERE version.id = ANY($1)"
-    ))
-    .bind(ids)
-    .fetch_all(pool)
-    .await?;
+    let cols = select_cols_for(lite);
+    let sql = format!("SELECT {cols} FROM {MEDIA_ITEM_FROM} WHERE version.id = ANY($1)");
+    let rows = sqlx::query_as::<_, MediaItemRow>(sqlx::AssertSqlSafe(sql))
+        .bind(ids)
+        .fetch_all(pool)
+        .await?;
     Ok(rows)
 }
 
@@ -874,9 +890,38 @@ pub async fn get_similar_items(
     policy_inclusive: bool,
     limit: i64,
 ) -> AppResult<Vec<MediaItemRow>> {
+    get_similar_items_projected(
+        pool,
+        item_id,
+        item_type,
+        visible_libraries,
+        rating_limit,
+        policy_tags,
+        policy_inclusive,
+        limit,
+        false,
+    )
+    .await
+}
+
+/// Projection-aware variant of [`get_similar_items`] omitting wide TOAST JSONB
+/// columns when `lite_projection` is `true`.
+#[allow(clippy::too_many_arguments)]
+pub async fn get_similar_items_projected(
+    pool: &PgPool,
+    item_id: i64,
+    item_type: &str,
+    visible_libraries: &[i64],
+    rating_limit: Option<i32>,
+    policy_tags: Option<&[String]>,
+    policy_inclusive: bool,
+    limit: i64,
+    lite_projection: bool,
+) -> AppResult<Vec<MediaItemRow>> {
     if visible_libraries.is_empty() || limit <= 0 {
         return Ok(Vec::new());
     }
+    let select_cols = select_cols_for(lite_projection);
     let (normalized_tags, policy_filter) =
         crate::repo::positional_policy_filter("media_items", 5, policy_tags, policy_inclusive);
     let partial_genres_guard = if matches!(item_type, "Movie" | "Series") {
@@ -922,7 +967,7 @@ pub async fn get_similar_items(
                          media_items.id ASC
                 LIMIT $3
            )
-           SELECT {SELECT_COLS}
+           SELECT {select_cols}
              FROM ranked_entities
              JOIN media_versions version ON version.id = ranked_entities.primary_version_id
              JOIN media_entities media_items ON media_items.id = ranked_entities.id

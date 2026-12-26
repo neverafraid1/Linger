@@ -34,9 +34,7 @@ use super::query::{
     ItemsQuery, RequestedItemId, SystemRootItem, csv_values,
     external_list_filters_from_items_query, requested_is_folder, root_total_record_count,
 };
-use super::user_data::{
-    apply_user_download_policy_to_items, attach_user_data_to_items, default_user_data_with_favorite,
-};
+use super::user_data::{apply_user_download_policy_to_items, default_user_data_with_favorite};
 use crate::middleware::auth::AuthenticatedUser;
 use crate::resource_ids::parse_media_id;
 use crate::routes::access::{UserAccessContext, authorized_item_path_user_id, visible_library_ids};
@@ -95,6 +93,100 @@ pub(crate) fn can_use_lite_projection_for(
 pub(crate) struct ListUserData {
     pub user_data: HashMap<i64, emby_db::models::UserItemDataRow>,
     pub tv_counts: HashMap<i64, emby_db::repo::items::TvFolderCountRow>,
+}
+
+pub(crate) struct ListEnrichmentTargets {
+    media_ids: Vec<i64>,
+    series_ids: Vec<i64>,
+    season_ids: Vec<i64>,
+    include_tv_counts: bool,
+}
+
+impl ListEnrichmentTargets {
+    pub(crate) fn from_items(items: &[BaseItemDto], include_tv_counts: bool) -> Self {
+        let mut media_ids = Vec::with_capacity(items.len());
+        let mut series_ids = Vec::new();
+        let mut season_ids = Vec::new();
+        for item in items {
+            let Some(id) = item.id.as_deref().and_then(parse_media_id) else {
+                continue;
+            };
+            media_ids.push(id);
+            if include_tv_counts {
+                match item.item_type.as_deref() {
+                    Some("Series") => series_ids.push(id),
+                    Some("Season") => season_ids.push(id),
+                    _ => {}
+                }
+            }
+        }
+        media_ids.sort_unstable();
+        media_ids.dedup();
+        series_ids.sort_unstable();
+        series_ids.dedup();
+        season_ids.sort_unstable();
+        season_ids.dedup();
+        Self {
+            media_ids,
+            series_ids,
+            season_ids,
+            include_tv_counts,
+        }
+    }
+
+    pub(crate) async fn preload(
+        self,
+        state: &ApiState,
+        user_id: Uuid,
+        access: Option<&UserAccessContext>,
+    ) -> AppResult<ListUserData> {
+        let need_counts =
+            self.include_tv_counts && (!self.series_ids.is_empty() || !self.season_ids.is_empty());
+        let loaded_access;
+        let resolved_access = if need_counts {
+            Some(match access {
+                Some(access) => access,
+                None => {
+                    loaded_access = UserAccessContext::load(state, user_id).await?;
+                    &loaded_access
+                }
+            })
+        } else {
+            access
+        };
+        let (user_data, tv_counts) = tokio::try_join!(
+            async {
+                if self.media_ids.is_empty() {
+                    Ok(HashMap::new())
+                } else {
+                    emby_db::repo::playstate::get_for_user_and_ids(
+                        &state.db,
+                        user_id,
+                        &self.media_ids,
+                    )
+                    .await
+                }
+            },
+            async {
+                if let Some(acc) = resolved_access.filter(|_| need_counts) {
+                    emby_db::repo::items::get_tv_folder_counts(
+                        &state.db,
+                        &self.series_ids,
+                        &self.season_ids,
+                        user_id,
+                        acc.visibility_policy(),
+                    )
+                    .await
+                } else {
+                    Ok(HashMap::new())
+                }
+            },
+        )?;
+        Ok(ListUserData {
+            user_data,
+            tv_counts,
+        })
+    }
 }
 
 impl<'a> ItemListOptions<'a> {
@@ -165,37 +257,84 @@ async fn finalize_item_list_with_parent_series(
     access: Option<&UserAccessContext>,
     preloaded: Option<&ListUserData>,
 ) -> AppResult<Vec<Value>> {
-    attach_tv_folder_metadata_for_projection_with_parent_series(
-        state,
-        &mut items,
-        options.projection,
-        options.fields,
-        options.enable_images,
-        preloaded_series,
-    )
-    .await?;
     if options.enable_user_data != Some(false) {
+        let fresh_preloaded;
+        let effective_preloaded = if let Some(preloaded) = preloaded {
+            attach_tv_folder_metadata_for_projection_with_parent_series(
+                state,
+                &mut items,
+                options.projection,
+                options.fields,
+                options.enable_images,
+                preloaded_series,
+            )
+            .await?;
+            preloaded
+        } else {
+            let targets = ListEnrichmentTargets::from_items(&items, options.include_tv_counts);
+            let ((), loaded) = tokio::try_join!(
+                attach_tv_folder_metadata_for_projection_with_parent_series(
+                    state,
+                    &mut items,
+                    options.projection,
+                    options.fields,
+                    options.enable_images,
+                    preloaded_series,
+                ),
+                targets.preload(state, user_id, access),
+            )?;
+            fresh_preloaded = loaded;
+            &fresh_preloaded
+        };
         if let Some(access) = access {
             super::user_data::attach_user_data_with_access(
                 state,
                 &mut items,
                 user_id,
                 access.can_download,
-                preloaded,
+                Some(effective_preloaded),
             )
             .await?;
         } else {
-            attach_user_data_to_items(state, &mut items, user_id).await?;
+            let downloads_allowed =
+                crate::routes::access::policy_allows(state, user_id, "EnableContentDownloading")
+                    .await?;
+            super::user_data::attach_user_data_with_access(
+                state,
+                &mut items,
+                user_id,
+                downloads_allowed,
+                Some(effective_preloaded),
+            )
+            .await?;
         }
         if options.include_tv_counts {
-            attach_counts_with_access(state, &mut items, user_id, access, preloaded).await?;
-        }
-    } else if let Some(access) = access {
-        for item in &mut items {
-            super::user_data::apply_download_capability(item, access.can_download);
+            attach_counts_with_access(
+                state,
+                &mut items,
+                user_id,
+                access,
+                Some(effective_preloaded),
+            )
+            .await?;
         }
     } else {
-        apply_user_download_policy_to_items(state, &mut items, user_id).await?;
+        attach_tv_folder_metadata_for_projection_with_parent_series(
+            state,
+            &mut items,
+            options.projection,
+            options.fields,
+            options.enable_images,
+            preloaded_series,
+        )
+        .await?;
+        if let Some(access) = access {
+            for item in &mut items {
+                super::user_data::apply_download_capability(item, access.can_download);
+            }
+        } else {
+            apply_user_download_policy_to_items(state, &mut items, user_id).await?;
+        }
     }
     Ok(project_items_with_image_options(
         items,

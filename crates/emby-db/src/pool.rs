@@ -12,7 +12,8 @@ use std::time::Duration;
 pub async fn create_pool(database_url: &str, max_connections: u32) -> Result<PgPool, sqlx::Error> {
     let connect_options = PgConnectOptions::from_str(database_url)?
         .application_name("linlang")
-        .statement_cache_capacity(256);
+        .statement_cache_capacity(256)
+        .options([("jit", "off")]);
 
     let pool = PgPoolOptions::new()
         .max_connections(max_connections)

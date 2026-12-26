@@ -653,3 +653,185 @@ async fn persons_fast_path_explain_uses_ascii_sort_index_without_seq_scans() {
     })
     .await;
 }
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn person_library_set_counts_serves_clean_buckets_and_dirty_fallback() {
+    with_isolated_person_planner_db(|pool, capture| async move {
+        let lib_a = insert_test_library(&pool, "BucketLibA", "movies").await;
+        let lib_b = insert_test_library(&pool, "BucketLibB", "movies").await;
+        let movie_a: i64 = sqlx::query_scalar(
+            "INSERT INTO media_entities (library_id, type, name, is_folder) VALUES ($1, 'Movie', 'Bucket Movie A', FALSE) RETURNING id",
+        )
+        .bind(lib_a)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let movie_b: i64 = sqlx::query_scalar(
+            "INSERT INTO media_entities (library_id, type, name, is_folder) VALUES ($1, 'Movie', 'Bucket Movie B', FALSE) RETURNING id",
+        )
+        .bind(lib_b)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+
+        let shared_name_suffix = Uuid::new_v4().simple().to_string();
+        let shared_name_upper = format!("Shared Actor {shared_name_suffix}");
+        let shared_name_lower = shared_name_upper.to_lowercase();
+        let ikey_a1 = format!("tmdb:bucket-a1-{shared_name_suffix}");
+        let ikey_b1 = format!("tmdb:bucket-b1-{shared_name_suffix}");
+        let ikey_only_b = format!("tmdb:bucket-b2-{shared_name_suffix}");
+
+        // Two distinct identities sharing the same case-insensitive name across lib_a and lib_b,
+        // plus one distinct actor only in lib_b.
+        for (ikey, name) in [
+            (&ikey_a1, shared_name_upper.as_str()),
+            (&ikey_b1, shared_name_lower.as_str()),
+            (&ikey_only_b, "Unique Bucket B Actor"),
+        ] {
+            sqlx::query(
+                "INSERT INTO people (identity_key, name, search_text) VALUES ($1, $2, LOWER($2))",
+            )
+            .bind(ikey)
+            .bind(name)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+        sqlx::query(
+            r#"INSERT INTO person_credits (entity_id, library_id, identity_key, name, person_type, sort_order)
+               VALUES ($1, $2, $3, $4, 'Actor', 0),
+                      ($5, $6, $7, $8, 'Actor', 0),
+                      ($5, $6, $9, 'Unique Bucket B Actor', 'Actor', 1)"#,
+        )
+        .bind(movie_a)
+        .bind(lib_a)
+        .bind(&ikey_a1)
+        .bind(&shared_name_upper)
+        .bind(movie_b)
+        .bind(lib_b)
+        .bind(&ikey_b1)
+        .bind(&shared_name_lower)
+        .bind(&ikey_only_b)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        // 1. Before refresh_library_item_counts, person_count_dirty is non-empty -> dirty fallback is exact.
+        assert_eq!(
+            emby_db::repo::taxonomy::count_person_taxonomy_fast(&pool, &[lib_a])
+                .await
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            emby_db::repo::taxonomy::count_person_taxonomy_fast(&pool, &[lib_b])
+                .await
+                .unwrap(),
+            2
+        );
+        assert_eq!(
+            emby_db::repo::taxonomy::count_person_taxonomy_fast(&pool, &[lib_a, lib_b])
+                .await
+                .unwrap(),
+            2,
+            "case-insensitive duplicate actor names across libraries must not be double-counted"
+        );
+
+        // 2. Refreshing library item counts rebuilds person_library_set_counts and clears dirty slots.
+        emby_db::repo::items::refresh_library_item_counts(&pool, lib_a)
+            .await
+            .unwrap();
+        let dirty_after_refresh: bool =
+            sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM person_count_dirty LIMIT 1)")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert!(!dirty_after_refresh, "refresh must clear person_count_dirty");
+
+        // Clean read must execute person_library_set_counts without executing person_library_credits.
+        {
+            let mut conn = capture.acquire().await.unwrap();
+            conn.clear_cached_statements().await.unwrap();
+        }
+        let _ = emby_db::repo::taxonomy::count_person_taxonomy_fast(&capture, &[lib_a, lib_b])
+            .await
+            .unwrap();
+        let stmts: Vec<String> = sqlx::query_scalar(
+            "SELECT statement FROM pg_prepared_statements
+             WHERE statement LIKE '%person_library_credits%'
+               AND statement NOT LIKE '%pg_prepared_statements%'",
+        )
+        .fetch_all(&capture)
+        .await
+        .unwrap();
+        assert_eq!(stmts.len(), 1);
+        let explain_row = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, FORMAT JSON) {}",
+            stmts[0]
+        )))
+        .bind(vec![lib_a, lib_b])
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let plan: Value = explain_row.get(0);
+        let nodes = collect_plan_nodes(&plan[0]["Plan"]);
+        let scanned_buckets = nodes.iter().any(|n| {
+            n["Relation Name"].as_str() == Some("person_library_set_counts")
+                && n["Actual Loops"].as_f64().unwrap_or(0.0) >= 1.0
+        });
+        assert!(
+            scanned_buckets,
+            "clean count must read person_library_set_counts:\n{plan:#}"
+        );
+        let executed_raw_credits = nodes.iter().any(|n| {
+            n["Relation Name"].as_str() == Some("person_library_credits")
+                && n["Actual Loops"].as_f64().unwrap_or(0.0) > 0.0
+        });
+        assert!(
+            !executed_raw_credits,
+            "clean count must short-circuit and never execute person_library_credits scan:\n{plan:#}"
+        );
+
+        assert_eq!(
+            emby_db::repo::taxonomy::count_person_taxonomy_fast(&pool, &[lib_a, lib_b])
+                .await
+                .unwrap(),
+            2
+        );
+        let (_, people_total_both) = emby_db::repo::people::people_page(
+            &pool,
+            &[lib_a, lib_b],
+            emby_db::repo::VisibilityPolicy::default(),
+            None,
+            None,
+            true,
+            false,
+            false,
+            false,
+            0,
+            10,
+            true,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            people_total_both, 3,
+            "identity-keyed people_page count must return 3 distinct identities"
+        );
+
+        // 3. Renaming ikey_b1 to a new name marks dirty immediately and updates taxonomy count 2 -> 3.
+        sqlx::query("UPDATE people SET name = 'Renamed Distinct Actor' WHERE identity_key = $1")
+            .bind(&ikey_b1)
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert_eq!(
+            emby_db::repo::taxonomy::count_person_taxonomy_fast(&pool, &[lib_a, lib_b])
+                .await
+                .unwrap(),
+            3
+        );
+    })
+    .await;
+}

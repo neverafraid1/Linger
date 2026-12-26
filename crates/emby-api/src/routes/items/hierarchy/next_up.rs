@@ -12,10 +12,38 @@ pub async fn next_up_episode_rows(
     limit: i64,
     include_total_count: bool,
 ) -> AppResult<(Vec<emby_db::models::MediaItemRow>, i32)> {
+    next_up_episode_rows_projected(
+        state,
+        user_id,
+        visible_library_ids,
+        tag_policy,
+        series_id,
+        rating_limit,
+        start_index,
+        limit,
+        include_total_count,
+        false,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn next_up_episode_rows_projected(
+    state: &ApiState,
+    user_id: Uuid,
+    visible_library_ids: &[i64],
+    tag_policy: Option<&crate::routes::access::TagVisibilityPolicy>,
+    series_id: i64,
+    rating_limit: Option<i32>,
+    start_index: i64,
+    limit: i64,
+    include_total_count: bool,
+    lite_projection: bool,
+) -> AppResult<(Vec<emby_db::models::MediaItemRow>, i32)> {
     // Emby only populates this feed for an explicitly selected series. It starts
     // after the most recently played regular episode; timestamps rounded to the
     // same second fall back to the earlier episode in series order.
-    emby_db::repo::items::get_next_up_for_series(
+    emby_db::repo::items::get_next_up_for_series_projected(
         &state.db,
         user_id,
         series_id,
@@ -26,6 +54,7 @@ pub async fn next_up_episode_rows(
         start_index,
         limit,
         include_total_count,
+        lite_projection,
     )
     .await
 }
@@ -68,7 +97,35 @@ pub async fn next_up_global_scoped_episode_rows(
     limit: i64,
     include_total_count: bool,
 ) -> AppResult<(Vec<emby_db::models::MediaItemRow>, i32)> {
-    emby_db::repo::items::get_next_up_global_scoped(
+    next_up_global_scoped_episode_rows_projected(
+        state,
+        user_id,
+        visible_library_ids,
+        allowed_series_ids,
+        tag_policy,
+        rating_limit,
+        start_index,
+        limit,
+        include_total_count,
+        false,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn next_up_global_scoped_episode_rows_projected(
+    state: &ApiState,
+    user_id: Uuid,
+    visible_library_ids: &[i64],
+    allowed_series_ids: Option<&[i64]>,
+    tag_policy: Option<&crate::routes::access::TagVisibilityPolicy>,
+    rating_limit: Option<i32>,
+    start_index: i64,
+    limit: i64,
+    include_total_count: bool,
+    lite_projection: bool,
+) -> AppResult<(Vec<emby_db::models::MediaItemRow>, i32)> {
+    emby_db::repo::items::get_next_up_global_scoped_projected(
         &state.db,
         user_id,
         visible_library_ids,
@@ -79,6 +136,7 @@ pub async fn next_up_global_scoped_episode_rows(
         start_index,
         limit,
         include_total_count,
+        lite_projection,
     )
     .await
 }

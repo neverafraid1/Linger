@@ -674,43 +674,55 @@ async fn execute_items_query(
         q.fields.as_deref(),
     )
     .await?;
-    attach_tv_folder_metadata_for_projection(
-        state,
-        &mut items,
-        projection,
-        q.fields.as_deref(),
-        q.enable_images,
-    )
-    .await?;
-    if has_search_term {
-        attach_folder_runtime_ticks(state, &mut items).await?;
-    }
-    if q.enable_user_data != Some(false) {
-        if let Some(user_id) = query.user_id {
-            super::user_data::attach_user_data_with_access(
+    if q.enable_user_data != Some(false)
+        && let Some(user_id) = query.user_id
+    {
+        let targets = super::hierarchy::ListEnrichmentTargets::from_items(&items, true);
+        let ((), preloaded) = tokio::try_join!(
+            attach_tv_folder_metadata_for_projection(
                 state,
                 &mut items,
-                user_id,
-                access.can_download,
-                None,
-            )
-            .await?;
-            super::hierarchy::attach_counts_with_access(
-                state,
-                &mut items,
-                user_id,
-                Some(&access),
-                None,
-            )
-            .await?;
-        } else if !access.can_download {
+                projection,
+                q.fields.as_deref(),
+                q.enable_images,
+            ),
+            targets.preload(state, user_id, Some(&access)),
+        )?;
+        if has_search_term {
+            attach_folder_runtime_ticks(state, &mut items).await?;
+        }
+        super::user_data::attach_user_data_with_access(
+            state,
+            &mut items,
+            user_id,
+            access.can_download,
+            Some(&preloaded),
+        )
+        .await?;
+        super::hierarchy::attach_counts_with_access(
+            state,
+            &mut items,
+            user_id,
+            Some(&access),
+            Some(&preloaded),
+        )
+        .await?;
+    } else {
+        attach_tv_folder_metadata_for_projection(
+            state,
+            &mut items,
+            projection,
+            q.fields.as_deref(),
+            q.enable_images,
+        )
+        .await?;
+        if has_search_term {
+            attach_folder_runtime_ticks(state, &mut items).await?;
+        }
+        if !access.can_download {
             for item in &mut items {
                 item.can_download = Some(false);
             }
-        }
-    } else if !access.can_download {
-        for item in &mut items {
-            item.can_download = Some(false);
         }
     }
 

@@ -498,10 +498,12 @@ pub async fn list_person_page_fast(
 }
 
 /// Fast count of distinct case-insensitive visible person names across
-/// `visible_library_ids` using the single-table reference-counted
-/// `person_library_credits` rollup joined against `people_identity_name_cover_idx`
-/// (`Index Only Scan` + `HashAggregate`), avoiding cold heap scans across
-/// multi-million-row `person_credits` and `people`.
+/// `visible_library_ids`.
+///
+/// Reads the pre-aggregated `person_library_set_counts` (~300 rows = 2 pages)
+/// whenever `person_count_dirty` is empty (`0.08 ms` cold), and transparently
+/// short-circuits to the live `person_library_credits` + covering
+/// `people_identity_name_cover_idx` rollup while person mutations are dirty.
 pub async fn count_person_taxonomy_fast(
     pool: &PgPool,
     visible_library_ids: &[i64],
@@ -510,17 +512,27 @@ pub async fn count_person_taxonomy_fast(
         return Ok(0);
     }
     let total: i64 = sqlx::query_scalar(
-        r#"SELECT COUNT(*)::BIGINT
-             FROM (
-                 SELECT DISTINCT LOWER(BTRIM(p.name))
-                   FROM (
-                       SELECT DISTINCT identity_key
-                         FROM person_library_credits
-                        WHERE library_id = ANY($1)
-                   ) plc
-                   JOIN people p ON p.identity_key = plc.identity_key
-                  WHERE BTRIM(p.name) <> ''
-             ) AS distinct_names"#,
+        r#"SELECT CASE
+               WHEN NOT EXISTS (SELECT 1 FROM person_count_dirty LIMIT 1)
+               THEN (
+                   SELECT COALESCE(SUM(name_count), 0)::BIGINT
+                     FROM person_library_set_counts
+                    WHERE library_ids && $1
+               )
+               ELSE (
+                   SELECT COUNT(*)::BIGINT
+                     FROM (
+                         SELECT DISTINCT LOWER(BTRIM(p.name)) COLLATE "C"
+                           FROM (
+                               SELECT DISTINCT identity_key
+                                 FROM person_library_credits
+                                WHERE library_id = ANY($1)
+                           ) plc
+                           JOIN people p ON p.identity_key = plc.identity_key
+                          WHERE BTRIM(p.name) <> ''
+                     ) AS distinct_names
+               )
+           END"#,
     )
     .bind(visible_library_ids)
     .fetch_one(pool)

@@ -265,7 +265,7 @@ CORPUS: list[CorpusEntry] = [
             JOIN media_versions version ON version.id = media_items.primary_version_id
             WHERE media_items.type IN ('Movie', 'Series')
               AND media_items.primary_version_id IS NOT NULL
-            ORDER BY media_items.date_created DESC NULLS LAST, media_items.id DESC
+            ORDER BY media_items.date_created DESC, media_items.id DESC
             LIMIT 50
         """,
     ),
@@ -279,7 +279,7 @@ CORPUS: list[CorpusEntry] = [
             JOIN media_versions version ON version.id = media_items.primary_version_id
             WHERE media_items.type = 'Movie'
               AND media_items.primary_version_id IS NOT NULL
-            ORDER BY media_items.date_created DESC NULLS LAST, media_items.id DESC
+            ORDER BY media_items.date_created DESC, media_items.id DESC
             LIMIT 50
         """,
     ),

@@ -24,10 +24,12 @@ pub(super) async fn get_next_up(
     // omitting SeriesId (or supplying another well-formed ID) returns the
     // global one-per-series Next Up feed.
     let selected_series_id = match series_id.and_then(parse_media_id) {
-        Some(item_id) => match emby_db::repo::items::get_by_id(&state.db, item_id).await? {
-            Some(item) if item.r#type == "Series" => Some(item_id),
-            _ => None,
-        },
+        Some(item_id) => {
+            match emby_db::repo::items::get_by_id_projected(&state.db, item_id, true).await? {
+                Some(item) if item.r#type == "Series" => Some(item_id),
+                _ => None,
+            }
+        }
         None => None,
     };
 
@@ -110,9 +112,11 @@ pub(super) async fn get_next_up(
             &cache_key,
             Duration::from_secs(30),
             || async {
+                let options = q.list_options(ItemProjection::Suggestions, false);
+                let lite = options.can_use_lite_projection();
                 let (next_up_rows, total) = match selected_series_id {
                     Some(series_id) => {
-                        next_up_episode_rows(
+                        next_up_episode_rows_projected(
                             &state,
                             user_id,
                             &effective_library_ids,
@@ -122,11 +126,12 @@ pub(super) async fn get_next_up(
                             start,
                             limit,
                             q.enable_total_record_count != Some(false),
+                            lite,
                         )
                         .await?
                     }
                     None => {
-                        next_up_global_scoped_episode_rows(
+                        next_up_global_scoped_episode_rows_projected(
                             &state,
                             user_id,
                             &effective_library_ids,
@@ -136,12 +141,12 @@ pub(super) async fn get_next_up(
                             start,
                             limit,
                             q.enable_total_record_count != Some(false),
+                            lite,
                         )
                         .await?
                     }
                 };
-                let items = q
-                    .list_options(ItemProjection::Suggestions, false)
+                let items = options
                     .finalize_rows(&state, next_up_rows, user_id, None, &access, None)
                     .await?;
                 Ok(json!({
@@ -474,14 +479,19 @@ async fn compute_show_episodes(
     access: &UserAccessContext,
     sort_flags: SearchSortFlags,
 ) -> AppResult<Value> {
-    let mut show_target = require_show_episodes_target(state, id).await?;
+    let lite_parent = access.tag_visibility_policy.is_none();
+    let mut show_target = require_show_episodes_target(state, id, lite_parent).await?;
     let preloaded_series = match show_target.access_item_row.take() {
         Some(item) => item,
-        None => emby_db::repo::items::get_by_id(&state.db, show_target.access_item_id)
-            .await?
-            .ok_or_else(|| {
-                AppError::NotFound(format!("Item {} not found", show_target.access_item_id))
-            })?,
+        None => emby_db::repo::items::get_by_id_projected(
+            &state.db,
+            show_target.access_item_id,
+            lite_parent,
+        )
+        .await?
+        .ok_or_else(|| {
+            AppError::NotFound(format!("Item {} not found", show_target.access_item_id))
+        })?,
     };
     require_item_row_access_with_context(state, access, &preloaded_series).await?;
     if let Some(parent_id) = q
@@ -617,11 +627,16 @@ pub(super) struct ShowEpisodesTarget {
     pub(super) access_item_row: Option<MediaItemRow>,
 }
 
-async fn require_show_episodes_target(state: &ApiState, id: &str) -> AppResult<ShowEpisodesTarget> {
+async fn require_show_episodes_target(
+    state: &ApiState,
+    id: &str,
+    lite: bool,
+) -> AppResult<ShowEpisodesTarget> {
     let Some(item_id) = parse_media_id(id) else {
         return Err(requested_show_item_not_found());
     };
-    let Some(item) = emby_db::repo::items::get_by_id(&state.db, item_id).await? else {
+    let Some(item) = emby_db::repo::items::get_by_id_projected(&state.db, item_id, lite).await?
+    else {
         return Err(requested_show_item_not_found());
     };
     match item.r#type.as_str() {
@@ -681,7 +696,7 @@ async fn require_show_season_id(
     let Some(item_id) = parse_media_id(id) else {
         return Err(requested_show_item_not_found());
     };
-    match emby_db::repo::items::get_by_id(&state.db, item_id).await? {
+    match emby_db::repo::items::get_by_id_projected(&state.db, item_id, true).await? {
         Some(item)
             if item.r#type == "Season" && access.visible_library_ids.contains(&item.library_id) =>
         {

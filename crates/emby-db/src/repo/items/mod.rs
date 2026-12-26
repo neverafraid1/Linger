@@ -21,8 +21,9 @@ mod tests;
 pub use counts::{count_by_type_for_user_in_libraries, refresh_library_item_counts};
 pub use episodes::{can_use_episode_browse_fast_path, query_episodes_lite};
 pub use hierarchy::{
-    TvFolderCountRow, get_library_root_entity_counts, get_next_up_for_series, get_next_up_global,
-    get_next_up_global_scoped, get_series_backdrop_tags, get_series_child_people,
+    TvFolderCountRow, get_library_root_entity_counts, get_next_up_for_series,
+    get_next_up_for_series_projected, get_next_up_global, get_next_up_global_scoped,
+    get_next_up_global_scoped_projected, get_series_backdrop_tags, get_series_child_people,
     get_tv_folder_avg_runtimes, get_tv_folder_child_paths, get_tv_folder_counts,
 };
 pub use lookup::{
@@ -34,13 +35,14 @@ pub use lookup::{
     find_scraped_episode_by_hierarchy, find_synthetic_season_by_number,
     find_synthetic_series_by_name_and_year, find_synthetic_series_by_path,
     find_synthetic_series_by_provider_ids, get_ancestors, get_by_entity_ids,
-    get_by_entity_media_source_id, get_by_id, get_by_ids, get_by_path, get_by_path_in_library,
-    get_by_presentation_ids, get_episode_ids_by_seasons, get_episode_ids_by_series,
-    get_item_tree_ids, get_item_tree_paths, get_provider_ids_for_version,
-    get_recursive_refresh_version_ids, get_scanner_items_by_paths, get_similar_items,
-    is_version_locked, list_episode_intros, list_library_paths_under_prefix,
-    list_library_physical_paths_after, list_library_video_items_after, list_marker_episodes,
-    list_marker_series, list_recent_episodes_for_catch_up_page, locked_hierarchy_targets,
+    get_by_entity_media_source_id, get_by_id, get_by_id_projected, get_by_ids,
+    get_by_ids_projected, get_by_path, get_by_path_in_library, get_by_presentation_ids,
+    get_episode_ids_by_seasons, get_episode_ids_by_series, get_item_tree_ids, get_item_tree_paths,
+    get_provider_ids_for_version, get_recursive_refresh_version_ids, get_scanner_items_by_paths,
+    get_similar_items, get_similar_items_projected, is_version_locked, list_episode_intros,
+    list_library_paths_under_prefix, list_library_physical_paths_after,
+    list_library_video_items_after, list_marker_episodes, list_marker_series,
+    list_recent_episodes_for_catch_up_page, locked_hierarchy_targets,
     playback_history_item_meta_by_versions, playlist_targets,
     tv_child_candidates_by_series_providers, user_data_keys_for_versions,
     version_candidates_by_emby_import, version_candidates_by_paths,
@@ -166,7 +168,7 @@ pub fn select_cols_for(lite: bool) -> &'static str {
 /// Returns the exact total record count directly from the fetched page whenever
 /// no additional rows can exist beyond what was already returned (unpaged
 /// queries starting at 0, or partial pages strictly smaller than `LIMIT`).
-pub(super) fn derived_total_from_page(
+pub fn derived_total_from_page(
     start_index: i64,
     effective_limit: Option<i64>,
     row_count: usize,

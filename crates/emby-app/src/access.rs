@@ -417,7 +417,7 @@ async fn inherited_series_official_rating(
     let Some(series_id) = item.series_id else {
         return Ok(None);
     };
-    let series = emby_db::repo::items::get_by_id(&state.db, series_id).await?;
+    let series = emby_db::repo::items::get_by_id_projected(&state.db, series_id, true).await?;
     Ok(series
         .filter(|row| row.r#type == "Series")
         .and_then(|row| row.official_rating))

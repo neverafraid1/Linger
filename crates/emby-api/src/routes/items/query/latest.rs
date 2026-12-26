@@ -182,7 +182,9 @@ pub(in crate::routes::items) async fn get_latest_items(
                 library_type = Some(library.r#type);
                 query.library_id = Some(parent_id);
             }
-        } else if let Some(parent) = emby_db::repo::items::get_by_id(&state.db, parent_id).await? {
+        } else if let Some(parent) =
+            emby_db::repo::items::get_by_id_projected(&state.db, parent_id, true).await?
+        {
             parent_media_type = Some(parent.r#type);
             parent_media_series_id = parent.series_id;
             parent_media_id = Some(parent_id);
@@ -232,27 +234,23 @@ pub(in crate::routes::items) async fn get_latest_items(
         ItemProjection::Latest,
         q.fields.as_deref(),
     );
-    // This projection is static only when the caller explicitly suppresses
-    // UserData, does not filter by watched state, and is not evaluating a
-    // dynamic virtual library.
-    let cache_key = if state.redis.is_some()
-        && !is_virtual
-        && q.enable_user_data == Some(false)
-        && q.is_played.is_none()
-    {
-        let mut library_ids = access.visible_library_ids.clone();
-        library_ids.sort_unstable();
-        let query_bytes = serde_json::to_vec(&q).map_err(|error| {
+    // `get_or_compute_user_media_read_json` scopes entries by `(catalog_epoch, user_epoch)`
+    // and is invalidated on every library mutation and per-user playstate/favorite update,
+    // so only dynamic virtual libraries (which may use time-seeded randomness) bypass caching.
+    let cache_key = if state.redis.is_some() && !is_virtual {
+        let cache_payload = serde_json::to_vec(&json!({
+            "Query": &q,
+            "Libraries": crate::state::hash_sorted_id_list(&access.visible_library_ids),
+            "RatingLimit": access.parental_rating_limit,
+            "TagPolicy": access.tag_visibility_policy.as_ref().map(|p| (p.inclusive, &p.tags)),
+            "CanDownload": access.can_download,
+        }))
+        .map_err(|error| {
             AppError::InternalError(format!("Cannot encode latest-items cache key: {error}"))
         })?;
-        let mut digest = sha2::Sha256::new();
-        digest.update(query_bytes);
-        for id in library_ids {
-            digest.update(id.to_le_bytes());
-        }
         Some(format!(
             "latest-items:{user_id}:{}",
-            hex::encode(digest.finalize())
+            hex::encode(sha2::Sha256::digest(cache_payload))
         ))
     } else {
         None

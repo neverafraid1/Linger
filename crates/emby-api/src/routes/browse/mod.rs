@@ -32,8 +32,8 @@ use crate::routes::access::{
 };
 use crate::routes::items::{
     ItemListOptions, ItemProjection, catalog_cache_key_fragment, empty_items_value,
-    favorite_filter, find_person_record_for_user, next_up_episode_rows,
-    next_up_global_scoped_episode_rows, played_filter, project_items_with_image_options,
+    favorite_filter, find_person_record_for_user, next_up_episode_rows_projected,
+    next_up_global_scoped_episode_rows_projected, played_filter, project_items_with_image_options,
     rows_to_list_dtos_with_server_id,
 };
 use crate::state::{ApiState, SearchSortFlags};
@@ -395,33 +395,65 @@ async fn get_similar_items(
         }
     };
 
-    // 获取当前 item 的类型和 genres
-    let item = require_item_access(&state, user_id, uid).await?;
     let access = UserAccessContext::load(&state, user_id).await?;
+    let lite_source = access.tag_visibility_policy.is_none();
+    let item = emby_db::repo::items::get_by_id_projected(&state.db, uid, lite_source)
+        .await?
+        .ok_or_else(|| AppError::NotFound(format!("Item {uid} not found")))?;
+    require_item_row_access_with_context(&state, &access, &item).await?;
 
     let limit = q.limit.unwrap_or(i64::MAX).max(0);
-
-    let rows = emby_db::repo::items::get_similar_items(
-        &state.db,
-        uid,
-        &item.r#type,
-        &access.visible_library_ids,
-        access.parental_rating_limit,
-        access.policy_tags(),
-        access.policy_inclusive(),
-        limit,
-    )
-    .await?;
-
-    let items = q
-        .list_options(ItemProjection::Browse, true)
-        .finalize_rows(&state, rows, user_id, None, &access, None)
+    let cache_key = if state.redis.is_some() {
+        let payload = serde_json::to_vec(&json!({
+            "SourceId": uid,
+            "SourceType": &item.r#type,
+            "Query": &q,
+            "Libraries": crate::state::hash_sorted_id_list(&access.visible_library_ids),
+            "RatingLimit": access.parental_rating_limit,
+            "TagPolicy": access.tag_visibility_policy.as_ref().map(|p| (p.inclusive, &p.tags)),
+            "CanDownload": access.can_download,
+        }))
+        .map_err(|error| {
+            AppError::InternalError(format!("Cannot encode similar-items cache key: {error}"))
+        })?;
+        format!(
+            "similar-items:{user_id}:{}",
+            hex::encode(sha2::Sha256::digest(payload))
+        )
+    } else {
+        String::new()
+    };
+    let value = state
+        .get_or_compute_user_media_read_json(
+            user_id,
+            &cache_key,
+            Duration::from_secs(30),
+            || async {
+                let options = q.list_options(ItemProjection::Browse, true);
+                let rows = emby_db::repo::items::get_similar_items_projected(
+                    &state.db,
+                    uid,
+                    &item.r#type,
+                    &access.visible_library_ids,
+                    access.parental_rating_limit,
+                    access.policy_tags(),
+                    access.policy_inclusive(),
+                    limit,
+                    options.can_use_lite_projection(),
+                )
+                .await?;
+                let items = options
+                    .finalize_rows(&state, rows, user_id, None, &access, None)
+                    .await?;
+                let total = items.len() as i32;
+                Ok(json!({
+                    "Items": items,
+                    "TotalRecordCount": total
+                }))
+            },
+        )
         .await?;
-    let total = items.len() as i32;
-    Ok(Json(json!({
-        "Items": items,
-        "TotalRecordCount": total
-    })))
+    Ok(Json(value))
 }
 
 fn extract_tag_names(body: &serde_json::Value) -> Option<Vec<String>> {
@@ -539,7 +571,8 @@ async fn theme_owner_id(state: &ApiState, id: &str, inherit_from_parent: bool) -
         return Ok(1);
     }
     if let Some(item_id) = parse_media_id(id)
-        && let Some(item) = emby_db::repo::items::get_by_id(&state.db, item_id).await?
+        && let Some(item) =
+            emby_db::repo::items::get_by_id_projected(&state.db, item_id, true).await?
     {
         return Ok(item.id);
     }

@@ -16,7 +16,7 @@ use sqlx::{PgPool, Postgres, QueryBuilder};
 
 use super::{
     ItemQuery, PagedResult, SELECT_COLS_EPISODE_LITE,
-    sort::{SortKey, SortSpec, SqlSortTerm},
+    sort::{SortKey, SortSpec, SqlSortTerm, projected_sort_order_parts},
 };
 use crate::models::MediaItemRow;
 use crate::repo::{normalize_policy_tags, push_normalized_tag_filter, push_parental_rating_filter};
@@ -157,7 +157,7 @@ pub async fn query_episodes_lite(
         push_episode_browse_filters(&mut select_qb, q);
         let mut order_parts = Vec::with_capacity(sql_terms.len() + 1);
         for term in &sql_terms {
-            order_parts.push(format!("{} {} NULLS LAST", term.expr, term.direction.sql()));
+            order_parts.push(term.order_by_expr(&term.expr));
         }
         order_parts.push(format!("media_items.id {primary_dir}"));
         select_qb.push(" ORDER BY ");
@@ -190,7 +190,7 @@ pub async fn query_episodes_lite(
             } else {
                 term.expr.clone()
             };
-            inner_order_parts.push(format!("{expr} {} NULLS LAST", term.direction.sql()));
+            inner_order_parts.push(term.order_by_expr(&expr));
         }
         inner_order_parts.push(format!("media_items.id {primary_dir}"));
         select_qb.push(" ORDER BY ");
@@ -205,15 +205,8 @@ pub async fn query_episodes_lite(
                JOIN media_versions version ON version.id = page._selected_version_id \
                JOIN media_entities media_items ON media_items.id = page._selected_entity_id"
         ));
-        let mut outer_order_parts = Vec::with_capacity(sql_terms.len() + 1);
-        for (index, term) in sql_terms.iter().enumerate() {
-            outer_order_parts.push(format!(
-                "page.{} {} NULLS LAST",
-                SqlSortTerm::alias(index),
-                term.direction.sql()
-            ));
-        }
-        outer_order_parts.push(format!("page._selected_entity_id {primary_dir}"));
+        let outer_order_parts =
+            projected_sort_order_parts(&sql_terms, "page.", "_selected_entity_id", primary_dir);
         select_qb.push(" ORDER BY ");
         select_qb.push(outer_order_parts.join(", "));
         select_qb

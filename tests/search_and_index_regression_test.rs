@@ -2728,3 +2728,139 @@ async fn test_lite_projection_pushdown_and_person_library_presence_read_model() 
     }
     let _ = emby_db::repo::users::delete(&pool, admin_id).await;
 }
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn library_date_created_desc_deep_offset_uses_covering_index_only_scan() {
+    use sqlx::{Executor, Row};
+
+    with_isolated_planner_db(|pool, capture| async move {
+        let suffix = Uuid::new_v4().simple().to_string();
+        let lib_id: i64 = sqlx::query_scalar(
+            "INSERT INTO libraries (name, type) VALUES ($1, 'movies') RETURNING id",
+        )
+        .bind(format!("DeepDateCreated_{suffix}"))
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let other_lib_id: i64 = sqlx::query_scalar(
+            "INSERT INTO libraries (name, type) VALUES ($1, 'movies') RETURNING id",
+        )
+        .bind(format!("DeepDateCreatedOther_{suffix}"))
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+
+        let padding_overview = "宽字段简介".repeat(120);
+        for idx in 0..80_i64 {
+            let mut ins = movie_insert(
+                lib_id,
+                &format!("Movie {idx:03}"),
+                format!("/tmp/deep_created_{suffix}/m_{idx:03}.mkv"),
+                json!([]),
+                json!([]),
+            );
+            ins.overview = Some(padding_overview.clone());
+            ins.date_created = chrono::Utc::now() - chrono::Duration::minutes(idx);
+            items::insert(&pool, &ins).await.unwrap();
+        }
+        for idx in 0..160_i64 {
+            let mut ins = movie_insert(
+                other_lib_id,
+                &format!("Other Movie {idx:03}"),
+                format!("/tmp/deep_created_other_{suffix}/m_{idx:03}.mkv"),
+                json!([]),
+                json!([]),
+            );
+            ins.overview = Some(padding_overview.clone());
+            ins.date_created = chrono::Utc::now() - chrono::Duration::minutes(idx);
+            items::insert(&pool, &ins).await.unwrap();
+        }
+
+        pool.execute("VACUUM (ANALYZE) media_entities, media_versions")
+            .await
+            .unwrap();
+
+        clear_search_statements(&capture).await;
+        let deep_query = ItemQuery {
+            library_id: Some(lib_id),
+            library_ids: Some(vec![lib_id]),
+            item_types: Some(vec!["Movie".into()]),
+            sort_by: Some("DateCreated".into()),
+            sort_order: Some("Descending".into()),
+            collapse_media_versions: true,
+            lite_projection: true,
+            skip_total_count: true,
+            start_index: 40,
+            limit: Some(10),
+            ..Default::default()
+        };
+        let _ = items::query_items(&capture, &deep_query).await.unwrap();
+        let statements: Vec<String> = sqlx::query_scalar(
+            "SELECT statement FROM pg_prepared_statements
+             WHERE statement LIKE '%media_entities%'
+               AND statement NOT LIKE '%pg_prepared_statements%'",
+        )
+        .fetch_all(&capture)
+        .await
+        .unwrap();
+        assert_eq!(statements.len(), 1, "expected 1 SQL statement: {statements:#?}");
+
+        let mut tx = pool.begin().await.unwrap();
+        sqlx::query("SET LOCAL enable_seqscan = off")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        let plan_row = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "EXPLAIN (ANALYZE, BUFFERS, COSTS OFF, TIMING OFF, SUMMARY OFF, FORMAT JSON) {}",
+            statements[0]
+        )))
+        .bind(lib_id)
+        .bind(vec![lib_id])
+        .bind(40_i64)
+        .bind(10_i64)
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+        let plan_json: serde_json::Value = plan_row.get(0);
+        tx.rollback().await.unwrap();
+
+        fn flatten_nodes<'a>(node: &'a serde_json::Value, out: &mut Vec<&'a serde_json::Value>) {
+            out.push(node);
+            if let Some(plans) = node.get("Plans").and_then(|v| v.as_array()) {
+                for child in plans {
+                    flatten_nodes(child, out);
+                }
+            }
+        }
+        let mut nodes = Vec::new();
+        flatten_nodes(&plan_json[0]["Plan"], &mut nodes);
+
+        let limit_node = nodes
+            .iter()
+            .copied()
+            .find(|n| n["Node Type"].as_str() == Some("Limit"))
+            .unwrap_or_else(|| panic!("expected inner pagination Limit node:\n{plan_json:#}"));
+        let mut limit_subtree = Vec::new();
+        flatten_nodes(limit_node, &mut limit_subtree);
+
+        let used_covering_created_ios = limit_subtree.iter().any(|n| {
+            n["Node Type"].as_str() == Some("Index Only Scan")
+                && n["Index Name"].as_str() == Some("media_entities_library_type_created_idx")
+                && n["Heap Fetches"].as_f64() == Some(0.0)
+                && n["Actual Rows"].as_f64() == Some(50.0)
+        });
+        assert!(
+            used_covering_created_ios,
+            "DateCreated DESC deep offset must early-stop at 50 rows via Index Only Scan (0 heap fetches) on media_entities_library_type_created_idx:\n{plan_json:#}"
+        );
+        let has_inner_sort = limit_subtree
+            .iter()
+            .any(|n| n["Node Type"].as_str() == Some("Sort"));
+        assert!(
+            !has_inner_sort,
+            "DateCreated DESC inner pagination Limit must stream in index order without any Sort node:\n{plan_json:#}"
+        );
+    })
+    .await;
+}

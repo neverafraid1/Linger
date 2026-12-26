@@ -8,7 +8,7 @@ use uuid::Uuid;
 
 use super::{
     MEDIA_ITEM_FROM, entity_search_text_sql, inherited_official_rating_sql, select_cols_for,
-    sort::{SortDirection, SortKey, SortSpec, SqlSortTerm},
+    sort::{SortDirection, SortKey, SortSpec, SqlSortTerm, projected_sort_order_parts},
 };
 use crate::models::MediaItemRow;
 use crate::repo::{
@@ -774,28 +774,6 @@ fn push_virtual_pool_projections(qb: &mut QueryBuilder<Postgres>, vr: &VirtualLi
     } else {
         qb.push(", 0::bigint AS _v_rand_hash");
     }
-}
-
-fn projected_sort_order_parts(
-    sql_terms: &[SqlSortTerm],
-    prefix: &str,
-    stable_id_col: &str,
-    primary_dir: &str,
-) -> Vec<String> {
-    let mut parts = Vec::with_capacity(sql_terms.len() + 1);
-    for (index, term) in sql_terms.iter().enumerate() {
-        let alias = SqlSortTerm::alias(index);
-        if term.is_random {
-            parts.push(format!("{prefix}{alias} ASC"));
-        } else {
-            parts.push(format!(
-                "{prefix}{alias} {} NULLS LAST",
-                term.direction.sql()
-            ));
-        }
-    }
-    parts.push(format!("{prefix}{stable_id_col} {primary_dir}"));
-    parts
 }
 
 pub(super) fn virtual_pool_order_sql(
@@ -1653,10 +1631,7 @@ fn build_date_played_desc_top_n_query(params: &DatePlayedTopNParams<'_>) -> Quer
     inner_order.push("sort_user_data.last_played_date DESC".to_string());
     for (offset, term) in secondary_terms.iter().enumerate() {
         let alias = SqlSortTerm::alias(offset + 1);
-        inner_order.push(format!(
-            "matched.{alias} {} NULLS LAST",
-            term.direction.sql()
-        ));
+        inner_order.push(term.order_by_expr(&format!("matched.{alias}")));
     }
     inner_order.push("matched._selected_version_id DESC".to_string());
 
@@ -1671,7 +1646,7 @@ fn build_date_played_desc_top_n_query(params: &DatePlayedTopNParams<'_>) -> Quer
     outer_order.push("page._sort_0 DESC NULLS LAST".to_string());
     for (offset, term) in secondary_terms.iter().enumerate() {
         let alias = SqlSortTerm::alias(offset + 1);
-        outer_order.push(format!("page.{alias} {} NULLS LAST", term.direction.sql()));
+        outer_order.push(term.order_by_expr(&format!("page.{alias}")));
     }
     outer_order.push("page._selected_version_id DESC".to_string());
 
@@ -2171,7 +2146,7 @@ async fn execute_item_query(
                     } else {
                         term.expr.clone()
                     };
-                    inner_order_parts.push(format!("{expr} {} NULLS LAST", term.direction.sql()));
+                    inner_order_parts.push(term.order_by_expr(&expr));
                 }
             }
             inner_order_parts.push(format!("{stable_id_col} {primary_dir}"));
@@ -2202,19 +2177,15 @@ async fn execute_item_query(
                        {entity_join}"
                     ));
                 }
-                let mut outer_order_parts = Vec::with_capacity(sql_terms.len() + 1);
-                for (index, term) in sql_terms.iter().enumerate() {
-                    if term.is_random {
-                        outer_order_parts.push(format!("page.{} ASC", SqlSortTerm::alias(index)));
-                        continue;
-                    }
-                    outer_order_parts.push(format!(
-                        "page.{} {} NULLS LAST",
-                        SqlSortTerm::alias(index),
-                        term.direction.sql()
-                    ));
-                }
-                outer_order_parts.push(format!("{page_stable_id_col} {primary_dir}"));
+                let page_stable_col_stripped = page_stable_id_col
+                    .strip_prefix("page.")
+                    .unwrap_or(page_stable_id_col);
+                let outer_order_parts = projected_sort_order_parts(
+                    &sql_terms,
+                    "page.",
+                    page_stable_col_stripped,
+                    primary_dir,
+                );
                 select_qb.push(" ORDER BY ");
                 select_qb.push(outer_order_parts.join(", "));
             }
@@ -2447,17 +2418,21 @@ pub(super) fn compact_library_total_type(q: &ItemQuery) -> Option<&str> {
         || q.library_ids
             .as_deref()
             .is_some_and(|library_ids| !library_ids.is_empty());
-    let item_type = q.item_type.as_deref()?;
+    let item_type = match (q.item_type.as_deref(), q.item_types.as_deref()) {
+        (Some(single), None) => single,
+        (None, Some([single])) => single.as_str(),
+        (Some(single), Some([only])) if single == only => single,
+        _ => return None,
+    };
     if !has_library_scope
         || !q.collapse_media_versions
         || q.force_empty
         || q.series_id.is_some()
         || q.season_id.is_some()
         || q.parent_index_number.is_some()
-        || q.item_types.is_some()
         || q.exclude_item_types.is_some()
         || q.parental_rating_limit.is_some()
-        || q.is_folder != Some(false)
+        || q.is_folder == Some(true)
         || q.policy_blocked_tags.is_some()
         || has_extra_filters(q)
     {
@@ -2723,5 +2698,40 @@ mod unit_tests {
         let sql = qb.sql().as_str().to_owned();
         assert!(sql.contains("THEN -media_items.id"));
         assert!(sql.contains("ELSE version.id END AS _version_group"));
+    }
+
+    #[test]
+    fn compact_library_total_and_non_null_date_created_sort_match_client_browse() {
+        let mut browse = ItemQuery {
+            library_id: Some(168_215),
+            collapse_media_versions: true,
+            item_types: Some(vec!["Movie".into()]),
+            is_folder: None,
+            ..Default::default()
+        };
+        assert_eq!(compact_library_total_type(&browse), Some("Movie"));
+
+        browse.is_folder = Some(false);
+        assert_eq!(compact_library_total_type(&browse), Some("Movie"));
+
+        browse.is_folder = Some(true);
+        assert_eq!(compact_library_total_type(&browse), None);
+
+        browse.is_folder = None;
+        browse.item_types = Some(vec!["Movie".into(), "Series".into()]);
+        assert_eq!(compact_library_total_type(&browse), None);
+
+        let date_created_desc = SortSpec::parse(Some("DateCreated"), Some("Descending"));
+        let terms = date_created_desc.sql_terms(true, false, false);
+        assert_eq!(terms.len(), 1);
+        let projected = projected_sort_order_parts(&terms, "page.", "_selected_entity_id", "DESC");
+        assert_eq!(
+            projected,
+            vec![
+                "page._sort_0 DESC".to_string(),
+                "page._selected_entity_id DESC".to_string(),
+            ],
+            "NOT NULL date_created sort must omit NULLS LAST so B-tree DESC indexes match"
+        );
     }
 }

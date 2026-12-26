@@ -258,9 +258,9 @@ impl SortSpec {
                     }
                 }
                 SortKey::Name => {
-                    terms.push(SqlSortTerm::column("media_items.name", clause.direction))
+                    terms.push(SqlSortTerm::not_null_column("media_items.name", clause.direction))
                 }
-                SortKey::DateCreated => terms.push(SqlSortTerm::column(
+                SortKey::DateCreated => terms.push(SqlSortTerm::not_null_column(
                     "media_items.date_created",
                     clause.direction,
                 )),
@@ -314,7 +314,7 @@ impl SortSpec {
                     );
                     terms.push(SqlSortTerm::computed(expr, clause.direction));
                 }
-                SortKey::IsFolder => terms.push(SqlSortTerm::column(
+                SortKey::IsFolder => terms.push(SqlSortTerm::not_null_column(
                     "media_items.is_folder",
                     clause.direction,
                 )),
@@ -408,6 +408,10 @@ pub(super) struct SqlSortTerm {
     /// alias to avoid evaluating them twice.
     pub is_plain_column: bool,
     pub is_random: bool,
+    /// `NOT NULL` schema columns (`date_created`, `name`, `is_folder`) omit
+    /// `NULLS LAST` so PostgreSQL's B-tree pathkey matcher can satisfy both
+    /// forward `DESC` and backward `ASC` index scans without `Sort` nodes.
+    pub nullable: bool,
 }
 
 impl SqlSortTerm {
@@ -417,6 +421,17 @@ impl SqlSortTerm {
             direction,
             is_plain_column: true,
             is_random: false,
+            nullable: true,
+        }
+    }
+
+    pub(super) fn not_null_column(expr: impl Into<String>, direction: SortDirection) -> Self {
+        Self {
+            expr: expr.into(),
+            direction,
+            is_plain_column: true,
+            is_random: false,
+            nullable: false,
         }
     }
 
@@ -426,6 +441,7 @@ impl SqlSortTerm {
             direction,
             is_plain_column: false,
             is_random: false,
+            nullable: true,
         }
     }
 
@@ -435,12 +451,38 @@ impl SqlSortTerm {
             direction: SortDirection::Ascending,
             is_plain_column: false,
             is_random: true,
+            nullable: false,
         }
     }
 
     pub fn alias(index: usize) -> String {
         format!("_sort_{index}")
     }
+
+    pub(super) fn order_by_expr(&self, expr: &str) -> String {
+        if self.is_random {
+            format!("{expr} ASC")
+        } else if self.nullable {
+            format!("{expr} {} NULLS LAST", self.direction.sql())
+        } else {
+            format!("{expr} {}", self.direction.sql())
+        }
+    }
+}
+
+pub(super) fn projected_sort_order_parts(
+    sql_terms: &[SqlSortTerm],
+    prefix: &str,
+    stable_id_col: &str,
+    primary_dir: &str,
+) -> Vec<String> {
+    let mut parts = Vec::with_capacity(sql_terms.len() + 1);
+    for (index, term) in sql_terms.iter().enumerate() {
+        let alias = SqlSortTerm::alias(index);
+        parts.push(term.order_by_expr(&format!("{prefix}{alias}")));
+    }
+    parts.push(format!("{prefix}{stable_id_col} {primary_dir}"));
+    parts
 }
 
 #[cfg(test)]
