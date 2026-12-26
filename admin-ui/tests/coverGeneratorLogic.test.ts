@@ -4,6 +4,8 @@ import {
   buildPreviewPayload,
   buildTargetConfigPatch,
   countEligibleBatchTargets,
+  coverDefaults,
+  coverDefaultsChanged,
   COVER_COLOR_PRESETS,
   COVER_FONT_SCALES,
   COVER_SELECTION_MODES,
@@ -21,7 +23,6 @@ import {
   normalizeHexColor,
   resolveCoverPreviewDebounceMs,
   TYPING_PREVIEW_DEBOUNCE_MS,
-  updateExcludedTargetKeys,
   validateFontFile,
   validateHexColor,
   type CoverFontInfo,
@@ -436,14 +437,6 @@ test('buildPreviewPayload and buildTargetConfigPatch preserve null inheritance a
     ExcludedItemIds: [],
     Excluded: false,
   })
-
-  assert.deepEqual(updateExcludedTargetKeys(['library:1'], 'library:2', true), [
-    'library:1',
-    'library:2',
-  ])
-  assert.deepEqual(updateExcludedTargetKeys(['library:1', 'library:2'], 'library:1', false), [
-    'library:2',
-  ])
 })
 
 test('validateHexColor and normalizeHexColor accept valid hex formats and reject invalid input', () => {
@@ -705,4 +698,16 @@ test('resolveCoverPreviewDebounceMs distinguishes initial load, 120ms discrete c
     }),
     TYPING_PREVIEW_DEBOUNCE_MS,
   )
+})
+
+test('batch defaults omit target-specific data and compare normalized colors', () => {
+  const config = makeGlobalConfig({ DefaultBgColor: '#aabbcc', Targets: [makeTarget()] })
+  const defaults = coverDefaults(config)
+  assert.equal('Targets' in defaults, false)
+  assert.equal('Fonts' in defaults, false)
+  assert.equal('ExcludedTargetKeys' in defaults, false)
+  assert.equal(coverDefaultsChanged({ ...defaults, DefaultBgColor: 'ABC' }, config), false)
+  assert.equal(coverDefaultsChanged({ ...defaults, DefaultBgColor: '#fff' }, config), true)
+  assert.equal(coverDefaultsChanged({ ...defaults, RespectManualCovers: false }, config), true)
+  assert.equal(coverDefaultsChanged({ ...defaults, DefaultFont: 'custom' }, config), true)
 })

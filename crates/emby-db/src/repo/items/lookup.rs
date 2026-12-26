@@ -18,6 +18,34 @@ pub async fn get_by_id(pool: &PgPool, id: i64) -> AppResult<Option<MediaItemRow>
     Ok(row)
 }
 
+pub async fn entity_ids_for_versions(pool: &PgPool, ids: &[i64]) -> AppResult<HashMap<i64, i64>> {
+    let rows = sqlx::query_as::<_, (i64, i64)>(
+        "SELECT id, entity_id FROM media_versions WHERE id = ANY($1)",
+    )
+    .bind(ids)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows.into_iter().collect())
+}
+
+#[derive(sqlx::FromRow)]
+pub struct CoverCandidate {
+    pub id: i64,
+    pub entity_id: i64,
+    pub community_rating: Option<f32>,
+    pub date_created: chrono::DateTime<chrono::Utc>,
+    pub image_tags: JsonValue,
+    pub backdrop_image_tags: JsonValue,
+}
+
+pub async fn cover_candidates(pool: &PgPool, ids: &[i64]) -> AppResult<Vec<CoverCandidate>> {
+    Ok(sqlx::query_as::<_, CoverCandidate>(trusted_sql!(
+        "SELECT version.id, version.entity_id, media_items.community_rating, media_items.date_created,
+            media_items.image_tags, media_items.backdrop_image_tags
+         FROM {MEDIA_ITEM_FROM} WHERE version.id = ANY($1)"
+    )).bind(ids).fetch_all(pool).await?)
+}
+
 pub async fn get_by_ids(pool: &PgPool, ids: &[i64]) -> AppResult<Vec<MediaItemRow>> {
     if ids.is_empty() {
         return Ok(Vec::new());
@@ -751,6 +779,16 @@ async fn ordered_episode_ids(
     if parent_ids.is_empty() {
         return Ok(HashMap::new());
     }
+    let sql = episode_groups_sql(parent, "= ANY($1)");
+    let rows = sqlx::query_as::<_, (i64, Vec<i64>)>(sqlx::AssertSqlSafe(sql))
+        .bind(parent_ids)
+        .fetch_all(pool)
+        .await?;
+    Ok(rows.into_iter().collect())
+}
+
+// The parent column and predicate are fixed SQL fragments. All IDs are bound.
+fn episode_groups_sql(parent: EpisodeParent, predicate: &'static str) -> String {
     let (column, season_projection, season_order) = match parent {
         EpisodeParent::Series => (
             "series_id",
@@ -759,7 +797,7 @@ async fn ordered_episode_ids(
         ),
         EpisodeParent::Season => ("season_id", "", ""),
     };
-    let rows = sqlx::query_as::<_, (i64, Vec<i64>)>(trusted_sql!(
+    format!(
         r#"WITH logical_episodes AS (
                SELECT DISTINCT ON (entity.{column}, entity.user_data_key)
                       entity.{column},
@@ -771,23 +809,57 @@ async fn ordered_episode_ids(
                       entity.id
                  FROM media_entities entity
                 WHERE entity.type = 'Episode'
-                  AND entity.{column} = ANY($1)
+                  AND entity.{column} {predicate}
                   AND entity.primary_version_id IS NOT NULL
                 ORDER BY entity.{column}, entity.user_data_key, entity.date_created ASC, entity.id ASC
            )
-           SELECT {column}, ARRAY_AGG(primary_version_id ORDER BY
+           SELECT {column} AS parent_id, ARRAY_AGG(primary_version_id ORDER BY
                     {season_order}
                     index_number NULLS LAST,
                     sort_name NULLS LAST,
                     name,
-                    id)
+                    id) AS episode_ids
              FROM logical_episodes
             GROUP BY {column}"#
+    )
+}
+
+#[derive(sqlx::FromRow)]
+pub struct PlaylistTarget {
+    pub id: i64,
+    pub library_id: i64,
+    pub item_ids: Vec<i64>,
+}
+
+/// Resolve files and expand both kinds of TV folders in one snapshot. Only
+/// requested folders participate in the logical episode grouping above.
+pub async fn playlist_targets(
+    pool: &PgPool,
+    ids: &[i64],
+) -> AppResult<HashMap<i64, PlaylistTarget>> {
+    let series = episode_groups_sql(
+        EpisodeParent::Series,
+        "IN (SELECT id FROM targets WHERE type = 'Series')",
+    );
+    let seasons = episode_groups_sql(
+        EpisodeParent::Season,
+        "IN (SELECT id FROM targets WHERE type = 'Season')",
+    );
+    let rows = sqlx::query_as::<_, PlaylistTarget>(trusted_sql!(
+        r#"WITH targets AS (
+               SELECT version.id, media_items.type, media_items.library_id
+               FROM {MEDIA_ITEM_FROM} WHERE version.id = ANY($1)
+           ), children AS (({series}) UNION ALL ({seasons}))
+           SELECT t.id, t.library_id,
+                  CASE WHEN t.type IN ('Series', 'Season')
+                       THEN COALESCE(c.episode_ids, ARRAY[]::bigint[])
+                       ELSE ARRAY[t.id] END AS item_ids
+           FROM targets t LEFT JOIN children c ON c.parent_id = t.id"#
     ))
-    .bind(parent_ids)
+    .bind(ids)
     .fetch_all(pool)
     .await?;
-    Ok(rows.into_iter().collect())
+    Ok(rows.into_iter().map(|row| (row.id, row)).collect())
 }
 
 /// Find non-folder items of the same type sharing at least one genre with `item_id`,

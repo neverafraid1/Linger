@@ -79,6 +79,7 @@ pub fn router() -> Router<ApiState> {
             post(redeem_forgot_password_pin),
         )
         .route("/Users/New", post(create_user))
+        .route("/Linlang/Users", post(create_linlang_user))
         .route(
             "/Users/{user_id}",
             get(get_user).post(update_user).delete(delete_user),

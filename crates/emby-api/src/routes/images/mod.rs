@@ -59,7 +59,7 @@ use store::*;
 pub(crate) use emby_app::image_store::remove_unreferenced_image_paths;
 use emby_app::image_store::{
     canonical_image_type, cleanup_missing_image_record, delete_image_rows,
-    format_from_content_type, infer_image_format, save_image_bytes,
+    format_from_content_type, infer_image_format, save_uploaded_image_bytes,
 };
 pub(crate) use person::serve_person_image;
 pub(crate) use remote::{proxy_remote_image_response, save_remote_image};
@@ -68,7 +68,7 @@ pub use render::library_primary_image_tags;
 pub(crate) use serve::{StoredImageOutcome, serve_stored_image_row};
 
 /// Base64-encoded 64 MiB uploads expand by ~33% over the wire, so allow up to
-/// 90 MiB on the image upload routes while `save_image_bytes` enforces the
+/// 90 MiB on the image upload routes while `save_uploaded_image_bytes` enforces the
 /// 64 MiB decoded storage limit.
 pub(super) const MAX_UPLOAD_IMAGE_BODY_BYTES: usize = 90 * 1024 * 1024;
 
@@ -97,8 +97,8 @@ pub fn router() -> Router<ApiState> {
         )
         .route(
             "/Items/{id}/Images/{image_type}/{index}",
-            get(serve_item_image_by_index)
-                .head(serve_item_image_by_index)
+            get(serve_item_image)
+                .head(serve_item_image)
                 .delete(delete_image_by_index),
         )
         .route(
@@ -115,11 +115,11 @@ pub fn router() -> Router<ApiState> {
         )
         .route(
             "/Items/{id}/Images/{image_type}/{index}/{tag}/{format}/{max_width}/{max_height}/{percent_played}/{unplayed_count}",
-            get(serve_item_image_with_params).head(serve_item_image_with_params),
+            get(serve_item_image).head(serve_item_image),
         )
         .route(
             "/Items/{id}/Images/{image_type}/{index}/{tag}/{format}/{max_width}/{max_height}/{percent_played}/{unplayed_count}/{played_percentage}",
-            get(serve_item_image_with_played_percentage).head(serve_item_image_with_played_percentage),
+            get(serve_item_image).head(serve_item_image),
         )
         // 用户图片由 users.rs 处理，这里不重复注册
         .route("/Images/Remote", get(get_remote_image))

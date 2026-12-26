@@ -1,17 +1,17 @@
-//! Pure-Rust 2D drawing, rounded poster card, shadow blur, and typography primitives.
-
-use std::sync::Arc;
+//! Pure-Rust 2D drawing, rounded poster card, shadow blur, and vector typography primitives.
 
 use fast_image_resize::{FilterType, ResizeAlg, ResizeOptions, Resizer};
-use fontdue::Font;
 use image::DynamicImage;
 use tiny_skia::{
     BlendMode, Color, ColorU8, FillRule, FilterQuality, GradientStop, LinearGradient, Mask, Paint,
     Path, PathBuilder, Pixmap, PixmapPaint, Point, PremultipliedColorU8, RadialGradient, Rect,
     SpreadMode, Stroke, Transform,
 };
+use ttf_parser::GlyphId;
 
-use super::fonts::LoadedCoverFonts;
+use super::fonts::{
+    CoverFontBytes, FontFaceStack, glyph_advance_width, glyph_pair_kerning, outline_glyph_path,
+};
 use super::palette::CoverPalette;
 
 const CUBIC_CIRCLE_K: f32 = 0.552_284_8;
@@ -420,28 +420,6 @@ pub fn fill_gradient_rounded_rect(
     );
 }
 
-/// Stroke an anti-aliased rounded rectangle on the canvas.
-pub fn stroke_rounded_rect(
-    pixmap: &mut Pixmap,
-    rect: (f32, f32, f32, f32),
-    radius: f32,
-    stroke_width: f32,
-    color: Color,
-) {
-    let (x, y, w, h) = rect;
-    let Some(path) = rounded_rect_path(x, y, w, h, radius) else {
-        return;
-    };
-    let mut paint = Paint::default();
-    paint.set_color(color);
-    paint.anti_alias = true;
-    let stroke = Stroke {
-        width: stroke_width,
-        ..Stroke::default()
-    };
-    pixmap.stroke_path(&path, &paint, &stroke, Transform::identity(), None);
-}
-
 /// Stroke an anti-aliased rounded rectangle with a diagonal linear gradient.
 pub fn stroke_rounded_rect_gradient(
     pixmap: &mut Pixmap,
@@ -747,85 +725,94 @@ struct PreparedTextLayout {
     total_height: f32,
 }
 
-/// Measure a text block with the exact auto-wrapping and shrink-to-fit rules used for drawing.
-pub fn measure_text_block(text: &str, fonts: &[Arc<Font>], style: &TextStyle) -> TextBlockMetrics {
-    let Some(layout) = prepare_text_layout(text, fonts, style) else {
-        return TextBlockMetrics {
+pub struct PreparedTextBlock<'a> {
+    stack: FontFaceStack<'a>,
+    layout: Option<PreparedTextLayout>,
+    style: &'a TextStyle,
+    pub metrics: TextBlockMetrics,
+}
+
+pub fn prepare_text_block<'a>(
+    text: &str,
+    fonts: &'a [CoverFontBytes],
+    style: &'a TextStyle,
+) -> PreparedTextBlock<'a> {
+    let stack = FontFaceStack::parse(fonts);
+    let layout = prepare_text_layout(text, &stack, style);
+    let metrics = match &layout {
+        Some(layout) => TextBlockMetrics {
+            width: layout.total_width,
+            height: layout.total_height,
+            font_size: layout.font_size,
+            line_count: layout.lines.len(),
+        },
+        None => TextBlockMetrics {
             width: 0.0,
             height: 0.0,
             font_size: style.font_size,
             line_count: 0,
-        };
+        },
     };
-    TextBlockMetrics {
-        width: layout.total_width,
-        height: layout.total_height,
-        font_size: layout.font_size,
-        line_count: layout.lines.len(),
+    PreparedTextBlock {
+        stack,
+        layout,
+        style,
+        metrics,
     }
 }
 
-/// Draw crisp anti-aliased text with kerning, configurable tracking, soft blurred
-/// drop shadow, auto shrink-to-fit, and clean 1-2 line wrapping.
-///
-/// `anchor_x` is the left edge for [`TextAlign::Left`] or the horizontal center
-/// for [`TextAlign::Center`]. `top_y` is the top edge of the text block.
+impl PreparedTextBlock<'_> {
+    pub fn draw(&self, canvas: &mut Pixmap, anchor_x: f32, top_y: f32) {
+        let Some(layout) = &self.layout else { return };
+        let style = self.style;
+        let glyph_paths = build_layout_glyph_paths(layout, &self.stack, anchor_x, top_y, style);
+        if !glyph_paths.is_empty() && style.shadow_color[3] > 0 {
+            draw_dual_optical_text_shadow(canvas, &glyph_paths, style, layout.font_size);
+        }
+        if style.color[3] > 0 {
+            let mut paint = Paint::default();
+            paint.set_color(Color::from_rgba8(
+                style.color[0],
+                style.color[1],
+                style.color[2],
+                style.color[3],
+            ));
+            paint.anti_alias = true;
+            for path in &glyph_paths {
+                canvas.fill_path(path, &paint, FillRule::Winding, Transform::identity(), None);
+            }
+        }
+    }
+}
+
+pub fn measure_text_block(
+    text: &str,
+    fonts: &[CoverFontBytes],
+    style: &TextStyle,
+) -> TextBlockMetrics {
+    prepare_text_block(text, fonts, style).metrics
+}
+
 pub fn draw_text_block(
     canvas: &mut Pixmap,
     text: &str,
-    fonts: &[Arc<Font>],
+    fonts: &[CoverFontBytes],
     anchor_x: f32,
     top_y: f32,
     style: &TextStyle,
 ) -> TextBlockMetrics {
-    let Some(layout) = prepare_text_layout(text, fonts, style) else {
-        return TextBlockMetrics {
-            width: 0.0,
-            height: 0.0,
-            font_size: style.font_size,
-            line_count: 0,
-        };
-    };
-
-    let glyphs = rasterize_layout(&layout, fonts, anchor_x, top_y, style);
-    if !glyphs.is_empty() && style.shadow_color[3] > 0 {
-        draw_dual_optical_text_shadow(canvas, &glyphs, style, layout.font_size);
-    }
-    for glyph in &glyphs {
-        blend_glyph_bitmap(
-            canvas,
-            glyph.x,
-            glyph.y,
-            glyph.width,
-            glyph.height,
-            &glyph.bitmap,
-            style.color,
-        );
-    }
-
-    TextBlockMetrics {
-        width: layout.total_width,
-        height: layout.total_height,
-        font_size: layout.font_size,
-        line_count: layout.lines.len(),
-    }
-}
-
-struct PositionedGlyph {
-    x: i32,
-    y: i32,
-    width: usize,
-    height: usize,
-    bitmap: Vec<u8>,
+    let block = prepare_text_block(text, fonts, style);
+    block.draw(canvas, anchor_x, top_y);
+    block.metrics
 }
 
 fn prepare_text_layout(
     text: &str,
-    fonts: &[Arc<Font>],
+    stack: &FontFaceStack<'_>,
     style: &TextStyle,
 ) -> Option<PreparedTextLayout> {
     let cleaned: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    if cleaned.is_empty() || fonts.is_empty() || style.max_width <= 1.0 {
+    if cleaned.is_empty() || stack.is_empty() || style.max_width <= 1.0 {
         return None;
     }
 
@@ -835,7 +822,7 @@ fn prepare_text_layout(
 
     // Keep short <=4-char CJK phrases on a single punchy horizontal line when a mild
     // scale adjustment (>= 0.80x) avoids an awkward 2x2 line split.
-    let single_width = measure_line_width(&cleaned, fonts, font_size, style.tracking);
+    let single_width = measure_line_width(&cleaned, stack, font_size, style.tracking);
     if max_lines >= 2
         && single_width > style.max_width
         && !cleaned.contains(' ')
@@ -847,44 +834,34 @@ fn prepare_text_layout(
         }
     }
 
-    let mut lines = layout_lines(
+    let (mut lines, mut line_widths, mut widest) = layout_and_measure_lines(
         &cleaned,
-        fonts,
+        stack,
         font_size,
         style.tracking,
         style.max_width,
         max_lines,
     );
-    let mut line_widths: Vec<f32> = lines
-        .iter()
-        .map(|line| measure_line_width(line, fonts, font_size, style.tracking))
-        .collect();
-    let mut widest = line_widths.iter().copied().fold(0.0_f32, f32::max);
 
     if widest > style.max_width && font_size > min_size {
         let ratio = (style.max_width / widest).clamp(0.35, 1.0);
         font_size = (font_size * ratio).max(min_size);
-        lines = layout_lines(
+        (lines, line_widths, widest) = layout_and_measure_lines(
             &cleaned,
-            fonts,
+            stack,
             font_size,
             style.tracking,
             style.max_width,
             max_lines,
         );
-        line_widths = lines
-            .iter()
-            .map(|line| measure_line_width(line, fonts, font_size, style.tracking))
-            .collect();
-        widest = line_widths.iter().copied().fold(0.0_f32, f32::max);
     }
 
     if widest > style.max_width {
         for line in &mut lines {
-            if measure_line_width(line, fonts, font_size, style.tracking) > style.max_width {
+            if measure_line_width(line, stack, font_size, style.tracking) > style.max_width {
                 *line = truncate_line_with_ellipsis(
                     line,
-                    fonts,
+                    stack,
                     font_size,
                     style.tracking,
                     style.max_width,
@@ -893,12 +870,12 @@ fn prepare_text_layout(
         }
         line_widths = lines
             .iter()
-            .map(|line| measure_line_width(line, fonts, font_size, style.tracking))
+            .map(|line| measure_line_width(line, stack, font_size, style.tracking))
             .collect();
         widest = line_widths.iter().copied().fold(0.0_f32, f32::max);
     }
 
-    let (ascent, descent) = resolve_line_metrics(fonts, font_size);
+    let (ascent, descent) = stack.primary_line_metrics(font_size);
     let base_line_height = (ascent - descent).max(font_size);
     let line_step = base_line_height * style.line_height_factor.max(1.0);
     let total_height = if lines.len() <= 1 {
@@ -918,22 +895,39 @@ fn prepare_text_layout(
     })
 }
 
+fn layout_and_measure_lines(
+    text: &str,
+    stack: &FontFaceStack<'_>,
+    font_size: f32,
+    tracking: f32,
+    max_width: f32,
+    max_lines: usize,
+) -> (Vec<String>, Vec<f32>, f32) {
+    let lines = layout_lines(text, stack, font_size, tracking, max_width, max_lines);
+    let line_widths: Vec<f32> = lines
+        .iter()
+        .map(|line| measure_line_width(line, stack, font_size, tracking))
+        .collect();
+    let widest = line_widths.iter().copied().fold(0.0_f32, f32::max);
+    (lines, line_widths, widest)
+}
+
 fn layout_lines(
     text: &str,
-    fonts: &[Arc<Font>],
+    stack: &FontFaceStack<'_>,
     font_size: f32,
     tracking: f32,
     max_width: f32,
     max_lines: usize,
 ) -> Vec<String> {
-    if max_lines <= 1 || measure_line_width(text, fonts, font_size, tracking) <= max_width {
+    if max_lines <= 1 || measure_line_width(text, stack, font_size, tracking) <= max_width {
         return vec![text.to_string()];
     }
 
     // Prefer a balanced 2-line split at spaces for Latin/mixed titles, or near the
     // visual midpoint for CJK titles without spaces.
     if text.contains(' ')
-        && let Some((first, second)) = split_balanced_words(text, fonts, font_size, tracking)
+        && let Some((first, second)) = split_balanced_words(text, stack, font_size, tracking)
     {
         return vec![first, second];
     }
@@ -953,7 +947,7 @@ fn layout_lines(
 
 fn split_balanced_words(
     text: &str,
-    fonts: &[Arc<Font>],
+    stack: &FontFaceStack<'_>,
     font_size: f32,
     tracking: f32,
 ) -> Option<(String, String)> {
@@ -965,8 +959,8 @@ fn split_balanced_words(
     for split_idx in 1..words.len() {
         let left = words[..split_idx].join(" ");
         let right = words[split_idx..].join(" ");
-        let w_left = measure_line_width(&left, fonts, font_size, tracking);
-        let w_right = measure_line_width(&right, fonts, font_size, tracking);
+        let w_left = measure_line_width(&left, stack, font_size, tracking);
+        let w_right = measure_line_width(&right, stack, font_size, tracking);
         let penalty = w_left.max(w_right) + (w_left - w_right).abs() * 0.25;
         if best.as_ref().is_none_or(|(best_p, _, _)| penalty < *best_p) {
             best = Some((penalty, left, right));
@@ -977,7 +971,7 @@ fn split_balanced_words(
 
 fn truncate_line_with_ellipsis(
     line: &str,
-    fonts: &[Arc<Font>],
+    stack: &FontFaceStack<'_>,
     font_size: f32,
     tracking: f32,
     max_width: f32,
@@ -988,55 +982,43 @@ fn truncate_line_with_ellipsis(
         let mut candidate: String = chars.iter().collect();
         candidate = candidate.trim_end().to_string();
         candidate.push('…');
-        if measure_line_width(&candidate, fonts, font_size, tracking) <= max_width {
+        if measure_line_width(&candidate, stack, font_size, tracking) <= max_width {
             return candidate;
         }
     }
     "…".to_string()
 }
 
-fn resolve_line_metrics(fonts: &[Arc<Font>], font_size: f32) -> (f32, f32) {
-    for font in fonts {
-        if let Some(lm) = font.horizontal_line_metrics(font_size) {
-            return (lm.ascent, lm.descent);
-        }
-    }
-    (font_size * 0.82, -font_size * 0.18)
-}
-
-fn measure_line_width(line: &str, fonts: &[Arc<Font>], font_size: f32, tracking: f32) -> f32 {
+fn measure_line_width(line: &str, stack: &FontFaceStack<'_>, font_size: f32, tracking: f32) -> f32 {
     let mut pen_x = 0.0_f32;
-    let mut prev: Option<(char, *const Font)> = None;
+    let mut prev: Option<(usize, GlyphId)> = None;
     let char_count = line.chars().count();
     for (idx, ch) in line.chars().enumerate() {
-        let Some(font) = LoadedCoverFonts::resolve_glyph(fonts, ch) else {
+        let Some(resolved) = stack.resolve_glyph(ch) else {
             continue;
         };
-        let font_ptr = std::ptr::from_ref(font);
-        if let Some((prev_ch, prev_ptr)) = prev
-            && prev_ptr == font_ptr
-            && let Some(kern) = font.horizontal_kern(prev_ch, ch, font_size)
+        if let (Some((prev_font_idx, prev_gid)), Some(curr_gid)) = (prev, resolved.glyph_id)
+            && prev_font_idx == resolved.font_index
         {
-            pen_x += kern;
+            pen_x += glyph_pair_kerning(resolved.face, prev_gid, curr_gid, font_size);
         }
-        let metrics = font.metrics(ch, font_size);
-        pen_x += metrics.advance_width;
+        pen_x += glyph_advance_width(resolved.face, resolved.glyph_id, ch, font_size);
         if idx + 1 < char_count {
             pen_x += tracking;
         }
-        prev = Some((ch, font_ptr));
+        prev = resolved.glyph_id.map(|gid| (resolved.font_index, gid));
     }
     pen_x.max(0.0)
 }
 
-fn rasterize_layout(
+fn build_layout_glyph_paths(
     layout: &PreparedTextLayout,
-    fonts: &[Arc<Font>],
+    stack: &FontFaceStack<'_>,
     anchor_x: f32,
     top_y: f32,
     style: &TextStyle,
-) -> Vec<PositionedGlyph> {
-    let mut glyphs = Vec::new();
+) -> Vec<Path> {
+    let mut paths = Vec::new();
     for (line_idx, (line, &line_width)) in layout
         .lines
         .iter()
@@ -1047,48 +1029,40 @@ fn rasterize_layout(
             TextAlign::Left => anchor_x,
             TextAlign::Center => anchor_x - line_width * 0.5,
         };
-        let baseline_y =
-            (top_y + layout.ascent + line_idx as f32 * layout.line_step).round() as i32;
+        let baseline_y = top_y + layout.ascent + line_idx as f32 * layout.line_step;
         let mut pen_x = start_x;
-        let mut prev: Option<(char, *const Font)> = None;
+        let mut prev: Option<(usize, GlyphId)> = None;
         let char_count = line.chars().count();
 
         for (char_idx, ch) in line.chars().enumerate() {
-            let Some(font) = LoadedCoverFonts::resolve_glyph(fonts, ch) else {
+            let Some(resolved) = stack.resolve_glyph(ch) else {
                 continue;
             };
-            let font_ptr = std::ptr::from_ref(font);
-            if let Some((prev_ch, prev_ptr)) = prev
-                && prev_ptr == font_ptr
-                && let Some(kern) = font.horizontal_kern(prev_ch, ch, layout.font_size)
+            if let (Some((prev_font_idx, prev_gid)), Some(curr_gid)) = (prev, resolved.glyph_id)
+                && prev_font_idx == resolved.font_index
             {
-                pen_x += kern;
+                pen_x += glyph_pair_kerning(resolved.face, prev_gid, curr_gid, layout.font_size);
             }
-            let (metrics, bitmap) = font.rasterize(ch, layout.font_size);
-            if metrics.width > 0 && metrics.height > 0 {
-                let gx = pen_x.round() as i32 + metrics.xmin;
-                let gy = baseline_y - metrics.ymin - metrics.height as i32;
-                glyphs.push(PositionedGlyph {
-                    x: gx,
-                    y: gy,
-                    width: metrics.width,
-                    height: metrics.height,
-                    bitmap,
-                });
+            if !ch.is_whitespace()
+                && let Some(gid) = resolved.glyph_id
+                && let Some(path) =
+                    outline_glyph_path(resolved.face, gid, pen_x, baseline_y, layout.font_size)
+            {
+                paths.push(path);
             }
-            pen_x += metrics.advance_width;
+            pen_x += glyph_advance_width(resolved.face, resolved.glyph_id, ch, layout.font_size);
             if char_idx + 1 < char_count {
                 pen_x += style.tracking;
             }
-            prev = Some((ch, font_ptr));
+            prev = resolved.glyph_id.map(|gid| (resolved.font_index, gid));
         }
     }
-    glyphs
+    paths
 }
 
 fn draw_dual_optical_text_shadow(
     canvas: &mut Pixmap,
-    glyphs: &[PositionedGlyph],
+    glyph_paths: &[Path],
     style: &TextStyle,
     resolved_font_size: f32,
 ) {
@@ -1097,7 +1071,7 @@ fn draw_dual_optical_text_shadow(
     let ambient_offset = (style.shadow_offset.0, style.shadow_offset.1 + 3.0);
     draw_text_shadow_pass(
         canvas,
-        glyphs,
+        glyph_paths,
         style.shadow_color,
         ambient_offset,
         ambient_blur,
@@ -1111,166 +1085,164 @@ fn draw_dual_optical_text_shadow(
     };
     draw_text_shadow_pass(
         canvas,
-        glyphs,
+        glyph_paths,
         [0, 0, 0, contact_alpha],
         contact_offset,
         contact_blur,
     );
 }
 
+struct ShadowRegion {
+    origin_x: i32,
+    origin_y: i32,
+    width: u32,
+    height: u32,
+}
+
+fn compute_shadow_region(
+    canvas_w: u32,
+    canvas_h: u32,
+    paths: &[Path],
+    shadow_offset: (f32, f32),
+    shadow_blur: u32,
+) -> Option<ShadowRegion> {
+    let cw = i32::try_from(canvas_w).ok()?;
+    let ch = i32::try_from(canvas_h).ok()?;
+    let pad = i32::try_from(shadow_blur.saturating_mul(2).saturating_add(4)).ok()?;
+
+    let mut min_x = f32::INFINITY;
+    let mut min_y = f32::INFINITY;
+    let mut max_x = f32::NEG_INFINITY;
+    let mut max_y = f32::NEG_INFINITY;
+    for path in paths {
+        let b = path.bounds();
+        min_x = min_x.min(b.left() + shadow_offset.0);
+        min_y = min_y.min(b.top() + shadow_offset.1);
+        max_x = max_x.max(b.right() + shadow_offset.0);
+        max_y = max_y.max(b.bottom() + shadow_offset.1);
+    }
+    if !min_x.is_finite() || !min_y.is_finite() || !max_x.is_finite() || !max_y.is_finite() {
+        return None;
+    }
+
+    let ix0 = (min_x.floor() as i32).max(-pad);
+    let iy0 = (min_y.floor() as i32).max(-pad);
+    let ix1 = (max_x.ceil() as i32).min(cw.saturating_add(pad));
+    let iy1 = (max_y.ceil() as i32).min(ch.saturating_add(pad));
+    if ix0 >= ix1 || iy0 >= iy1 {
+        return None;
+    }
+
+    let origin_x = ix0.saturating_sub(pad);
+    let origin_y = iy0.saturating_sub(pad);
+    let width = u32::try_from(
+        ix1.saturating_sub(ix0)
+            .saturating_add(pad.saturating_mul(2)),
+    )
+    .ok()?;
+    let height = u32::try_from(
+        iy1.saturating_sub(iy0)
+            .saturating_add(pad.saturating_mul(2)),
+    )
+    .ok()?;
+    if width == 0 || height == 0 || u64::from(width) * u64::from(height) > 8_000_000 {
+        return None;
+    }
+
+    Some(ShadowRegion {
+        origin_x,
+        origin_y,
+        width,
+        height,
+    })
+}
+
 fn draw_text_shadow_pass(
     canvas: &mut Pixmap,
-    glyphs: &[PositionedGlyph],
+    glyph_paths: &[Path],
     shadow_color: [u8; 4],
     shadow_offset: (f32, f32),
     shadow_blur: u32,
 ) {
-    let canvas_w = canvas.width() as i32;
-    let canvas_h = canvas.height() as i32;
-    let pad = (shadow_blur.saturating_mul(2).saturating_add(4)) as i32;
-    let offset_x = shadow_offset.0.round() as i32;
-    let offset_y = shadow_offset.1.round() as i32;
-    let clip_min_x = -pad.saturating_add(offset_x.abs());
-    let clip_min_y = -pad.saturating_add(offset_y.abs());
-    let clip_max_x = canvas_w.saturating_add(pad).saturating_add(offset_x.abs());
-    let clip_max_y = canvas_h.saturating_add(pad).saturating_add(offset_y.abs());
-
-    let mut min_x = i32::MAX;
-    let mut min_y = i32::MAX;
-    let mut max_x = i32::MIN;
-    let mut max_y = i32::MIN;
-    for g in glyphs {
-        let gx1 =
-            g.x.saturating_add(i32::try_from(g.width).unwrap_or(i32::MAX));
-        let gy1 =
-            g.y.saturating_add(i32::try_from(g.height).unwrap_or(i32::MAX));
-        min_x = min_x.min(g.x);
-        min_y = min_y.min(g.y);
-        max_x = max_x.max(gx1);
-        max_y = max_y.max(gy1);
-    }
-    min_x = min_x.max(clip_min_x);
-    min_y = min_y.max(clip_min_y);
-    max_x = max_x.min(clip_max_x);
-    max_y = max_y.min(clip_max_y);
-    if min_x >= max_x || min_y >= max_y {
+    let [sr, sg, sb, sa] = shadow_color;
+    if sa == 0 {
         return;
     }
-
-    let origin_x = min_x.saturating_sub(pad);
-    let origin_y = min_y.saturating_sub(pad);
-    let buf_w = max_x
-        .saturating_sub(min_x)
-        .saturating_add(pad.saturating_mul(2));
-    let buf_h = max_y
-        .saturating_sub(min_y)
-        .saturating_add(pad.saturating_mul(2));
-    let (Ok(buf_w), Ok(buf_h)) = (usize::try_from(buf_w), usize::try_from(buf_h)) else {
+    let Some(region) = compute_shadow_region(
+        canvas.width(),
+        canvas.height(),
+        glyph_paths,
+        shadow_offset,
+        shadow_blur,
+    ) else {
         return;
     };
-    if buf_w == 0 || buf_h == 0 || buf_w.saturating_mul(buf_h) > 8_000_000 {
+
+    let Some(mut mask) = Mask::new(region.width, region.height) else {
         return;
+    };
+    let transform = Transform::from_translate(
+        shadow_offset.0 - region.origin_x as f32,
+        shadow_offset.1 - region.origin_y as f32,
+    );
+    for path in glyph_paths {
+        mask.fill_path(path, FillRule::Winding, true, transform);
     }
 
-    let mut mask = vec![0u8; buf_w * buf_h];
-    for g in glyphs {
-        let local_x = g.x.saturating_sub(origin_x);
-        let local_y = g.y.saturating_sub(origin_y);
-        for row in 0..g.height {
-            let Some(dst_y) = local_y
-                .checked_add(i32::try_from(row).unwrap_or(i32::MAX))
-                .and_then(|v| usize::try_from(v).ok())
-                .filter(|&v| v < buf_h)
-            else {
-                continue;
-            };
-            let src_row = row * g.width;
-            for col in 0..g.width {
-                let Some(dst_x) = local_x
-                    .checked_add(i32::try_from(col).unwrap_or(i32::MAX))
-                    .and_then(|v| usize::try_from(v).ok())
-                    .filter(|&v| v < buf_w)
-                else {
-                    continue;
-                };
-                let idx = dst_y * buf_w + dst_x;
-                mask[idx] = mask[idx].max(g.bitmap[src_row + col]);
-            }
-        }
-    }
-
+    let mut alpha = mask.data().to_vec();
     if shadow_blur > 0 {
-        box_blur_alpha(&mut mask, buf_w, buf_h, shadow_blur as usize);
+        box_blur_alpha(
+            &mut alpha,
+            region.width as usize,
+            region.height as usize,
+            shadow_blur as usize,
+        );
     }
 
-    let ox = origin_x.saturating_add(offset_x);
-    let oy = origin_y.saturating_add(offset_y);
-    blend_glyph_bitmap(canvas, ox, oy, buf_w, buf_h, &mask, shadow_color);
-}
-
-fn blend_glyph_bitmap(
-    canvas: &mut Pixmap,
-    x0: i32,
-    y0: i32,
-    bw: usize,
-    bh: usize,
-    coverage: &[u8],
-    color: [u8; 4],
-) {
-    let cw = canvas.width() as i32;
-    let ch = canvas.height() as i32;
-    let pixels = canvas.pixels_mut();
-    let [tr, tg, tb, ta] = color;
-    if ta == 0 {
+    let Some(mut shadow_pm) = Pixmap::new(region.width, region.height) else {
         return;
-    }
-
-    for row in 0..bh {
-        let py = y0 + row as i32;
-        if py < 0 || py >= ch {
-            continue;
-        }
-        let dst_row = py as usize * cw as usize;
-        let src_row = row * bw;
-        for col in 0..bw {
-            let px = x0 + col as i32;
-            if px < 0 || px >= cw {
-                continue;
-            }
-            let cov = coverage[src_row + col];
-            if cov == 0 {
-                continue;
-            }
-            let sa = (u32::from(cov) * u32::from(ta) + 127) / 255;
-            if sa == 0 {
-                continue;
-            }
-            let sr = (u32::from(tr) * sa + 127) / 255;
-            let sg = (u32::from(tg) * sa + 127) / 255;
-            let sb = (u32::from(tb) * sa + 127) / 255;
-
-            let dst = pixels[dst_row + px as usize];
-            let inv_sa = 255 - sa;
-            let out_a = (sa + (u32::from(dst.alpha()) * inv_sa + 127) / 255).min(255) as u8;
-            let out_r =
-                ((sr + (u32::from(dst.red()) * inv_sa + 127) / 255).min(u32::from(out_a))) as u8;
-            let out_g =
-                ((sg + (u32::from(dst.green()) * inv_sa + 127) / 255).min(u32::from(out_a))) as u8;
-            let out_b =
-                ((sb + (u32::from(dst.blue()) * inv_sa + 127) / 255).min(u32::from(out_a))) as u8;
-
-            if let Some(blended) = PremultipliedColorU8::from_rgba(out_r, out_g, out_b, out_a) {
-                pixels[dst_row + px as usize] = blended;
-            }
+    };
+    for (px, cov) in shadow_pm.pixels_mut().iter_mut().zip(alpha) {
+        let scaled_a = ((u32::from(cov) * u32::from(sa) + 127) / 255) as u8;
+        if scaled_a > 0 {
+            *px = ColorU8::from_rgba(sr, sg, sb, scaled_a).premultiply();
         }
     }
+
+    canvas.draw_pixmap(
+        region.origin_x,
+        region.origin_y,
+        shadow_pm.as_ref(),
+        &PixmapPaint::default(),
+        Transform::identity(),
+        None,
+    );
 }
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use super::*;
+    use crate::cover_generator::fonts::test_support::build_test_ttf_bytes;
     use crate::cover_generator::palette::derive_palette;
     use image::{Rgb, RgbImage};
+
+    fn sample_text_style(max_width: f32, max_lines: usize) -> TextStyle {
+        TextStyle {
+            font_size: 48.0,
+            min_font_size: 20.0,
+            tracking: 2.0,
+            color: [255, 255, 255, 255],
+            shadow_color: [0, 0, 0, 160],
+            shadow_offset: (0.0, 4.0),
+            shadow_blur: 5,
+            max_width,
+            max_lines,
+            line_height_factor: 1.15,
+            align: TextAlign::Left,
+        }
+    }
 
     #[test]
     fn box_blur_spreads_alpha_smoothly_without_panicking() {
@@ -1323,20 +1295,116 @@ mod tests {
     #[test]
     fn draw_text_block_handles_empty_fonts_without_panicking() {
         let mut canvas = Pixmap::new(200, 100).unwrap();
-        let style = TextStyle {
-            font_size: 40.0,
-            min_font_size: 20.0,
-            tracking: 2.0,
-            color: [255, 255, 255, 255],
-            shadow_color: [0, 0, 0, 140],
-            shadow_offset: (0.0, 4.0),
-            shadow_blur: 6,
-            max_width: 180.0,
-            max_lines: 2,
-            line_height_factor: 1.15,
-            align: TextAlign::Left,
-        };
+        let style = sample_text_style(180.0, 2);
         let metrics = draw_text_block(&mut canvas, "华语电影", &[], 10.0, 20.0, &style);
         assert_eq!(metrics.line_count, 0);
+    }
+
+    #[test]
+    fn vector_text_renders_antialiased_pixels_with_shadow_kerning_and_fallback() {
+        let latin_font: CoverFontBytes = Arc::from(
+            build_test_ttf_bytes(
+                &[(' ', 300), ('A', 600), ('V', 600), ('…', 600)],
+                &[('A', 'V', -120)],
+            )
+            .into_boxed_slice(),
+        );
+        let cjk_font: CoverFontBytes =
+            Arc::from(build_test_ttf_bytes(&[('华', 1000), ('语', 1000)], &[]).into_boxed_slice());
+        let fonts = vec![latin_font, cjk_font];
+        let style = sample_text_style(520.0, 2);
+
+        // Negative kerning makes "AV" narrower than "AA".
+        let m_av = measure_text_block("AV", &fonts, &style);
+        let m_aa = measure_text_block("AA", &fonts, &style);
+        assert!(m_av.width > 0.0 && m_av.width < m_aa.width);
+
+        // Render mixed Latin + whitespace + CJK fallback + missing emoji cleanly.
+        let mut canvas = Pixmap::new(560, 140).unwrap();
+        let rendered = draw_text_block(&mut canvas, "AV 华语 🚀", &fonts, 16.0, 20.0, &style);
+        assert_eq!(rendered.line_count, 1);
+        assert!(rendered.width > m_av.width);
+        assert!(rendered.height >= style.font_size);
+
+        let mut opaque_white = 0usize;
+        let mut partial_alpha = 0usize;
+        for px in canvas.pixels() {
+            let a = px.alpha();
+            if a == 255 && px.red() > 240 && px.green() > 240 && px.blue() > 240 {
+                opaque_white += 1;
+            } else if a > 0 && a < 255 {
+                partial_alpha += 1;
+            }
+        }
+        assert!(
+            opaque_white > 100,
+            "expected solid glyph interior pixels, got {opaque_white}"
+        );
+        assert!(
+            partial_alpha > 40,
+            "expected anti-aliased edge and blurred shadow pixels, got {partial_alpha}"
+        );
+    }
+
+    #[test]
+    fn vector_text_wrapping_ellipsis_and_whitespace_behave_cleanly() {
+        let font: CoverFontBytes = Arc::from(
+            build_test_ttf_bytes(
+                &[
+                    (' ', 300),
+                    ('A', 600),
+                    ('B', 600),
+                    ('C', 600),
+                    ('D', 600),
+                    ('…', 600),
+                ],
+                &[],
+            )
+            .into_boxed_slice(),
+        );
+        let fonts = vec![font];
+
+        // Balanced 2-line word wrap when single line exceeds max_width.
+        let wrap_style = sample_text_style(160.0, 2);
+        let wrapped = measure_text_block("ABCD ABCD ABCD", &fonts, &wrap_style);
+        assert_eq!(wrapped.line_count, 2);
+        assert!(wrapped.width <= wrap_style.max_width);
+
+        // Single-line ellipsis truncation when even min_font_size exceeds narrow max_width.
+        let mut narrow_style = sample_text_style(48.0, 1);
+        narrow_style.min_font_size = 32.0;
+        let mut canvas = Pixmap::new(120, 80).unwrap();
+        let truncated = draw_text_block(
+            &mut canvas,
+            "ABCD ABCD ABCD",
+            &fonts,
+            8.0,
+            12.0,
+            &narrow_style,
+        );
+        assert_eq!(truncated.line_count, 1);
+        assert!(truncated.width <= narrow_style.max_width);
+
+        // Pure whitespace and unmapped outline-less characters never panic or draw stray pixels.
+        let mut blank_canvas = Pixmap::new(120, 80).unwrap();
+        let ws_metrics = draw_text_block(
+            &mut blank_canvas,
+            "   \t\n  ",
+            &fonts,
+            8.0,
+            12.0,
+            &wrap_style,
+        );
+        assert_eq!(ws_metrics.line_count, 0);
+        let zwsp_metrics = draw_text_block(
+            &mut blank_canvas,
+            "\u{200B}",
+            &fonts,
+            8.0,
+            12.0,
+            &wrap_style,
+        );
+        assert_eq!(zwsp_metrics.line_count, 1);
+        assert!(blank_canvas.pixels().iter().all(|px| px.alpha() == 0));
     }
 }

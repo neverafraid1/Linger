@@ -3,21 +3,18 @@
 use std::net::SocketAddr;
 
 use axum::{
-    body::Body,
     extract::{ConnectInfo, Extension, Path, State},
     http::{HeaderMap, Method, StatusCode, header},
     response::{IntoResponse, Response},
 };
 use emby_app::direct_link::DirectLinkRequestType;
 use emby_core::error::{AppError, AppResult};
-use emby_media::strm::{StrmRelayHandler, redact_media_url};
 
 use super::dto::media_protocol_for_path;
 use super::query::parse_item_resource_id;
 use crate::middleware::auth::AuthenticatedUser;
-use crate::routes::access::require_item_access;
+use crate::routes::access::require_item_with_permissions;
 use crate::routes::direct_link::{DirectLinkRequest, try_direct_link_redirect};
-use crate::routes::range::{OUT_OF_RANGE_MESSAGE, RangeRequest, parse_range_request};
 use crate::state::ApiState;
 
 // ── 文件下载 ──────────────────────────────────────────────────
@@ -56,26 +53,29 @@ pub(super) async fn serve_item_file(
     enforce_download_policy: bool,
 ) -> AppResult<Response> {
     let uid = parse_item_resource_id(&id)?;
-    let row = require_item_access(&state, auth.user_id, uid).await?;
-    if enforce_download_policy
-        && let Some(user_name) = crate::routes::access::policy_denied_user_name(
-            &state,
-            auth.user_id,
-            "EnableContentDownloading",
-        )
-        .await?
+    let (row, permissions) = require_item_with_permissions(&state, auth.user_id, uid).await?;
+    if (enforce_download_policy || !permissions.allows("EnableMediaPlayback"))
+        && let Some(user_name) = permissions
+            .denied_user_name(&state, auth.user_id, "EnableContentDownloading")
+            .await?
     {
+        let feature = if enforce_download_policy {
+            "DownloadContent"
+        } else {
+            "MediaPlayback"
+        };
         return Ok((
             StatusCode::FORBIDDEN,
             [(header::CONTENT_TYPE, "text/plain")],
-            format!("User {user_name} does not have access to DownloadContent feature."),
+            format!("User {user_name} does not have access to {feature} feature."),
         )
             .into_response());
     }
     if row.is_folder {
         return Err(AppError::NotFound("Item has no downloadable file".into()));
     }
-    let path = resolve_download_path(&row)
+    let path = row
+        .play_path()
         .ok_or_else(|| AppError::NotFound("Item has no file path".into()))?;
 
     if method == Method::GET
@@ -83,7 +83,7 @@ pub(super) async fn serve_item_file(
             &state,
             &auth,
             &row,
-            &path,
+            path,
             DirectLinkRequest {
                 request_type: DirectLinkRequestType::Download,
                 headers: &headers,
@@ -96,12 +96,19 @@ pub(super) async fn serve_item_file(
         return Ok(response);
     }
 
-    if is_remote_download_path(&path) {
+    if media_protocol_for_path(path).1 {
         let download_name = safe_remote_download_filename(&row);
-        return Ok(relay_remote_download(&state.strm_relay, &path, &download_name, headers).await);
+        return Ok(crate::media_io::relay_remote_media(
+            &state.strm_relay,
+            path,
+            "application/octet-stream",
+            headers,
+            Some(attachment_header(&download_name)),
+        )
+        .await);
     }
 
-    serve_local_download(&path, headers).await
+    serve_local_download(path, headers).await
 }
 
 pub(super) async fn serve_local_download(path: &str, headers: HeaderMap) -> AppResult<Response> {
@@ -135,93 +142,18 @@ pub(super) async fn serve_local_download(path: &str, headers: HeaderMap) -> AppR
         .filter(|name| !name.is_empty())
         .unwrap_or("download");
     let disposition = attachment_header(download_name);
-    let range_header = headers
-        .get(header::RANGE)
-        .and_then(|value| value.to_str().ok());
-
-    match range_header.map(|value| parse_range_request(value, file_size)) {
-        Some(RangeRequest::OutOfRange) => {
-            return Ok((
-                StatusCode::RANGE_NOT_SATISFIABLE,
-                [(header::CONTENT_TYPE, "text/plain")],
-                OUT_OF_RANGE_MESSAGE,
-            )
-                .into_response());
-        }
-        Some(RangeRequest::Valid { start, end }) => {
-            let file = tokio::fs::File::open(path).await.map_err(|e| {
-                AppError::IoError(std::io::Error::new(
-                    e.kind(),
-                    format!("Cannot open file: {e}"),
-                ))
-            })?;
-            let mut file = file;
-            use tokio::io::AsyncSeekExt;
-            file.seek(std::io::SeekFrom::Start(start))
-                .await
-                .map_err(|e| {
-                    AppError::IoError(std::io::Error::new(
-                        e.kind(),
-                        format!("Cannot seek file: {e}"),
-                    ))
-                })?;
-            let length = end - start + 1;
-            let stream = tokio_util::io::ReaderStream::with_capacity(
-                tokio::io::AsyncReadExt::take(file, length),
-                crate::media_io::MEDIA_STREAM_BUFFER_BYTES,
-            );
-            return Response::builder()
-                .status(StatusCode::PARTIAL_CONTENT)
-                .header(header::CONTENT_TYPE, content_type)
-                .header(header::CONTENT_DISPOSITION, disposition)
-                .header(header::CONTENT_LENGTH, length.to_string())
-                .header(
-                    header::CONTENT_RANGE,
-                    format!("bytes {start}-{end}/{file_size}"),
-                )
-                .header(header::ACCEPT_RANGES, "bytes")
-                .body(Body::from_stream(stream))
-                .map_err(|error| {
-                    AppError::InternalError(format!("Cannot build download response: {error}"))
-                });
-        }
-        Some(RangeRequest::Ignore) | None => {}
-    }
-
-    let file = tokio::fs::File::open(path).await.map_err(|e| {
-        AppError::IoError(std::io::Error::new(
-            e.kind(),
-            format!("Cannot open file: {e}"),
-        ))
-    })?;
-    let stream = tokio_util::io::ReaderStream::with_capacity(
-        file,
-        crate::media_io::MEDIA_STREAM_BUFFER_BYTES,
-    );
-    let body = axum::body::Body::from_stream(stream);
-
-    axum::response::Response::builder()
-        .status(StatusCode::OK)
-        .header(header::CONTENT_TYPE, content_type)
-        .header(header::CONTENT_DISPOSITION, disposition)
-        .header(header::ACCEPT_RANGES, "bytes")
-        .header(header::CONTENT_LENGTH, file_size.to_string())
-        .body(body)
-        .map_err(|error| {
-            AppError::InternalError(format!("Cannot build download response: {error}"))
+    crate::media_io::serve_local_media(path, file_size, content_type, headers, Some(disposition))
+        .await
+        .map_err(|(op, error)| {
+            AppError::IoError(std::io::Error::new(
+                error.kind(),
+                format!("Cannot {op} file: {error}"),
+            ))
         })
 }
 
 pub(super) fn attachment_header(path: &str) -> String {
     format!("attachment; filename=\"{}\"", urlencoding::encode(path))
-}
-
-pub(super) fn resolve_download_path(row: &emby_db::models::MediaItemRow) -> Option<String> {
-    row.play_path().map(str::to_string)
-}
-
-pub(super) fn is_remote_download_path(path: &str) -> bool {
-    media_protocol_for_path(path).1
 }
 
 pub(super) fn safe_remote_download_filename(row: &emby_db::models::MediaItemRow) -> String {
@@ -253,43 +185,5 @@ pub(super) fn safe_remote_download_filename(row: &emby_db::models::MediaItemRow)
         format!("{sanitized}.{container}")
     } else {
         sanitized
-    }
-}
-
-pub(super) async fn relay_remote_download(
-    relay: &StrmRelayHandler,
-    url: &str,
-    download_filename: &str,
-    headers: HeaderMap,
-) -> Response {
-    let range_header = headers.get(header::RANGE).and_then(|v| v.to_str().ok());
-    match relay.relay(url, range_header).await {
-        Ok(remote) => {
-            let status = StatusCode::from_u16(remote.status).unwrap_or(StatusCode::OK);
-            let mut builder = Response::builder()
-                .status(status)
-                .header(header::CONTENT_TYPE, remote.content_type)
-                .header(
-                    header::CONTENT_DISPOSITION,
-                    attachment_header(download_filename),
-                )
-                .header(header::ACCEPT_RANGES, "bytes");
-            if let Some(size) = remote.content_length {
-                builder = builder.header(header::CONTENT_LENGTH, size.to_string());
-            }
-            if let Some(range) = remote.content_range {
-                builder = builder.header(header::CONTENT_RANGE, range);
-            }
-            builder
-                .body(Body::from_stream(remote.stream))
-                .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
-        }
-        Err(err) => {
-            tracing::warn!(
-                "Remote STRM download failed for {}: {err}",
-                redact_media_url(url)
-            );
-            (StatusCode::BAD_GATEWAY, "Remote STRM source unavailable").into_response()
-        }
     }
 }

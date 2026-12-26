@@ -47,23 +47,58 @@ impl From<&DirectLinkContext> for CacheKey {
     }
 }
 
-struct Entry {
-    redirect: Arc<Redirect>,
+struct Entry<T> {
+    value: T,
     expires_at: Instant,
     last_used: u64,
 }
 
-#[derive(Clone)]
-struct NegativeEntry {
-    result: ResolverResult,
-    expires_at: Instant,
-    last_used: u64,
+impl<T: Clone> Entry<T> {
+    fn lookup(
+        entries: &mut HashMap<CacheKey, Self>,
+        sequence: &mut u64,
+        key: &CacheKey,
+        now: Instant,
+    ) -> Option<T> {
+        let entry = entries.get_mut(key)?;
+        if entry.expires_at <= now {
+            entries.remove(key);
+            return None;
+        }
+        *sequence += 1;
+        entry.last_used = *sequence;
+        Some(entry.value.clone())
+    }
+
+    fn put(
+        entries: &mut HashMap<CacheKey, Self>,
+        sequence: &mut u64,
+        key: CacheKey,
+        value: T,
+        expires_at: Instant,
+    ) {
+        *sequence += 1;
+        entries.insert(
+            key,
+            Self {
+                value,
+                expires_at,
+                last_used: *sequence,
+            },
+        );
+        if entries.len() > MAX_ENTRIES
+            && let Some((oldest, _)) = entries.iter().min_by_key(|(_, entry)| entry.last_used)
+        {
+            let oldest = oldest.clone();
+            entries.remove(&oldest);
+        }
+    }
 }
 
 #[derive(Default)]
 struct CacheState {
-    entries: HashMap<CacheKey, Entry>,
-    negative_entries: HashMap<CacheKey, NegativeEntry>,
+    entries: HashMap<CacheKey, Entry<Arc<Redirect>>>,
+    negative_entries: HashMap<CacheKey, Entry<ResolverResult>>,
     // A sequence number orders accesses even when the system clock has coarse resolution.
     sequence: u64,
     in_flight: HashMap<CacheKey, watch::Receiver<Option<ResolverResult>>>,
@@ -71,32 +106,14 @@ struct CacheState {
 
 impl CacheState {
     fn get(&mut self, key: &CacheKey, now: Instant) -> Option<Arc<Redirect>> {
-        let entry = self.entries.get_mut(key)?;
-        if entry.expires_at <= now {
-            self.entries.remove(key);
-            return None;
-        }
-        self.sequence += 1;
-        entry.last_used = self.sequence;
-        Some(entry.redirect.clone())
-    }
-
-    fn get_negative(&mut self, key: &CacheKey, now: Instant) -> Option<ResolverResult> {
-        let entry = self.negative_entries.get_mut(key)?;
-        if entry.expires_at <= now {
-            self.negative_entries.remove(key);
-            return None;
-        }
-        self.sequence += 1;
-        entry.last_used = self.sequence;
-        Some(entry.result.clone())
+        Entry::lookup(&mut self.entries, &mut self.sequence, key, now)
     }
 
     fn lookup_cached(&mut self, key: &CacheKey, now: Instant) -> Option<ResolverResult> {
         if let Some(redirect) = self.get(key, now) {
             return Some(Ok(Some(redirect)));
         }
-        self.get_negative(key, now)
+        Entry::lookup(&mut self.negative_entries, &mut self.sequence, key, now)
     }
 
     fn purge(&mut self, now: Instant) {
@@ -119,21 +136,13 @@ impl CacheState {
         let lifetime = Duration::from_secs(ttl.saturating_sub(margin).max(1));
         self.purge(now);
         self.negative_entries.remove(&key);
-        self.sequence += 1;
-        self.entries.insert(
+        Entry::put(
+            &mut self.entries,
+            &mut self.sequence,
             key,
-            Entry {
-                redirect,
-                expires_at: now + lifetime,
-                last_used: self.sequence,
-            },
+            redirect,
+            now + lifetime,
         );
-        if self.entries.len() > MAX_ENTRIES
-            && let Some((oldest, _)) = self.entries.iter().min_by_key(|(_, entry)| entry.last_used)
-        {
-            let oldest = oldest.clone();
-            self.entries.remove(&oldest);
-        }
     }
 
     fn insert_negative(
@@ -148,24 +157,13 @@ impl CacheState {
         }
         self.purge(now);
         self.entries.remove(&key);
-        self.sequence += 1;
-        self.negative_entries.insert(
+        Entry::put(
+            &mut self.negative_entries,
+            &mut self.sequence,
             key,
-            NegativeEntry {
-                result,
-                expires_at: now + ttl,
-                last_used: self.sequence,
-            },
+            result,
+            now + ttl,
         );
-        if self.negative_entries.len() > MAX_ENTRIES
-            && let Some((oldest, _)) = self
-                .negative_entries
-                .iter()
-                .min_by_key(|(_, entry)| entry.last_used)
-        {
-            let oldest = oldest.clone();
-            self.negative_entries.remove(&oldest);
-        }
     }
 
     fn insert_fallback(&mut self, key: CacheKey, config: &DirectLinkConfig, now: Instant) {
@@ -251,28 +249,8 @@ impl Cache {
         key: CacheKey,
         request: impl Future<Output = ResolverResult>,
     ) -> ResolverResult {
-        match self.lookup(key) {
-            Lookup::Hit(cached) => cached,
-            Lookup::Follow(mut receiver) => {
-                let _ = receiver.changed().await;
-                receiver
-                    .borrow()
-                    .clone()
-                    .unwrap_or_else(|| Err("Direct-link resolver request cancelled".into()))
-            }
-            Lookup::Lead(leader) => {
-                let result = request.await;
-                if let Ok(Some(redirect)) = &result {
-                    lock_unpoisoned(leader.state).insert(
-                        leader.key.clone(),
-                        redirect.clone(),
-                        Instant::now(),
-                    );
-                }
-                let _ = leader.sender.send(Some(result.clone()));
-                result
-            }
-        }
+        self.resolve_with_config(key, &DirectLinkConfig::default(), request)
+            .await
     }
 
     pub(super) async fn resolve_with_config(
@@ -339,10 +317,8 @@ mod tests {
 
     fn redirect(ttl_seconds: u64) -> Arc<Redirect> {
         Arc::new(Redirect {
-            link: ResolvedDirectLink {
-                url: "https://cdn.example.com/video".into(),
-                headers: vec![],
-            },
+            link: ResolvedDirectLink::new("https://cdn.example.com/video", &HashMap::new())
+                .unwrap(),
             target_host: "https://cdn.example.com".into(),
             ttl_seconds,
         })

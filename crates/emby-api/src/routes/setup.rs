@@ -79,6 +79,7 @@ async fn create_initial_administrator(
     let policy = default_user_policy();
     let mut policy = policy.as_object().cloned().unwrap_or_default();
     policy.insert("IsAdministrator".into(), Value::Bool(true));
+    policy.insert("EnableContentDownloading".into(), Value::Bool(true));
     let policy = Value::Object(policy);
     let configuration = default_user_configuration();
 

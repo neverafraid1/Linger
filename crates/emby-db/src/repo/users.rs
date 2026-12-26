@@ -170,11 +170,11 @@ async fn insert_user_row<'e, E>(
     password_hash: &str,
     policy: &JsonValue,
     configuration: &JsonValue,
-) -> AppResult<Uuid>
+) -> AppResult<UserRow>
 where
     E: sqlx::Executor<'e, Database = sqlx::Postgres>,
 {
-    let id: Uuid = sqlx::query_scalar(
+    let row = sqlx::query_as::<_, UserRow>(trusted_sql!(
         r#"INSERT INTO users (name, password_hash, policy, configuration, is_disabled)
            VALUES (
                $1, $2, $3, $4,
@@ -184,15 +184,15 @@ where
                    ELSE FALSE
                END
            )
-           RETURNING id"#,
-    )
+           RETURNING {SELECT_COLS}"#
+    ))
     .bind(name)
     .bind(password_hash)
     .bind(policy)
     .bind(configuration)
     .fetch_one(executor)
     .await?;
-    Ok(id)
+    Ok(row)
 }
 
 pub async fn insert(
@@ -202,7 +202,11 @@ pub async fn insert(
     policy: &JsonValue,
     configuration: &JsonValue,
 ) -> AppResult<Uuid> {
-    insert_user_row(pool, name, password_hash, policy, configuration).await
+    Ok(
+        insert_user_row(pool, name, password_hash, policy, configuration)
+            .await?
+            .id,
+    )
 }
 
 /// Atomically create a user and optionally copy `user_item_data` playstate
@@ -214,29 +218,30 @@ pub async fn create_with_optional_playstate_copy(
     policy: &JsonValue,
     configuration: &JsonValue,
     copy_playstate_from: Option<Uuid>,
-) -> AppResult<Uuid> {
+) -> AppResult<UserRow> {
+    let Some(source_user_id) = copy_playstate_from else {
+        return insert_user_row(pool, name, password_hash, policy, configuration).await;
+    };
     let mut tx = pool.begin().await?;
-    let id = insert_user_row(&mut *tx, name, password_hash, policy, configuration).await?;
-    if let Some(source_user_id) = copy_playstate_from {
-        sqlx::query(
-            r#"INSERT INTO user_item_data (
-                    user_id, data_key, playback_position_ticks, play_count,
-                    is_favorite, played, last_played_date, rating, hide_from_resume,
-                    playback_position_updated_at
-                )
-                SELECT $2, data_key, playback_position_ticks, play_count,
-                       is_favorite, played, last_played_date, rating, hide_from_resume,
-                       playback_position_updated_at
-                FROM user_item_data
-                WHERE user_id = $1"#,
-        )
-        .bind(source_user_id)
-        .bind(id)
-        .execute(&mut *tx)
-        .await?;
-    }
+    let row = insert_user_row(&mut *tx, name, password_hash, policy, configuration).await?;
+    sqlx::query(
+        r#"INSERT INTO user_item_data (
+                user_id, data_key, playback_position_ticks, play_count,
+                is_favorite, played, last_played_date, rating, hide_from_resume,
+                playback_position_updated_at
+            )
+            SELECT $2, data_key, playback_position_ticks, play_count,
+                   is_favorite, played, last_played_date, rating, hide_from_resume,
+                   playback_position_updated_at
+            FROM user_item_data
+            WHERE user_id = $1"#,
+    )
+    .bind(source_user_id)
+    .bind(row.id)
+    .execute(&mut *tx)
+    .await?;
     tx.commit().await?;
-    Ok(id)
+    Ok(row)
 }
 
 pub async fn update_password(pool: &PgPool, id: Uuid, password_hash: &str) -> AppResult<()> {
@@ -249,32 +254,81 @@ pub async fn update_password(pool: &PgPool, id: Uuid, password_hash: &str) -> Ap
 }
 
 pub async fn update_policy(pool: &PgPool, id: Uuid, policy: &JsonValue) -> AppResult<()> {
-    persist_policy(pool, id, policy).await
+    persist_user_json(pool, id, UserJsonUpdate::Policy(policy))
+        .await
+        .map(|_| ())
 }
 
-async fn persist_policy<'e, E>(executor: E, id: Uuid, policy: &JsonValue) -> AppResult<()>
+/// Atomically set `policy.AuthenticationProviderId` in PostgreSQL without
+/// overwriting any other concurrent `policy` JSONB fields. Returns `Some(UserRow)`
+/// when the field was missing or distinct and was updated, or `None` when no
+/// update was needed (or the user no longer exists).
+pub async fn ensure_authentication_provider_id(
+    pool: &PgPool,
+    id: Uuid,
+    provider_id: &str,
+) -> AppResult<Option<UserRow>> {
+    let row = sqlx::query_as::<_, UserRow>(trusted_sql!(
+        "UPDATE users \
+         SET policy = jsonb_set( \
+             CASE WHEN jsonb_typeof(policy) = 'object' THEN policy ELSE '{{}}'::jsonb END, \
+             '{{AuthenticationProviderId}}', \
+             to_jsonb($2::text), \
+             true \
+         ) \
+         WHERE id = $1 \
+           AND ( \
+               jsonb_typeof(policy) <> 'object' \
+               OR policy->>'AuthenticationProviderId' IS DISTINCT FROM $2 \
+           ) \
+         RETURNING {SELECT_COLS}"
+    ))
+    .bind(id)
+    .bind(provider_id)
+    .fetch_optional(pool)
+    .await?;
+    Ok(row)
+}
+
+enum UserJsonUpdate<'a> {
+    Policy(&'a JsonValue),
+    Configuration(&'a JsonValue, Option<&'a str>),
+}
+
+async fn persist_user_json<'e, E>(
+    executor: E,
+    id: Uuid,
+    update: UserJsonUpdate<'_>,
+) -> AppResult<Option<UserRow>>
 where
     E: sqlx::Executor<'e, Database = sqlx::Postgres>,
 {
-    sqlx::query(
-        r#"UPDATE users
-           SET policy = $2,
-               is_disabled = CASE
-                   WHEN jsonb_typeof($2->'IsDisabled') = 'boolean'
-                   THEN ($2->>'IsDisabled')::boolean
-                   ELSE FALSE
-               END
-           WHERE id = $1"#,
-    )
+    let (assignment, value, name) = match update {
+        UserJsonUpdate::Policy(policy) => (
+            "policy = $2, is_disabled = CASE WHEN jsonb_typeof($2->'IsDisabled') = 'boolean'
+                THEN ($2->>'IsDisabled')::boolean ELSE FALSE END",
+            policy,
+            None,
+        ),
+        UserJsonUpdate::Configuration(config, name) => (
+            "configuration = $2, name = COALESCE($3, name)",
+            config,
+            Some(name),
+        ),
+    };
+    let mut query = sqlx::query_as::<_, UserRow>(trusted_sql!(
+        "UPDATE users SET {assignment} WHERE id = $1 RETURNING {SELECT_COLS}"
+    ))
     .bind(id)
-    .bind(policy)
-    .execute(executor)
-    .await?;
-    Ok(())
+    .bind(value);
+    if let Some(name) = name {
+        query = query.bind(name);
+    }
+    Ok(query.fetch_optional(executor).await?)
 }
 
 pub enum UpdateUserPolicyResult {
-    Updated,
+    Updated(UserRow),
     NotFound,
     LastActiveAdmin,
 }
@@ -347,8 +401,10 @@ async fn apply_policy_and_revoke_sessions_in_tx(
     policy: &JsonValue,
     revoke_all_tokens: bool,
     enabled_devices: Option<&[String]>,
-) -> AppResult<()> {
-    persist_policy(&mut **tx, id, policy).await?;
+) -> AppResult<UserRow> {
+    let row = persist_user_json(&mut **tx, id, UserJsonUpdate::Policy(policy))
+        .await?
+        .ok_or(sqlx::Error::RowNotFound)?;
 
     if revoke_all_tokens {
         sqlx::query(
@@ -391,7 +447,7 @@ async fn apply_policy_and_revoke_sessions_in_tx(
         .execute(&mut **tx)
         .await?;
     }
-    Ok(())
+    Ok(row)
 }
 
 /// Atomically persist a policy update while guaranteeing the server never loses
@@ -419,10 +475,16 @@ pub async fn update_policy_and_revoke_sessions_guarded(
         return Ok(UpdateUserPolicyResult::LastActiveAdmin);
     }
 
-    apply_policy_and_revoke_sessions_in_tx(&mut tx, id, policy, revoke_all_tokens, enabled_devices)
-        .await?;
+    let row = apply_policy_and_revoke_sessions_in_tx(
+        &mut tx,
+        id,
+        policy,
+        revoke_all_tokens,
+        enabled_devices,
+    )
+    .await?;
     tx.commit().await?;
-    Ok(UpdateUserPolicyResult::Updated)
+    Ok(UpdateUserPolicyResult::Updated(row))
 }
 
 /// Atomically read, mutate, and persist a user's `configuration` JSONB under a
@@ -457,14 +519,14 @@ where
         return Ok(false);
     };
     mutate(&mut configuration);
-    sqlx::query("UPDATE users SET name = COALESCE($2, name), configuration = $3 WHERE id = $1")
-        .bind(id)
-        .bind(name)
-        .bind(&configuration)
-        .execute(&mut *tx)
-        .await?;
+    let updated = persist_user_json(
+        &mut *tx,
+        id,
+        UserJsonUpdate::Configuration(&configuration, name),
+    )
+    .await?;
     tx.commit().await?;
-    Ok(true)
+    Ok(updated.is_some())
 }
 
 pub async fn touch_login(pool: &PgPool, id: Uuid) -> AppResult<()> {
@@ -479,11 +541,21 @@ async fn delete_user_and_images_in_tx(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     id: Uuid,
 ) -> AppResult<Vec<String>> {
-    let removed_images: Vec<String> =
+    let mut removed_images: Vec<String> =
         sqlx::query_scalar("DELETE FROM user_images WHERE user_id = $1 RETURNING path")
             .bind(id)
             .fetch_all(&mut **tx)
             .await?;
+    let removed_collection_images: Vec<String> = sqlx::query_scalar(
+        r#"DELETE FROM images
+           WHERE owner_type = 'Collection'
+             AND owner_id IN (SELECT id FROM collections WHERE user_id = $1)
+           RETURNING path"#,
+    )
+    .bind(id)
+    .fetch_all(&mut **tx)
+    .await?;
+    removed_images.extend(removed_collection_images);
     sqlx::query("DELETE FROM users WHERE id = $1")
         .bind(id)
         .execute(&mut **tx)
@@ -521,6 +593,13 @@ pub enum InitialAdminCreateResult {
     Created(Uuid),
     AlreadyInitialized,
     DuplicateUsername,
+}
+
+pub async fn get_policy(pool: &PgPool, id: Uuid) -> AppResult<Option<JsonValue>> {
+    Ok(sqlx::query_scalar("SELECT policy FROM users WHERE id = $1")
+        .bind(id)
+        .fetch_optional(pool)
+        .await?)
 }
 
 pub async fn get_name_by_id(pool: &PgPool, id: Uuid) -> AppResult<Option<String>> {

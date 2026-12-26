@@ -4,6 +4,8 @@ mod cache;
 mod client;
 mod config;
 
+use reqwest::header::{HeaderMap, HeaderValue};
+use std::collections::HashMap;
 use std::fmt;
 use std::net::IpAddr;
 use std::sync::Arc;
@@ -61,8 +63,36 @@ pub struct DirectLinkContext {
 
 #[derive(Clone, PartialEq, Eq)]
 pub struct ResolvedDirectLink {
-    pub url: String,
-    pub headers: Vec<(String, String)>,
+    location: HeaderValue,
+    headers: HeaderMap,
+}
+
+impl ResolvedDirectLink {
+    pub fn new(url: &str, headers: &HashMap<String, String>) -> Result<Self, String> {
+        let parsed = config::http_url(url).map_err(|_| "Invalid redirect URL")?;
+        Self::from_url(url, &parsed, headers)
+    }
+
+    fn from_url(
+        url: &str,
+        parsed: &reqwest::Url,
+        headers: &HashMap<String, String>,
+    ) -> Result<Self, String> {
+        let encoded = if url.is_ascii() { url } else { parsed.as_str() };
+        if encoded.len() > 8192 || url.len() > 8192 {
+            return Err("Redirect URL exceeds 8192 bytes".into());
+        }
+        let mut location = HeaderValue::from_str(encoded).map_err(|_| "Invalid redirect URL")?;
+        location.set_sensitive(true);
+        Ok(Self {
+            location,
+            headers: config::checked_headers(headers, true)?,
+        })
+    }
+
+    pub fn into_headers(self) -> (HeaderValue, HeaderMap) {
+        (self.location, self.headers)
+    }
 }
 
 impl fmt::Debug for ResolvedDirectLink {

@@ -894,6 +894,7 @@ async fn parental_rating_and_tag_policies_enforced_across_counts_persons_playlis
             .find(|item| item["Name"] == name)
             .expect("visible collection missing");
         assert_eq!(entry["CanDelete"], can_manage);
+        assert!(entry.get("LinlangIsPrivateCollection").is_none());
         let _ = emby_db::repo::collections::delete(&pool, id).await;
     }
 
@@ -980,15 +981,23 @@ async fn private_collection_owner_can_delete_own_collection_but_not_shared_or_ot
     .await
     .unwrap();
 
-    let owned_col_id = emby_db::repo::collections::insert_with_items(
-        &pool,
-        &format!("Owned Col {suffix}"),
-        Some(owner_id),
-        &[movie_id],
-        false,
-    )
-    .await
-    .unwrap();
+    let created = app
+        .post_auth(
+            &format!("/Collections?Name=Owned-{suffix}&Ids={movie_id}"),
+            &owner_token,
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(created.status(), 200);
+    let created: Value = created.json().await.unwrap();
+    let owned_col_id: i64 = created["Id"].as_str().unwrap().parse().unwrap();
+    assert_eq!(
+        emby_db::repo::collections::get_item_ids(&pool, owned_col_id)
+            .await
+            .unwrap(),
+        vec![movie_id]
+    );
     let shared_col_id = emby_db::repo::collections::insert_with_items(
         &pool,
         &format!("Shared Col {suffix}"),
@@ -1007,6 +1016,45 @@ async fn private_collection_owner_can_delete_own_collection_but_not_shared_or_ot
     )
     .await
     .unwrap();
+
+    let (admin_id, admin_token, _) = app
+        .create_and_login_user(&pool, &format!("col-admin-{suffix}"), true)
+        .await;
+    let private = app
+        .post_auth(
+            &format!("/Collections?Name=Private-{suffix}&Ids={movie_id}"),
+            &admin_token,
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(private.status(), 200);
+    let private: Value = private.json().await.unwrap();
+    let private_id = private["Id"].as_str().unwrap();
+    let browse = app
+        .get_auth(
+            &format!(
+                "/Items?UserId={admin_id}&IncludeItemTypes=BoxSet&Recursive=true&Ids={private_id},{shared_col_id}&Fields=CanDelete,LinlangIsPrivateCollection"
+            ),
+            &admin_token,
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(browse.status(), 200);
+    let browse: Value = browse.json().await.unwrap();
+    let rows = browse["Items"].as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    for (id, private) in [
+        (private_id.to_owned(), true),
+        (shared_col_id.to_string(), false),
+    ] {
+        let item = rows.iter().find(|row| row["Id"] == id).unwrap();
+        assert_eq!(item["LinlangIsPrivateCollection"], private);
+        if private {
+            assert_eq!(item["CanDelete"], true);
+        }
+    }
 
     let owned_pub = owned_col_id;
     let shared_pub = shared_col_id;
@@ -1051,6 +1099,8 @@ async fn private_collection_owner_can_delete_own_collection_but_not_shared_or_ot
     );
 
     // Cleanup
+    let _ = emby_db::repo::collections::delete(&pool, private_id.parse().unwrap()).await;
+    let _ = emby_db::repo::users::delete(&pool, admin_id).await;
     let _ = emby_db::repo::collections::delete(&pool, shared_col_id).await;
     let _ = emby_db::repo::collections::delete(&pool, other_col_id).await;
     let _ = emby_db::repo::items::delete(&pool, movie_id).await;

@@ -1,6 +1,7 @@
 import { Fragment, useRef, useState } from 'react'
 import { Globe, Info, Laptop, Pencil, Smartphone, Tv } from 'lucide-react'
 import { api, type Device } from '../api'
+import { pageAfterRemoval } from '../lib/pagination'
 import { useFeedback } from '../components/Feedback'
 import { Button, DeleteIconButton, RefreshButton } from '../components/ui/button'
 import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from '../components/ui/dialog'
@@ -48,7 +49,7 @@ export default function DevicesPage() {
       remove: () => api.deleteDevice(device.Id),
       onSuccess: () => {
         toast.success('已删除设备')
-        const nextPage = devices.length === 1 && page > 0 ? page - 1 : page
+        const nextPage = pageAfterRemoval(page, devices.length)
         load(nextPage)
       },
     })
@@ -79,7 +80,7 @@ export default function DevicesPage() {
     } catch (e) {
       if (seq !== editSeqRef.current) return
       closeEdit()
-      toast.error(e instanceof Error ? e.message : '读取选项失败')
+      toast.exception(e, '读取选项失败')
     }
   }
 
@@ -101,7 +102,7 @@ export default function DevicesPage() {
       }
       toast.success('已保存')
     } catch (e) {
-      toast.error(e instanceof Error ? e.message : '保存失败')
+      toast.exception(e, '保存失败')
     } finally {
       setSaving(false)
     }
@@ -116,7 +117,7 @@ export default function DevicesPage() {
       if (seq === detailSeqRef.current) setDetail(info)
     } catch (e) {
       if (seq === detailSeqRef.current) {
-        toast.error(e instanceof Error ? e.message : '读取详情失败')
+        toast.exception(e, '读取详情失败')
         closeDetail()
       }
     } finally {

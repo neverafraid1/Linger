@@ -36,59 +36,7 @@ pub struct NotificationServiceInfo {
     pub setup_module_url: String,
 }
 
-/// Emby `UserNotificationInfo` schema (`openapi.json`) with write-only Linlang
-/// custom HTTP header extensions. Standard `Options` strictly remains a
-/// `Record<string, string>` map.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "PascalCase")]
-pub struct UserNotificationInfo {
-    #[serde(default = "default_notifier_key")]
-    pub notifier_key: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub setup_module_url: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub service_name: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub plugin_id: Option<String>,
-    #[serde(default)]
-    pub friendly_name: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub id: Option<String>,
-    #[serde(default = "default_true")]
-    pub enabled: bool,
-    #[serde(default)]
-    pub user_ids: Vec<String>,
-    #[serde(default)]
-    pub device_ids: Vec<String>,
-    #[serde(
-        default,
-        deserialize_with = "crate::resource_ids::deserialize_media_id_vec"
-    )]
-    pub library_ids: Vec<String>,
-    #[serde(default)]
-    pub event_ids: Vec<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub user_id: Option<String>,
-    #[serde(default)]
-    pub is_self_notification: bool,
-    #[serde(default = "default_true")]
-    pub group_items: bool,
-    #[serde(default)]
-    pub options: HashMap<String, String>,
-    /// Write-only custom HTTP headers sent by Admin UI on create/update/test.
-    /// Never echoed back in GET responses.
-    #[serde(default, skip_serializing)]
-    pub custom_headers: Option<HashMap<String, String>>,
-    /// Write-only flag to clear persisted custom HTTP headers on update/test.
-    #[serde(default, skip_serializing)]
-    pub clear_custom_headers: Option<bool>,
-    /// Read-only indicator showing whether custom headers are configured.
-    #[serde(skip_serializing_if = "Option::is_none", default)]
-    pub has_custom_headers: Option<bool>,
-    /// Read-only list of configured custom header names (never values).
-    #[serde(skip_serializing_if = "Vec::is_empty", default)]
-    pub custom_header_names: Vec<String>,
-}
+pub use emby_dto::admin::UserNotificationInfo;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "PascalCase")]
@@ -104,14 +52,6 @@ pub struct NotificationSamplePart {
 pub struct NotificationSampleInfo {
     pub content_type: String,
     pub parts: Vec<NotificationSamplePart>,
-}
-
-fn default_notifier_key() -> String {
-    NOTIFIER_KEY.to_string()
-}
-
-fn default_true() -> bool {
-    true
 }
 
 fn category(id: &str, name: &str, events: &[(&str, &str)]) -> NotificationCategoryInfo {

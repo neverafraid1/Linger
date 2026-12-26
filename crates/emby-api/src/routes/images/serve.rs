@@ -160,117 +160,40 @@ pub(super) async fn image_info_dimensions(row: &ImageRow) -> Option<(i32, i32)> 
     }
 }
 
+#[derive(Deserialize)]
+pub(super) struct ItemImagePath {
+    id: String,
+    image_type: String,
+    #[serde(default)]
+    index: i32,
+    tag: Option<String>,
+    format: Option<String>,
+    max_width: Option<String>,
+    max_height: Option<String>,
+    // Emby also sends playback percentages and unplayed counts, which we ignore.
+}
+
 pub(super) async fn serve_item_image(
     method: Method,
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
     headers: HeaderMap,
-    Path((id, image_type)): Path<(String, String)>,
-    Query(q): Query<ImageQuery>,
+    Path(path): Path<ItemImagePath>,
+    Query(mut q): Query<ImageQuery>,
 ) -> Response {
+    if let (Some(tag), Some(format), Some(width), Some(height)) =
+        (path.tag, path.format, path.max_width, path.max_height)
+    {
+        q = q.with_path_options(tag, format, width, height);
+    }
     serve_image(
         &state,
         auth.user_id,
         auth.is_admin,
-        &id,
-        &image_type,
-        0,
+        &path.id,
+        &path.image_type,
+        path.index,
         q,
-        &headers,
-        method != Method::HEAD,
-    )
-    .await
-}
-
-pub(super) async fn serve_item_image_by_index(
-    method: Method,
-    State(state): State<ApiState>,
-    Extension(auth): Extension<AuthenticatedUser>,
-    headers: HeaderMap,
-    Path((id, image_type, index)): Path<(String, String, i32)>,
-    Query(q): Query<ImageQuery>,
-) -> Response {
-    serve_image(
-        &state,
-        auth.user_id,
-        auth.is_admin,
-        &id,
-        &image_type,
-        index,
-        q,
-        &headers,
-        method != Method::HEAD,
-    )
-    .await
-}
-
-type ImageParamsPath = (
-    String,
-    String,
-    i32,
-    String,
-    String,
-    String,
-    String,
-    String,
-    String,
-);
-
-type ImagePlayedPercentagePath = (
-    String,
-    String,
-    i32,
-    String,
-    String,
-    String,
-    String,
-    String,
-    String,
-    String,
-);
-
-pub(super) async fn serve_item_image_with_params(
-    method: Method,
-    State(state): State<ApiState>,
-    Extension(auth): Extension<AuthenticatedUser>,
-    headers: HeaderMap,
-    Path((id, image_type, index, tag, format, max_width, max_height, _pct, _unplayed)): Path<
-        ImageParamsPath,
-    >,
-    Query(q): Query<ImageQuery>,
-) -> Response {
-    serve_image(
-        &state,
-        auth.user_id,
-        auth.is_admin,
-        &id,
-        &image_type,
-        index,
-        q.with_path_options(tag, format, max_width, max_height),
-        &headers,
-        method != Method::HEAD,
-    )
-    .await
-}
-
-pub(super) async fn serve_item_image_with_played_percentage(
-    method: Method,
-    State(state): State<ApiState>,
-    Extension(auth): Extension<AuthenticatedUser>,
-    headers: HeaderMap,
-    Path((id, image_type, index, tag, format, max_width, max_height, _pct, _unplayed, _played)): Path<
-        ImagePlayedPercentagePath,
-    >,
-    Query(q): Query<ImageQuery>,
-) -> Response {
-    serve_image(
-        &state,
-        auth.user_id,
-        auth.is_admin,
-        &id,
-        &image_type,
-        index,
-        q.with_path_options(tag, format, max_width, max_height),
         &headers,
         method != Method::HEAD,
     )
@@ -775,18 +698,16 @@ impl ImageFile<'_> {
             Ok(dims) => dims,
             Err(error) => return self.header_error(error),
         };
-        let plan = plan_render(dims, self.mime, q).unwrap_or(RenderPlan::Original);
-        let etag_tag = effective_etag_tag(self.tag, plan);
-        let cache_control = image_cache_control_for_query(q, self.tag);
-        if let Some(response) = not_modified_image_response_with_cache_control(
-            request_headers,
-            &etag_tag,
+        let PreparedImageVariant {
+            plan,
+            key,
+            etag_tag,
             cache_control,
-        ) {
-            return LocalImageOutcome::Served(response);
-        }
-
-        let Some(key) = canonical_v2_cache_key(self.tag, plan) else {
+        } = match PreparedImageVariant::prepare(dims, self.mime, self.tag, q, request_headers) {
+            Ok(variant) => variant,
+            Err(response) => return LocalImageOutcome::Served(*response),
+        };
+        let Some(key) = key else {
             return self.original(&etag_tag, cache_control, include_body).await;
         };
         let mut retried = false;

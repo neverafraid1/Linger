@@ -17,6 +17,7 @@ import {
   type ItemCounts,
   type Library as ApiLibrary,
 } from '../api'
+import { useCurrentUser } from '../lib/useCurrentUser'
 import { itemImageUrl } from '../lib/format'
 import { useFeedback } from '../components/Feedback'
 import ItemDetailModal, {
@@ -150,6 +151,7 @@ function ItemCard({ item, onClick, onContextMenu }: {
 
 export default function MediaPage() {
   const { toast } = useFeedback()
+  const { isAdmin } = useCurrentUser()
   const [searchParams, setSearchParams] = useSearchParams()
   const location = useLocation()
   const navigate = useNavigate()
@@ -185,7 +187,7 @@ export default function MediaPage() {
   const [sortOrder, setSortOrder] = useState<'Ascending' | 'Descending'>('Ascending')
   const [search, setSearch] = useState('')
   const [searchInput, setSearchInput] = useState('')
-  const [detailModal, setDetailModal] = useState<{ id: string; item?: BaseItem; tab: DetailTab } | null>(null)
+  const [detailModal, setDetailModal] = useState<{ id: string; item?: BaseItem; full?: boolean; tab: DetailTab } | null>(null)
   const [navigation, setNavigation] = useState<NavigationItem[]>(() => (
     initialPreview && initialParentIds.length === 1
       ? [{ Id: initialPreview.Id, Name: initialPreview.Name, Type: initialPreview.Type }]
@@ -195,6 +197,7 @@ export default function MediaPage() {
   const [contextMenu, setContextMenu] = useState<{ item: BaseItem; library?: Library; x: number; y: number } | null>(null)
   const [errorMsg, setErrorMsg] = useState('')
   const [navigationError, setNavigationError] = useState('')
+  const deepLinkParent = useRef<BaseItem | null>(null)
   const [navigationAttempt, setNavigationAttempt] = useState(0)
   const listRequest = useRef(0)
   const sectionRequests = useRef<Record<string, number>>({})
@@ -283,6 +286,10 @@ export default function MediaPage() {
       return current.slice(0, matching)
     })
 
+    // A plain item link may already have resolved this series or season before the redirect.
+    const resolved = deepLinkParent.current
+    deepLinkParent.current = null
+    if (parentIds.length === 1 && resolved?.Id === parentIds[0]) return
     let cancelled = false
     Promise.all(parentIds.map(id => api.getItem(id, ITEM_FIELDS)))
       .then(parents => {
@@ -325,17 +332,18 @@ export default function MediaPage() {
           setSearch('')
           setSearchInput('')
           setNavigation([{ Id: mediaItem.Id, Name: mediaItem.Name, Type: mediaItem.Type }])
+          deepLinkParent.current = mediaItem
           setParentDetail(mediaItem)
           setPage(0)
           const nextParams = withoutNavigationParams(searchParams)
           nextParams.append('parent', mediaItem.Id)
           setSearchParams(nextParams, { replace: true })
         } else {
-          setDetailModal({ id: mediaItem.Id, item: mediaItem, tab: requestedDetailTab })
+          setDetailModal({ id: mediaItem.Id, item: mediaItem, full: true, tab: requestedDetailTab })
         }
       })
       .catch(error => {
-        if (!cancelled) toast.error(error instanceof Error ? error.message : '加载媒体详情失败')
+        if (!cancelled) toast.exception(error, '加载媒体详情失败')
       })
     return () => { cancelled = true }
   }, [requestedItemId, requestedDetailMode, requestedDetailTab, requestedLibraryId, searchParams, setSearchParams, toast])
@@ -472,7 +480,7 @@ export default function MediaPage() {
         : section))
     } catch (error) {
       if (sectionRequests.current[library.Id] === request) {
-        toast.error(error instanceof Error ? error.message : '加载媒体库失败')
+        toast.exception(error, '加载媒体库失败')
       }
     }
   }
@@ -645,7 +653,7 @@ export default function MediaPage() {
       toast.info(replaceAll ? '重新刮削请求已提交' : '刷新元数据请求已提交')
     } catch (e) {
       pendingContextRefreshes.current.delete(item.Id)
-      toast.error(e instanceof Error ? e.message : '刷新失败')
+      toast.exception(e, '刷新失败')
     }
   }
 
@@ -665,7 +673,7 @@ export default function MediaPage() {
       if (showLibrarySections) loadLibrarySections()
       else loadItems(page)
     } catch (error) {
-      toast.error(error instanceof Error ? error.message : '更新用户状态失败')
+      toast.exception(error, '更新用户状态失败')
     }
   }
 
@@ -723,7 +731,6 @@ export default function MediaPage() {
     handleRefresh()
   }
 
-  const isAdmin = api.getCachedUserSummary()?.isAdmin === true
   const totalPages = Math.ceil(total / PAGE_SIZE)
   const hasVisibleContent = showLibrarySections
     ? librarySections.some(section => section.items.length > 0)
@@ -1013,8 +1020,10 @@ export default function MediaPage() {
 
       {detailModal && (
         <ItemDetailModal
+          key={detailModal.id}
           itemId={detailModal.id}
           initialItem={detailModal.item}
+          initialItemComplete={detailModal.full}
           initialTab={detailModal.tab}
           onClose={closeItemDetail}
           onRefresh={handleDetailRefresh}

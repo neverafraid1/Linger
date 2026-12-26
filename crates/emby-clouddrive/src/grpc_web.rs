@@ -108,31 +108,69 @@ pub fn encode_data_frame(payload: &[u8]) -> Vec<u8> {
 /// requiring an explicit, valid `grpc-status: 0` trailer frame.
 #[cfg(test)]
 pub fn parse_frames<T: ProtoDecode>(body: &[u8]) -> Result<Vec<T>, GrpcWebError> {
-    let mut decoder = FrameDecoder::new(MAX_GRPC_WEB_FRAME_BYTES);
-    decoder.push(body);
+    let mut decoder = FiniteResponse::new(None);
     let mut messages = Vec::new();
-    let mut saw_ok_status = false;
-    while let Some(frame) = decoder.next_frame()? {
-        match frame {
-            DecodedFrame::Data(bytes) => {
-                messages.push(T::decode(&bytes)?);
-            }
-            DecodedFrame::Trailer(block) => {
-                if check_trailer_block(&block)? == Some(GrpcStatus::Ok) {
-                    saw_ok_status = true;
+    decoder.push(body, |message| {
+        messages.push(message);
+        Ok(())
+    })?;
+    decoder.finish()?;
+    Ok(messages)
+}
+
+struct FiniteResponse {
+    decoder: FrameDecoder,
+    saw_ok_status: bool,
+    saw_trailer_frame: bool,
+}
+
+impl FiniteResponse {
+    fn new(status: Option<GrpcStatus>) -> Self {
+        Self {
+            decoder: FrameDecoder::new(MAX_GRPC_WEB_FRAME_BYTES),
+            saw_ok_status: status == Some(GrpcStatus::Ok),
+            saw_trailer_frame: false,
+        }
+    }
+
+    fn push<Rep: ProtoDecode>(
+        &mut self,
+        chunk: &[u8],
+        mut on_message: impl FnMut(Rep) -> Result<(), GrpcWebError>,
+    ) -> Result<(), GrpcWebError> {
+        self.decoder.push(chunk);
+        while let Some(frame) = self.decoder.next_frame()? {
+            match frame {
+                DecodedFrame::Data(bytes) => {
+                    if self.saw_trailer_frame {
+                        return Err(GrpcWebError::Framing(
+                            "unexpected data frame after gRPC-Web trailer".into(),
+                        ));
+                    }
+                    on_message(Rep::decode(&bytes)?)?;
+                }
+                DecodedFrame::Trailer(block) => {
+                    self.saw_trailer_frame = true;
+                    if check_trailer_block(&block)? == Some(GrpcStatus::Ok) {
+                        self.saw_ok_status = true;
+                    }
                 }
             }
         }
+        Ok(())
     }
-    if decoder.has_trailing_bytes() {
-        return Err(GrpcWebError::Framing("truncated gRPC-Web frame".into()));
+
+    fn finish(self) -> Result<(), GrpcWebError> {
+        if self.decoder.has_trailing_bytes() {
+            return Err(GrpcWebError::Framing("truncated gRPC-Web frame".into()));
+        }
+        if !self.saw_ok_status {
+            return Err(GrpcWebError::Framing(
+                "missing gRPC-Web grpc-status trailer".into(),
+            ));
+        }
+        Ok(())
     }
-    if !saw_ok_status {
-        return Err(GrpcWebError::Framing(
-            "missing gRPC-Web grpc-status trailer".into(),
-        ));
-    }
-    Ok(messages)
 }
 
 /// Parse an HTTP/1-style trailer block (`grpc-status:0\r\ngrpc-message:...`).
@@ -308,21 +346,8 @@ pub struct GrpcWebChannel {
 
 impl GrpcWebChannel {
     pub fn new(base_url: impl Into<String>) -> Result<Self, GrpcWebError> {
-        let base_url = base_url.into().trim().trim_end_matches('/').to_string();
-        let parsed = reqwest::Url::parse(&base_url)
-            .map_err(|error| GrpcWebError::InvalidUrl(error.to_string()))?;
-        if !matches!(parsed.scheme(), "http" | "https")
-            || parsed.host_str().is_none()
-            || !parsed.username().is_empty()
-            || parsed.password().is_some()
-            || parsed.query().is_some()
-            || parsed.fragment().is_some()
-        {
-            return Err(GrpcWebError::InvalidUrl(
-                "URL must be a plain http(s) origin without credentials, query, or fragment".into(),
-            ));
-        }
-
+        let base_url = crate::config::CloudDriveConfig::normalize_endpoint(&base_url.into())
+            .map_err(GrpcWebError::InvalidUrl)?;
         let unary_client = Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(STREAM_CONNECT_TIMEOUT)
@@ -437,11 +462,8 @@ impl GrpcWebChannel {
             });
         }
 
-        let mut decoder = FrameDecoder::new(MAX_GRPC_WEB_FRAME_BYTES);
+        let mut decoder = FiniteResponse::new(header_status);
         let mut total_bytes: usize = 0;
-        let mut saw_ok_status = header_status == Some(GrpcStatus::Ok);
-        let mut saw_trailer_frame = false;
-
         while let Some(chunk) = response.chunk().await? {
             total_bytes = total_bytes.saturating_add(chunk.len());
             if total_bytes > max_total_bytes {
@@ -449,36 +471,9 @@ impl GrpcWebChannel {
                     "{service}/{method} response exceeded maximum {max_total_bytes} bytes"
                 )));
             }
-            decoder.push(&chunk);
-            while let Some(frame) = decoder.next_frame()? {
-                match frame {
-                    DecodedFrame::Data(bytes) => {
-                        if saw_trailer_frame {
-                            return Err(GrpcWebError::Framing(
-                                "unexpected data frame after gRPC-Web trailer".into(),
-                            ));
-                        }
-                        on_message(Rep::decode(&bytes)?)?;
-                    }
-                    DecodedFrame::Trailer(block) => {
-                        saw_trailer_frame = true;
-                        if check_trailer_block(&block)? == Some(GrpcStatus::Ok) {
-                            saw_ok_status = true;
-                        }
-                    }
-                }
-            }
+            decoder.push::<Rep>(&chunk, &mut on_message)?;
         }
-
-        if decoder.has_trailing_bytes() {
-            return Err(GrpcWebError::Framing("truncated gRPC-Web frame".into()));
-        }
-        if !saw_ok_status {
-            return Err(GrpcWebError::Framing(
-                "missing gRPC-Web grpc-status trailer".into(),
-            ));
-        }
-        Ok(())
+        decoder.finish()
     }
 
     /// Open a streaming RPC and return ONLY after HTTP response headers succeed

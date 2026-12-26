@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { Link } from 'react-router-dom'
 import { Activity, Clock3, Film, ListVideo, Pause, Play, RefreshCw, Server, Tv } from 'lucide-react'
 import { api, type ActivityEntry, type ItemCounts, type ScheduledTask, type Session, type SystemInfo } from '../api'
@@ -7,6 +7,7 @@ import { Button, RefreshButton } from '../components/ui/button'
 import { AlertBanner, Badge, LoadingState, PageHeader, SectionCard, StatCard } from '../components/ui/primitives'
 import { formatDuration, formatRelativeTime } from '../lib/format'
 import { getCachedView, setCachedView } from '../lib/viewCache'
+import { createSingleFlightPoller } from '../lib/singleFlightPoller'
 import { cn } from '../lib/utils'
 
 const DASHBOARD_CACHE_KEY = 'page:dashboard'
@@ -28,7 +29,7 @@ export default function DashboardPage() {
   const { info, counts, sessions, tasks, activity } = snapshot
   const [refreshing, setRefreshing] = useState(!cached)
   const [scanning, setScanning] = useState(false)
-  const [reload, setReload] = useState(0)
+  const pollerRef = useRef<ReturnType<typeof createSingleFlightPoller> | null>(null)
   const [loadError, setLoadError] = useState('')
   const [liveError, setLiveError] = useState('')
   const error = [loadError, liveError].filter(Boolean).join('。')
@@ -39,111 +40,54 @@ export default function DashboardPage() {
 
   useEffect(() => {
     let disposed = false
-    let timer: number | undefined
-    let inFlight = false
-    let queuedOnVisible = false
     let nextFull = true
-
-    const isDocumentHidden = () =>
-      typeof document !== 'undefined' && document.visibilityState === 'hidden'
-
-    function clearScheduledTimer() {
-      if (timer !== undefined) {
-        window.clearTimeout(timer)
-        timer = undefined
-      }
-    }
-
-    function scheduleNext() {
-      clearScheduledTimer()
-      if (disposed || inFlight || isDocumentHidden()) return
-      timer = window.setTimeout(() => {
-        timer = undefined
-        if (isDocumentHidden()) return
-        void refresh(nextFull)
-      }, 30_000)
-    }
-
-    async function refresh(full: boolean) {
+    const poller = createSingleFlightPoller(async manual => {
+      const full = manual || nextFull
+      const [sessionResult, taskResult, systemResult, countResult, logResult] = await Promise.allSettled([
+        api.getSessions(),
+        api.getScheduledTasks(),
+        full ? api.getSystemInfo() : null,
+        full ? api.getItemCounts() : null,
+        full ? api.getActivityLog(12) : null,
+      ])
       if (disposed) return
-      if (inFlight) {
-        queuedOnVisible = true
-        return
+
+      const patch: Partial<DashboardSnapshot> = {}
+      const failed: string[] = []
+      if (sessionResult.status === 'fulfilled') patch.sessions = sessionResult.value
+      else failed.push('会话')
+      if (taskResult.status === 'fulfilled') patch.tasks = taskResult.value
+      else failed.push('计划任务')
+      setLiveError(failed.length ? `${failed.join('、')}刷新失败，数据可能已过期` : '')
+
+      if (full) {
+        const unavailable: string[] = []
+        if (systemResult.status === 'fulfilled' && systemResult.value) patch.info = systemResult.value
+        else unavailable.push('服务器信息')
+        if (countResult.status === 'fulfilled' && countResult.value) patch.counts = countResult.value
+        else unavailable.push('媒体统计')
+        if (logResult.status === 'fulfilled' && logResult.value) patch.activity = logResult.value.Items
+        else unavailable.push('活动记录')
+        nextFull = unavailable.length > 0
+        setLoadError(unavailable.length ? `${unavailable.join('、')}加载失败` : '')
+        setRefreshing(false)
       }
-      clearScheduledTimer()
-      inFlight = true
-      try {
-        const [sessionResult, taskResult, systemResult, countResult, logResult] = await Promise.allSettled([
-          api.getSessions(),
-          api.getScheduledTasks(),
-          full ? api.getSystemInfo() : null,
-          full ? api.getItemCounts() : null,
-          full ? api.getActivityLog(12) : null,
-        ])
-        if (disposed) return
-
-        const patch: Partial<DashboardSnapshot> = {}
-        const failed: string[] = []
-        if (sessionResult.status === 'fulfilled') patch.sessions = sessionResult.value
-        else failed.push('会话')
-        if (taskResult.status === 'fulfilled') patch.tasks = taskResult.value
-        else failed.push('计划任务')
-        setLiveError(failed.length ? `${failed.join('、')}刷新失败，数据可能已过期` : '')
-
-        if (full) {
-          const unavailable: string[] = []
-          if (systemResult.status === 'fulfilled' && systemResult.value) patch.info = systemResult.value
-          else unavailable.push('服务器信息')
-          if (countResult.status === 'fulfilled' && countResult.value) patch.counts = countResult.value
-          else unavailable.push('媒体统计')
-          if (logResult.status === 'fulfilled' && logResult.value) patch.activity = logResult.value.Items
-          else unavailable.push('活动记录')
-          nextFull = unavailable.length > 0
-          setLoadError(unavailable.length ? `${unavailable.join('、')}加载失败` : '')
-          setRefreshing(false)
-        }
-        setSnapshot(current => ({ ...current, ...patch }))
-      } finally {
-        inFlight = false
-        if (!disposed) {
-          if (queuedOnVisible && !isDocumentHidden()) {
-            queuedOnVisible = false
-            void refresh(nextFull)
-          } else {
-            queuedOnVisible = false
-            scheduleNext()
-          }
-        }
-      }
-    }
-
-    function onVisibilityChange() {
-      if (disposed) return
-      if (isDocumentHidden()) {
-        queuedOnVisible = false
-        clearScheduledTimer()
-      } else {
-        void refresh(nextFull)
-      }
-    }
-
-    if (typeof document !== 'undefined') {
-      document.addEventListener('visibilitychange', onVisibilityChange)
-    }
-
+      setSnapshot(current => ({ ...current, ...patch }))
+    }, 30_000)
+    pollerRef.current = poller
     setRefreshing(true)
-    void refresh(true)
+    poller.start()
+    poller.setPolling(true)
     return () => {
       disposed = true
-      clearScheduledTimer()
-      if (typeof document !== 'undefined') {
-        document.removeEventListener('visibilitychange', onVisibilityChange)
-      }
+      poller.stop()
+      pollerRef.current = null
     }
-  }, [reload])
+  }, [])
 
   function load() {
-    setReload(value => value + 1)
+    setRefreshing(true)
+    pollerRef.current?.refresh(true)
   }
 
   async function handleScan() {
@@ -153,7 +97,7 @@ export default function DashboardPage() {
       toast.info('已触发媒体库扫描')
       load()
     } catch (e) {
-      toast.error(e instanceof Error ? e.message : '触发扫描失败')
+      toast.exception(e, '触发扫描失败')
     } finally {
       setScanning(false)
     }

@@ -1,4 +1,4 @@
-import { imageUrl } from '../api'
+import { imageUrl } from '../api.js'
 
 export function formatRuntime(ticks?: number, style: 'short' | 'zh' = 'short'): string {
   if (ticks == null || !Number.isFinite(ticks) || ticks <= 0) return ''

@@ -246,14 +246,14 @@ export default function ScrobbleProviderPage({ provider }: Props) {
           } catch (err) {
             if (!pollActiveRef.current || scopeSeq !== scopeSeqRef.current || authSeq !== authSeqRef.current) return
             stopPolling()
-            feedback.toast.error(err instanceof Error ? err.message : '轮询授权状态失败')
+            feedback.toast.exception(err, '轮询授权状态失败')
           }
         }, delaySecs * 1000)
       }
       schedulePoll(Math.max(started.Interval || 5, 2))
     } catch (err) {
       if (scopeSeq !== scopeSeqRef.current || authSeq !== authSeqRef.current) return
-      feedback.toast.error(err instanceof Error ? err.message : '发起设备码授权失败')
+      feedback.toast.exception(err, '发起设备码授权失败')
     } finally {
       if (scopeSeq === scopeSeqRef.current && authSeq === authSeqRef.current) {
         setStartingAuth(false)
@@ -302,7 +302,7 @@ export default function ScrobbleProviderPage({ provider }: Props) {
       await loadData(scopeSeq)
     } catch (err) {
       if (scopeSeq !== scopeSeqRef.current) return
-      feedback.toast.error(err instanceof Error ? err.message : '断开连接失败')
+      feedback.toast.exception(err, '断开连接失败')
     } finally {
       if (scopeSeq === scopeSeqRef.current) {
         setDisconnecting(false)
@@ -323,7 +323,7 @@ export default function ScrobbleProviderPage({ provider }: Props) {
       await loadData(scopeSeq)
     } catch (err) {
       if (scopeSeq !== scopeSeqRef.current) return
-      feedback.toast.error(err instanceof Error ? err.message : '保存选项失败')
+      feedback.toast.exception(err, '保存选项失败')
     } finally {
       if (scopeSeq === scopeSeqRef.current) {
         setSaving(false)
@@ -347,7 +347,7 @@ export default function ScrobbleProviderPage({ provider }: Props) {
       await loadData(scopeSeq)
     } catch (err) {
       if (scopeSeq !== scopeSeqRef.current) return
-      feedback.toast.error(err instanceof Error ? err.message : fallback)
+      feedback.toast.exception(err, fallback)
       await refreshLogsOnly(scopeSeq)
     } finally {
       if (scopeSeq === scopeSeqRef.current) setSyncing(false)
@@ -402,7 +402,7 @@ export default function ScrobbleProviderPage({ provider }: Props) {
       feedback.toast.success('操作日志已清空')
     } catch (err) {
       if (scopeSeq !== scopeSeqRef.current) return
-      feedback.toast.error(err instanceof Error ? err.message : '清空日志失败')
+      feedback.toast.exception(err, '清空日志失败')
     }
   }
 

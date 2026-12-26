@@ -192,7 +192,7 @@ impl WebhookConfig {
 #[derive(Default)]
 struct ConfigSnapshot {
     generation: u64,
-    endpoints: HashMap<Uuid, WebhookConfig>,
+    endpoints: HashMap<Uuid, Arc<WebhookConfig>>,
 }
 
 pub struct WebhookService {
@@ -231,7 +231,7 @@ impl WebhookService {
                 if cfg.event_ids.contains("library.deleted") {
                     has_deleted = true;
                 }
-                endpoints.insert(cfg.id, cfg);
+                endpoints.insert(cfg.id, Arc::new(cfg));
             }
         }
         let count = endpoints.len();
@@ -248,7 +248,7 @@ impl WebhookService {
         Ok(())
     }
 
-    async fn active_configs_with_gen(&self) -> (u64, Vec<WebhookConfig>) {
+    async fn active_configs_with_gen(&self) -> (u64, Vec<Arc<WebhookConfig>>) {
         let guard = self.configs.read().await;
         (
             guard.generation,
@@ -260,7 +260,7 @@ impl WebhookService {
         &self,
         endpoint_id: Uuid,
         expected_gen: u64,
-    ) -> Option<WebhookConfig> {
+    ) -> Option<Arc<WebhookConfig>> {
         let guard = self.configs.read().await;
         if guard.generation != expected_gen {
             return None;
@@ -551,16 +551,22 @@ impl WebhookService {
                 .await;
             }
             WebhookEvent::LibraryDeleted { library_id, items } => {
-                let matching: Vec<WebhookConfig> = configs
+                let matching: Vec<Arc<WebhookConfig>> = configs
                     .into_iter()
                     .filter(|c| c.matches_event("library.deleted", None, Some(library_id), None))
                     .collect();
                 if matching.is_empty() || items.is_empty() {
                     return;
                 }
-                let payloads: VecDeque<WebhookPayload> = items
+                let payloads: VecDeque<Arc<WebhookPayload>> = items
                     .iter()
-                    .map(|summary| build_library_deleted_payload(summary, &server_name, server_id))
+                    .map(|summary| {
+                        Arc::new(build_library_deleted_payload(
+                            summary,
+                            &server_name,
+                            server_id,
+                        ))
+                    })
                     .collect();
                 for cfg in &matching {
                     enqueue_batch(per_endpoint_queues, cfg.id, config_gen, payloads.clone());
@@ -636,7 +642,7 @@ impl WebhookService {
                     return;
                 }
                 let event_id = kind.event_id();
-                let matching: Vec<WebhookConfig> = configs
+                let matching: Vec<Arc<WebhookConfig>> = configs
                     .into_iter()
                     .filter(|c| c.matches_event(event_id, user_id, None, device_id.as_deref()))
                     .collect();
@@ -654,6 +660,7 @@ impl WebhookService {
                     &server_name,
                     server_id,
                 );
+                let payload = Arc::new(payload);
                 for cfg in matching {
                     enqueue_single(per_endpoint_queues, cfg.id, config_gen, payload.clone());
                 }
@@ -666,7 +673,7 @@ impl WebhookService {
                 error_message,
             } => {
                 let event_id = kind.event_id();
-                let matching: Vec<WebhookConfig> = configs
+                let matching: Vec<Arc<WebhookConfig>> = configs
                     .into_iter()
                     .filter(|c| c.matches_event(event_id, None, None, None))
                     .collect();
@@ -683,6 +690,7 @@ impl WebhookService {
                     severity: severity.to_string(),
                     ..WebhookPayload::new(event_id, title, &server_name, server_id)
                 };
+                let payload = Arc::new(payload);
                 for cfg in matching {
                     enqueue_single(per_endpoint_queues, cfg.id, config_gen, payload.clone());
                 }
@@ -694,7 +702,7 @@ impl WebhookService {
                 url,
                 level,
             } => {
-                let matching: Vec<WebhookConfig> = configs
+                let matching: Vec<Arc<WebhookConfig>> = configs
                     .into_iter()
                     .filter(|c| c.matches_event("notifications.admin", None, None, None))
                     .collect();
@@ -712,12 +720,13 @@ impl WebhookService {
                     severity: severity.to_string(),
                     ..WebhookPayload::new("notifications.admin", name, &server_name, server_id)
                 };
+                let payload = Arc::new(payload);
                 for cfg in matching {
                     enqueue_single(per_endpoint_queues, cfg.id, config_gen, payload.clone());
                 }
             }
             WebhookEvent::SystemStartup => {
-                let matching: Vec<WebhookConfig> = configs
+                let matching: Vec<Arc<WebhookConfig>> = configs
                     .into_iter()
                     .filter(|c| c.matches_event("system.serverstartup", None, None, None))
                     .collect();
@@ -733,6 +742,7 @@ impl WebhookService {
                         server_id,
                     )
                 };
+                let payload = Arc::new(payload);
                 for cfg in matching {
                     enqueue_single(per_endpoint_queues, cfg.id, config_gen, payload.clone());
                 }
@@ -820,7 +830,7 @@ impl WebhookService {
 #[allow(clippy::too_many_arguments)]
 async fn enqueue_playback_event(
     state: &AppState,
-    (config_gen, configs): (u64, Vec<WebhookConfig>),
+    (config_gen, configs): (u64, Vec<Arc<WebhookConfig>>),
     server_name: &str,
     server_id: &str,
     kind: PlaybackWebhookKind,
@@ -845,7 +855,7 @@ async fn enqueue_playback_event(
         }
     };
     let effective_library_id = library_id.unwrap_or(row.library_id);
-    let matching: Vec<WebhookConfig> = configs
+    let matching: Vec<Arc<WebhookConfig>> = configs
         .into_iter()
         .filter(|c| {
             c.matches_event(
@@ -873,6 +883,7 @@ async fn enqueue_playback_event(
         server_name,
         server_id,
     );
+    let payload = Arc::new(payload);
     for cfg in matching {
         enqueue_single(per_endpoint_queues, cfg.id, config_gen, payload.clone());
     }
@@ -881,7 +892,7 @@ async fn enqueue_playback_event(
 #[allow(clippy::too_many_arguments)]
 async fn enqueue_user_data_event(
     state: &AppState,
-    (config_gen, configs): (u64, Vec<WebhookConfig>),
+    (config_gen, configs): (u64, Vec<Arc<WebhookConfig>>),
     server_name: &str,
     server_id: &str,
     kind: ItemUserDataWebhookKind,
@@ -902,7 +913,7 @@ async fn enqueue_user_data_event(
         }
     };
     let effective_library_id = library_id.unwrap_or(row.library_id);
-    let matching: Vec<WebhookConfig> = configs
+    let matching: Vec<Arc<WebhookConfig>> = configs
         .into_iter()
         .filter(|c| {
             c.matches_event(
@@ -919,6 +930,7 @@ async fn enqueue_user_data_event(
     let user_dto = load_user_dto(&state.db, Some(user_id)).await;
     let payload =
         build_user_data_payload(kind, &row, user_dto, is_favorite, server_name, server_id);
+    let payload = Arc::new(payload);
     for cfg in matching {
         enqueue_single(per_endpoint_queues, cfg.id, config_gen, payload.clone());
     }
@@ -928,13 +940,13 @@ async fn enqueue_new_items(
     state: &AppState,
     library_id: i64,
     item_ids: Vec<i64>,
-    (config_gen, configs): (u64, Vec<WebhookConfig>),
+    (config_gen, configs): (u64, Vec<Arc<WebhookConfig>>),
     server_name: &str,
     pending_groups: &mut HashMap<(Uuid, i64, i64), PendingSeriesGroup>,
     per_endpoint_queues: &mut HashMap<Uuid, VecDeque<DeliveryBatch>>,
 ) {
     let server_id = &state.config.server_id;
-    let matching: Vec<WebhookConfig> = configs
+    let matching: Vec<Arc<WebhookConfig>> = configs
         .into_iter()
         .filter(|c| c.matches_event("library.new", None, Some(library_id), None))
         .collect();
@@ -948,12 +960,12 @@ async fn enqueue_new_items(
             return;
         }
     };
-    let mut per_endpoint_direct: HashMap<Uuid, VecDeque<WebhookPayload>> = HashMap::new();
+    let mut per_endpoint_direct: HashMap<Uuid, VecDeque<Arc<WebhookPayload>>> = HashMap::new();
     for row in rows {
         if !matches!(row.r#type.as_str(), "Movie" | "Episode") {
             continue;
         }
-        let direct_payload = build_library_new_item_payload(&row, server_name, server_id);
+        let mut direct_payload = None;
         for cfg in &matching {
             if cfg.group_items
                 && row.r#type == "Episode"
@@ -980,7 +992,9 @@ async fn enqueue_new_items(
                 per_endpoint_direct
                     .entry(cfg.id)
                     .or_default()
-                    .push_back(direct_payload.clone());
+                    .push_back(Arc::clone(direct_payload.get_or_insert_with(|| {
+                        Arc::new(build_library_new_item_payload(&row, server_name, server_id))
+                    })));
             }
         }
     }
@@ -1000,17 +1014,17 @@ struct PendingSeriesGroup {
 
 struct DeliveryBatch {
     config_gen: u64,
-    payloads: VecDeque<WebhookPayload>,
+    payloads: VecDeque<Arc<WebhookPayload>>,
 }
 
 fn enqueue_single(
     queues: &mut HashMap<Uuid, VecDeque<DeliveryBatch>>,
     endpoint_id: Uuid,
     config_gen: u64,
-    payload: WebhookPayload,
+    payload: impl Into<Arc<WebhookPayload>>,
 ) {
     let mut batch = VecDeque::with_capacity(1);
-    batch.push_back(payload);
+    batch.push_back(payload.into());
     enqueue_batch(queues, endpoint_id, config_gen, batch);
 }
 
@@ -1018,7 +1032,7 @@ fn enqueue_batch(
     queues: &mut HashMap<Uuid, VecDeque<DeliveryBatch>>,
     endpoint_id: Uuid,
     config_gen: u64,
-    payloads: VecDeque<WebhookPayload>,
+    payloads: VecDeque<Arc<WebhookPayload>>,
 ) {
     if payloads.is_empty() {
         return;
@@ -1041,7 +1055,7 @@ fn enqueue_batch(
 fn pop_next_payload(
     queues: &mut HashMap<Uuid, VecDeque<DeliveryBatch>>,
     endpoint_id: Uuid,
-) -> Option<(u64, WebhookPayload)> {
+) -> Option<(u64, Arc<WebhookPayload>)> {
     let queue = queues.get_mut(&endpoint_id)?;
     while let Some(front) = queue.front_mut() {
         if let Some(payload) = front.payloads.pop_front() {
@@ -1804,7 +1818,7 @@ mod tests {
             let mut p = build_test_payload("Linlang", "srv");
             p.event = "library.deleted".into();
             p.title = format!("deleted-{idx}");
-            deletes.push_back(p);
+            deletes.push_back(Arc::new(p));
         }
         enqueue_batch(&mut queues, ep, 1, deletes);
 

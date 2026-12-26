@@ -41,23 +41,33 @@ pub struct NfoWriteData {
     pub episode: Option<i32>,
 }
 
-#[derive(Debug, Clone, Default)]
-pub struct NfoWriteActor {
-    pub name: String,
-    pub role: Option<String>,
-    pub order: Option<i32>,
-    pub thumb: Option<String>,
-    pub provider_ids: std::collections::HashMap<String, String>,
-}
+pub use crate::nfo::NfoActor as NfoWriteActor;
 
 /// Write NFO data to a file path.
+///
+/// Never overwrites an existing `.nfo` file that has non-whitespace content if
+/// XML patching fails (e.g. URL-only IMDb `.nfo` or hybrid XML + trailing URL)
+/// or if reading the existing file fails with any error other than `NotFound`.
 pub async fn write_nfo(path: &Path, data: &NfoWriteData) -> AppResult<()> {
     let existing = match crate::nfo::read_xml(path).await {
         Ok(xml) => Some(xml),
         Err(AppError::IoError(error)) if error.kind() == std::io::ErrorKind::NotFound => None,
-        Err(error) => return Err(error),
+        Err(error) => {
+            tracing::warn!(
+                path = %path.display(),
+                %error,
+                "Preserving existing NFO file without overwriting because it could not be read as UTF-8 XML"
+            );
+            return Ok(());
+        }
     };
-    let xml = patch_nfo_xml(data, existing.as_deref());
+    let Some(xml) = resolve_nfo_write_xml(data, existing.as_deref()) else {
+        tracing::warn!(
+            path = %path.display(),
+            "Preserving existing non-empty NFO file without overwriting because XML patching is not applicable"
+        );
+        return Ok(());
+    };
     if existing.as_deref() == Some(xml.as_str()) {
         return Ok(());
     }
@@ -69,6 +79,17 @@ pub async fn write_nfo(path: &Path, data: &NfoWriteData) -> AppResult<()> {
     }
     tracing::debug!("Wrote NFO: {}", path.display());
     Ok(())
+}
+
+fn resolve_nfo_write_xml(data: &NfoWriteData, existing_xml: Option<&str>) -> Option<String> {
+    let generated = build_nfo_xml(data);
+    match existing_xml {
+        None => Some(generated),
+        Some(existing) if existing.trim_start_matches('\u{FEFF}').trim().is_empty() => {
+            Some(generated)
+        }
+        Some(existing) => patch::apply(existing, &generated),
+    }
 }
 
 /// Determine the NFO path for a media file.
@@ -137,11 +158,16 @@ fn build_nfo_xml(data: &NfoWriteData) -> String {
     write_opt_tag(&mut xml, "premiered", data.premiered.as_deref());
     write_opt_tag(&mut xml, "status", data.status.as_deref());
 
-    // Provider IDs
-    write_opt_tag(&mut xml, "tmdbid", data.tmdb_id.as_deref());
-    write_opt_tag(&mut xml, "imdbid", data.imdb_id.as_deref());
-    write_opt_tag(&mut xml, "tvdbid", data.tvdb_id.as_deref());
-    write_opt_tag(&mut xml, "bangumiid", data.bangumi_id.as_deref());
+    for provider in crate::nfo::PROVIDERS {
+        let value = match provider.key {
+            "Tmdb" => &data.tmdb_id,
+            "Imdb" => &data.imdb_id,
+            "Tvdb" => &data.tvdb_id,
+            "Bangumi" => &data.bangumi_id,
+            _ => continue,
+        };
+        write_opt_tag(&mut xml, provider.tag, value.as_deref());
+    }
 
     // Episode-specific
     write_opt_tag(
@@ -191,13 +217,9 @@ fn build_nfo_xml(data: &NfoWriteData) -> String {
         if let Some(order) = actor.order {
             let _ = writeln!(xml, "    <order>{order}</order>");
         }
-        for (provider, tag) in [
-            ("Tmdb", "tmdbid"),
-            ("Imdb", "imdbid"),
-            ("Tvdb", "tvdbid"),
-            ("Bangumi", "bangumiid"),
-        ] {
-            if let Some(id) = actor.provider_ids.get(provider) {
+        for provider in crate::nfo::PROVIDERS {
+            let tag = provider.tag;
+            if let Some(id) = actor.provider_ids.get(provider.key) {
                 let _ = writeln!(xml, "    <{tag}>{}</{tag}>", escape_xml(id));
             }
         }
@@ -419,7 +441,9 @@ mod tests {
     async fn writes_nfo_via_an_atomic_same_directory_replace() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("movie.nfo");
-        tokio::fs::write(&path, b"old").await.unwrap();
+        tokio::fs::write(&path, b"<movie><title>Old</title></movie>")
+            .await
+            .unwrap();
 
         write_nfo(
             &path,
@@ -640,6 +664,50 @@ mod tests {
         let actor_names: Vec<&str> = reparsed.actors.iter().map(|a| a.name.as_str()).collect();
         assert_eq!(actor_names, vec!["Michael Caine", "Leonardo DiCaprio"]);
         assert_eq!(reparsed.actors[0].role.as_deref(), Some("Miles"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn write_nfo_preserves_existing_url_only_and_unpatchable_nfos() -> AppResult<()> {
+        let dir = tempfile::tempdir()?;
+        let data = NfoWriteData {
+            item_type: "movie".into(),
+            title: Some("The Matrix".into()),
+            year: Some(1999),
+            imdb_id: Some("tt0133093".into()),
+            ..Default::default()
+        };
+
+        // 1. Existing URL-only IMDb NFO must remain untouched byte-for-byte.
+        let url_nfo_path = dir.path().join("url_only.nfo");
+        let url_only = "https://www.imdb.com/title/tt0133093/\n";
+        tokio::fs::write(&url_nfo_path, url_only).await?;
+        write_nfo(&url_nfo_path, &data).await?;
+        assert_eq!(tokio::fs::read_to_string(&url_nfo_path).await?, url_only);
+
+        // 2. Existing hybrid XML + trailing URL NFO must remain untouched.
+        let hybrid_path = dir.path().join("hybrid.nfo");
+        let hybrid =
+            "<movie><title>Original</title></movie>\nhttps://www.imdb.com/title/tt0133093/\n";
+        tokio::fs::write(&hybrid_path, hybrid).await?;
+        write_nfo(&hybrid_path, &data).await?;
+        assert_eq!(tokio::fs::read_to_string(&hybrid_path).await?, hybrid);
+
+        // 3. Existing non-UTF-8 NFO must remain untouched without failing.
+        let raw_path = dir.path().join("latin1.nfo");
+        let non_utf8: &[u8] = b"\xff\xfehttps://www.imdb.com/title/tt0133093/\n";
+        tokio::fs::write(&raw_path, non_utf8).await?;
+        write_nfo(&raw_path, &data).await?;
+        assert_eq!(tokio::fs::read(&raw_path).await?, non_utf8);
+
+        // 4. Empty or whitespace-only existing NFO is populated with generated XML.
+        let blank_path = dir.path().join("blank.nfo");
+        tokio::fs::write(&blank_path, "\u{FEFF}   \n\t  ").await?;
+        write_nfo(&blank_path, &data).await?;
+        let generated = tokio::fs::read_to_string(&blank_path).await?;
+        assert!(generated.contains("<title>The Matrix</title>"));
+        assert!(generated.contains("<imdbid>tt0133093</imdbid>"));
+
         Ok(())
     }
 }

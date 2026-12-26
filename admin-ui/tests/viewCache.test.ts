@@ -4,6 +4,7 @@ import {
   clearViewCache,
   deleteCachedView,
   getCachedView,
+  invalidateAllCurationCaches,
   invalidateCoverTargetCaches,
   invalidateDashboardCache,
   invalidateLibraryRelatedCaches,
@@ -95,4 +96,19 @@ test('domain invalidation helpers evict all cross-page dependent caches', () => 
   assert.equal(getCachedView('page:media:root'), undefined)
   assert.equal(getCachedView('page:dashboard'), undefined)
   assert.equal(getCachedView('page:tasks'), true)
+})
+
+test('curation evicts both tabs and library jobs while retaining unrelated lists', () => {
+  clearViewCache()
+  const keys = [
+    'page:collections:split', 'page:smart-curation:rules', 'page:libraries:jobs',
+    'page:external-lists', 'page:enhancements', 'page:media:root', 'page:metadata:default',
+    'page:home', 'page:dashboard',
+  ]
+  for (const key of [...keys, 'page:playlists', 'page:users']) setCachedView(key, true)
+  invalidateAllCurationCaches()
+  for (const key of keys) assert.equal(getCachedView(key), undefined)
+  assert.equal(getCachedView('page:playlists'), true)
+  assert.equal(getCachedView('page:users'), true)
+  clearViewCache()
 })

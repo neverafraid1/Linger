@@ -621,13 +621,7 @@ async fn finalize_all_trackers(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn start_new_tracker(
-    pool: &PgPool,
-    ws: &mut WorkerState,
-    key: &TrackerKey,
-    logical_item_id: i64,
-    item_id: i64,
+struct TrackerInput {
     play_session_id: Option<String>,
     play_method: Option<String>,
     is_paused: Option<bool>,
@@ -635,8 +629,68 @@ async fn start_new_tracker(
     device_id: String,
     device_name: Option<String>,
     remote_address: Option<String>,
+    first_at: DateTime<Utc>,
     occurred_at: DateTime<Utc>,
+}
+
+async fn apply_tracker_event(
+    pool: &PgPool,
+    pr_state: &PlaybackReportingState,
+    ws: &mut WorkerState,
+    key: TrackerKey,
+    action: ProgressAction,
+    input: TrackerInput,
 ) {
+    match action {
+        ProgressAction::Ignore => {}
+        ProgressAction::Continue => {
+            if let Some(tracker) = ws.active.get_mut(&key) {
+                tracker.bind_play_session_id(input.play_session_id.as_deref());
+                let changed = tracker.apply_heartbeat(
+                    input.occurred_at,
+                    input.is_paused,
+                    input.play_method.as_deref(),
+                );
+                flush_tracker_if_due(pool, ws, &key, changed).await;
+            }
+        }
+        ProgressAction::Begin { logical, physical } => {
+            let first = input.first_at;
+            let last = input.occurred_at;
+            if let Some(end) = ws.active.get(&key).map(|tracker| tracker.last_seen_at) {
+                let min_secs = pr_state.get_config().await.effective_min_duration_secs();
+                settle_and_remove_one(pool, ws, &key, end, first, min_secs).await;
+            }
+            start_new_tracker(pool, ws, &key, logical, physical, input).await;
+            if last > first
+                && let Some(tracker) = ws.active.get_mut(&key)
+            {
+                tracker.apply_heartbeat(last, None, None);
+                flush_tracker_if_due(pool, ws, &key, false).await;
+            }
+        }
+    }
+}
+
+async fn start_new_tracker(
+    pool: &PgPool,
+    ws: &mut WorkerState,
+    key: &TrackerKey,
+    logical_item_id: i64,
+    item_id: i64,
+    input: TrackerInput,
+) {
+    let TrackerInput {
+        play_session_id,
+        play_method,
+        is_paused,
+        client_name,
+        device_id,
+        device_name,
+        remote_address,
+        first_at: occurred_at,
+        ..
+    } = input;
     let ctx = match emby_db::repo::playback_reporting::get_playback_context(
         pool,
         item_id,
@@ -862,32 +916,22 @@ async fn handle_event(
                 session_id,
                 user_id,
             };
-            let min_secs = pr_state.get_config().await.effective_min_duration_secs();
-
-            if let Some(tracker) = ws.active.get_mut(&key)
-                && !tracker.is_stale_at(occurred_at)
-                && tracker.matches_instance(
-                    logical_item_id,
-                    Some(item_id),
-                    play_session_id.as_deref(),
-                )
-            {
-                tracker.bind_play_session_id(play_session_id.as_deref());
-                let changed =
-                    tracker.apply_heartbeat(occurred_at, is_paused, play_method.as_deref());
-                flush_tracker_if_due(pool, ws, &key, changed).await;
-                return;
-            }
-            if let Some(end) = ws.active.get(&key).map(|tracker| tracker.last_seen_at) {
-                settle_and_remove_one(pool, ws, &key, end, occurred_at, min_secs).await;
-            }
-
-            start_new_tracker(
-                pool,
-                ws,
-                &key,
-                logical_item_id,
-                item_id,
+            let action = if ws.active.get(&key).is_some_and(|tracker| {
+                !tracker.is_stale_at(occurred_at)
+                    && tracker.matches_instance(
+                        logical_item_id,
+                        Some(item_id),
+                        play_session_id.as_deref(),
+                    )
+            }) {
+                ProgressAction::Continue
+            } else {
+                ProgressAction::Begin {
+                    logical: logical_item_id,
+                    physical: item_id,
+                }
+            };
+            let input = TrackerInput {
                 play_session_id,
                 play_method,
                 is_paused,
@@ -895,9 +939,10 @@ async fn handle_event(
                 device_id,
                 device_name,
                 remote_address,
+                first_at: occurred_at,
                 occurred_at,
-            )
-            .await;
+            };
+            apply_tracker_event(pool, pr_state, ws, key, action, input).await;
         }
         PlaybackReportingEvent::Progress {
             session_id,
@@ -930,47 +975,18 @@ async fn handle_event(
                 play_session_id.as_deref(),
                 first_occurred_at,
             );
-            match action {
-                ProgressAction::Ignore => {}
-                ProgressAction::Continue => {
-                    let Some(tracker) = ws.active.get_mut(&key) else {
-                        return;
-                    };
-                    tracker.bind_play_session_id(play_session_id.as_deref());
-                    let changed =
-                        tracker.apply_heartbeat(occurred_at, is_paused, play_method.as_deref());
-                    flush_tracker_if_due(pool, ws, &key, changed).await;
-                }
-                ProgressAction::Begin { logical, physical } => {
-                    if let Some(end) = ws.active.get(&key).map(|tracker| tracker.last_seen_at) {
-                        let min_secs = pr_state.get_config().await.effective_min_duration_secs();
-                        settle_and_remove_one(pool, ws, &key, end, first_occurred_at, min_secs)
-                            .await;
-                    }
-                    start_new_tracker(
-                        pool,
-                        ws,
-                        &key,
-                        logical,
-                        physical,
-                        play_session_id,
-                        play_method,
-                        is_paused,
-                        client_name,
-                        device_id,
-                        device_name,
-                        remote_address,
-                        first_occurred_at,
-                    )
-                    .await;
-                    if occurred_at > first_occurred_at
-                        && let Some(tracker) = ws.active.get_mut(&key)
-                    {
-                        tracker.apply_heartbeat(occurred_at, None, None);
-                        flush_tracker_if_due(pool, ws, &key, false).await;
-                    }
-                }
-            }
+            let input = TrackerInput {
+                play_session_id,
+                play_method,
+                is_paused,
+                client_name,
+                device_id,
+                device_name,
+                remote_address,
+                first_at: first_occurred_at,
+                occurred_at,
+            };
+            apply_tracker_event(pool, pr_state, ws, key, action, input).await;
         }
         PlaybackReportingEvent::Stop {
             session_id,

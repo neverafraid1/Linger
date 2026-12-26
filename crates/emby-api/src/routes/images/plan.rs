@@ -185,15 +185,22 @@ pub(super) fn canonical_v2_cache_key(source_tag: &str, plan: RenderPlan) -> Opti
     ))
 }
 
-pub(super) fn canonical_placeholder_v2_cache_key(source_tag: &str, plan: RenderPlan) -> String {
-    canonical_v2_cache_key(source_tag, plan)
-        .unwrap_or_else(|| format!("v2_{}_orig_0x0_q0.png", sha256_prefix_16(source_tag)))
+pub(super) fn placeholder_key(source_tag: &str, key: Option<String>) -> String {
+    key.unwrap_or_else(|| format!("v2_{}_orig_0x0_q0.png", sha256_prefix_16(source_tag)))
 }
 
+#[cfg(test)]
 pub(super) fn effective_etag_tag(source_tag: &str, plan: RenderPlan) -> String {
-    match canonical_v2_cache_key(source_tag, plan) {
+    etag_for_key(
+        source_tag,
+        canonical_v2_cache_key(source_tag, plan).as_deref(),
+    )
+}
+
+pub(super) fn etag_for_key(source_tag: &str, key: Option<&str>) -> String {
+    match key {
         None => source_tag.to_owned(),
-        Some(key) => format!("{source_tag}-{}", sha256_prefix_16(&key)),
+        Some(key) => format!("{source_tag}-{}", sha256_prefix_16(key)),
     }
 }
 
@@ -368,7 +375,7 @@ mod tests {
         assert_eq!(canonical_v2_cache_key(tag, Original), None);
         assert_eq!(etag(Original), tag);
         assert_eq!(
-            canonical_placeholder_v2_cache_key(tag, Original),
+            placeholder_key(tag, None),
             format!("v2_{key}_orig_0x0_q0.png")
         );
         for dimensions in [None, source] {
@@ -383,7 +390,10 @@ mod tests {
             let resized = plan(source, "image/png", params).unwrap();
             let expected = format!("v2_{key}_fit_200x100_q0.png");
             assert_eq!(cache_key(resized), expected);
-            assert_eq!(canonical_placeholder_v2_cache_key(tag, resized), expected);
+            assert_eq!(
+                placeholder_key(tag, canonical_v2_cache_key(tag, resized)),
+                expected
+            );
             assert_eq!(etag(resized), "tag1-9e38d0f5a84a1329");
         }
         let fit = plan(source, "image/png", "width=100").unwrap();

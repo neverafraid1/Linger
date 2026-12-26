@@ -9,7 +9,8 @@ import {
   Tv,
   Upload,
 } from 'lucide-react'
-import { api, isAdminEventsConnected, subscribeAdminEvents, type BaseItem, type RemoteSubtitle } from '../api'
+import { api, isAdminEventsConnected, subscribeAdminEvents, type BaseItem, type RemoteSearchResult, type RemoteSubtitle } from '../api'
+import { useCurrentUser } from '../lib/useCurrentUser'
 import { formatBytes, formatRuntime, itemImageUrl } from '../lib/format'
 import SafeImage from './SafeImage'
 import { useFeedback } from './Feedback'
@@ -86,15 +87,6 @@ function formatLanguage(lang?: string): string {
   return mapped || lang.toUpperCase()
 }
 
-type RemoteSearchResult = {
-  Name: string
-  ProductionYear?: number
-  ImageUrl?: string
-  Overview?: string
-  SearchProviderName?: string
-  ProviderIds: Record<string, string>
-}
-
 const SEARCH_PROVIDER_OPTIONS = [
   { value: '', label: '全部' },
   { value: 'TheMovieDb', label: 'TMDB' },
@@ -159,6 +151,7 @@ function toBaseItem(itemId: string, candidate?: Partial<BaseItem> | null): BaseI
 interface ItemDetailModalProps {
   itemId: string
   initialItem?: Partial<BaseItem> | null
+  initialItemComplete?: boolean
   initialTab?: DetailTab
   onClose: () => void
   onRefresh?: () => void
@@ -167,12 +160,13 @@ interface ItemDetailModalProps {
 export default function ItemDetailModal({
   itemId,
   initialItem,
+  initialItemComplete = false,
   initialTab = 'info',
   onClose,
   onRefresh,
 }: ItemDetailModalProps) {
   const { confirm } = useFeedback()
-  const isAdmin = api.getCachedUserSummary()?.isAdmin === true
+  const { isAdmin } = useCurrentUser()
   const clampTab = useCallback(
     (tab: DetailTab): DetailTab => (!isAdmin && tab === 'scrape' ? 'info' : tab),
     [isAdmin],
@@ -186,6 +180,8 @@ export default function ItemDetailModal({
   const [scrapeError, setScrapeError] = useState('')
   const [searchResults, setSearchResults] = useState<RemoteSearchResult[]>([])
   const searchSeqRef = useRef(0)
+  const seriesLookup = useRef<string | null>(null)
+  const searchEdited = useRef(false)
   const [searching, setSearching] = useState(false)
   const [searchProvider, setSearchProvider] = useState('')
   const [searchName, setSearchName] = useState('')
@@ -243,8 +239,7 @@ export default function ItemDetailModal({
 
   useEffect(() => {
     const preview = toBaseItem(itemId, initialItemRef.current)
-    if (preview) setItem(preview)
-    else setItem(null)
+    setItem(preview)
     setScrapeMsg('')
     setScrapeError('')
     setSearchProvider('')
@@ -252,36 +247,46 @@ export default function ItemDetailModal({
     setSubtitleError('')
     setSubtitleResults([])
     resetSearch()
-    void loadDetail(!preview)
-  }, [itemId, loadDetail, resetSearch])
+    seriesLookup.current = null
+    searchEdited.current = false
+    if (initialItemComplete && preview?.Id === itemId) {
+      detailRequestSeq.current++
+      setDetailLoading(false)
+      setDetailError('')
+    } else {
+      void loadDetail(!preview)
+    }
+  }, [itemId, initialItemComplete, loadDetail, resetSearch])
 
   useEffect(() => {
     if (!item) return
-    let cancelled = false
     const initialIdentifyName = (item.Type === 'Episode' || item.Type === 'Season')
       ? (item.SeriesName || item.Name)
       : item.Name
-    setSearchName(initialIdentifyName)
-    setSearchYear(item.ProductionYear?.toString() || '')
+    if (!searchEdited.current) {
+      setSearchName(initialIdentifyName)
+      setSearchYear(item.ProductionYear?.toString() || '')
+      resetSearch()
+    }
     setTmdbId(item.ProviderIds?.Tmdb || '')
     setTvdbId(item.ProviderIds?.Tvdb || '')
     setImdbId(item.ProviderIds?.Imdb || '')
     setBangumiId(item.ProviderIds?.Bangumi || '')
-    resetSearch()
-    const seq = searchSeqRef.current
     setRecursiveRefresh(item.Type === 'Series' || item.Type === 'Season')
-
-    if ((item.Type === 'Episode' || item.Type === 'Season') && item.SeriesId) {
-      api.getItem(item.SeriesId, ITEM_FIELDS)
-        .then(series => {
-          if (cancelled || seq !== searchSeqRef.current) return
-          setSearchName(series.Name || initialIdentifyName)
-          setSearchYear(series.ProductionYear?.toString() || item.ProductionYear?.toString() || '')
-        })
-        .catch(() => undefined)
-    }
-    return () => { cancelled = true }
   }, [resetSearch, item?.Id, item?.Name, item?.ProductionYear, item?.Type, item?.SeriesId, item?.SeriesName, item?.ProviderIds?.Tmdb, item?.ProviderIds?.Tvdb, item?.ProviderIds?.Imdb, item?.ProviderIds?.Bangumi])
+
+  useEffect(() => {
+    if (!isAdmin || activeTab !== 'scrape' || detailLoading || item?.Id !== itemId) return
+    if (item.Type !== 'Episode' && item.Type !== 'Season') return
+    if (searchEdited.current || !item.SeriesId || seriesLookup.current === item.SeriesId) return
+    seriesLookup.current = item.SeriesId
+    const seq = searchSeqRef.current
+    void api.getItem(item.SeriesId, 'ProductionYear').then(series => {
+      if (!mounted.current || seq !== searchSeqRef.current) return
+      if (series.Name) setSearchName(series.Name)
+      if (series.ProductionYear) setSearchYear(String(series.ProductionYear))
+    }).catch(() => undefined)
+  }, [isAdmin, activeTab, detailLoading, itemId, item?.Id, item?.Type, item?.SeriesId])
 
   const notifyRefresh = useCallback(() => {
     void loadDetail(false)
@@ -438,8 +443,14 @@ export default function ItemDetailModal({
     await runScrape(() => api.refreshItemMetadata(item.Id, replaceAll, canRefreshChildren && recursiveRefresh))
   }
 
+  function editSearch() {
+    searchEdited.current = true
+    resetSearch()
+  }
+
   async function handleSearch() {
     if (!item || searching || !searchName.trim()) return
+    searchEdited.current = true
     const seq = ++searchSeqRef.current
     setSearchResults([])
     setSearching(true)
@@ -447,7 +458,7 @@ export default function ItemDetailModal({
     try {
       const type = ['Series', 'Season', 'Episode'].includes(item.Type) ? 'Series' : 'Movie'
       const year = searchYear ? parseInt(searchYear) : undefined
-      const results: RemoteSearchResult[] = await api.searchRemote(
+      const results = await api.searchRemote(
         type,
         searchName,
         year,
@@ -945,14 +956,14 @@ export default function ItemDetailModal({
                       </div>
                       <Input
                         value={searchName}
-                        onChange={e => { resetSearch(); setSearchName(e.target.value) }}
+                        onChange={e => { editSearch(); setSearchName(e.target.value) }}
                         placeholder="名称"
                         className="min-w-0 flex-1"
                         onKeyDown={e => e.key === 'Enter' && void handleSearch()}
                       />
                       <Input
                         value={searchYear}
-                        onChange={e => { resetSearch(); setSearchYear(e.target.value) }}
+                        onChange={e => { editSearch(); setSearchYear(e.target.value) }}
                         placeholder="年份"
                         className="w-24 shrink-0"
                         onKeyDown={e => e.key === 'Enter' && void handleSearch()}

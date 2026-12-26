@@ -14,7 +14,6 @@ interface CachedPageOptions<T> {
   errorMessage?: string
   fallbackItems?: boolean
   fallbackTotal?: boolean
-  onItems?: (items: T[]) => void
 }
 
 export function useCachedPage<T>({
@@ -23,7 +22,6 @@ export function useCachedPage<T>({
   errorMessage = '加载失败',
   fallbackItems = true,
   fallbackTotal = true,
-  onItems,
 }: CachedPageOptions<T>) {
   const cached = getCachedView<PageSnapshot<T>>(cacheKey)
   const [items, setItems] = useState<T[]>(() => cached?.items || [])
@@ -45,7 +43,6 @@ export function useCachedPage<T>({
         const list = fallbackItems ? result.Items || [] : result.Items
         const count = fallbackTotal ? result.TotalRecordCount || 0 : result.TotalRecordCount
         setItems(list)
-        onItems?.(list)
         setTotal(count)
         setPage(nextPage)
         setHasLoaded(true)
@@ -65,7 +62,7 @@ export function useCachedPage<T>({
       .finally(() => {
         if (seq === loadSeqRef.current) setLoading(false)
       })
-  }, [cacheKey, fetchPage, errorMessage, fallbackItems, fallbackTotal, onItems])
+  }, [cacheKey, fetchPage, errorMessage, fallbackItems, fallbackTotal])
 
   useEffect(() => {
     load()

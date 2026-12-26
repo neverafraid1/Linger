@@ -317,9 +317,13 @@ async fn refresh_queued_episodes(
                     proxy_url: proxy_url.as_deref(),
                     options: &item.scrape_opts,
                 };
-                match request
-                    .run(state, ScrapeMode::CatchUp, Some(&cancel_rx))
-                    .await
+                match emby_app::metadata_scrape::run(
+                    request,
+                    state,
+                    ScrapeMode::CatchUp,
+                    Some(&cancel_rx),
+                )
+                .await
                 {
                     Ok(Some(ScrapeOutcome::Updated { .. })) => {
                         updated.fetch_add(1, Ordering::Relaxed);

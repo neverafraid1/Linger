@@ -227,41 +227,57 @@ struct EmbyPlayActivityQuery {
     data_type: Option<String>,
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn build_emby_stats_filter(
-    state: &ApiState,
-    days: Option<i32>,
-    end_date: Option<&str>,
-    include_extra_day: bool,
-    user_id: Option<&str>,
-    filter_csv: Option<&str>,
-    apply_min_duration: bool,
-    exclude_ignored_users: bool,
-) -> AppResult<(NaiveDate, NaiveDate, PlaybackStatsFilter)> {
-    let (from_date, to_date, start_utc, end_utc, tz) =
-        resolve_emby_window(days, end_date, include_extra_day)?;
-    let min_duration_secs = if apply_min_duration {
-        state
-            .playback_reporting
-            .get_config()
-            .await
-            .effective_min_duration_secs()
-    } else {
-        0
-    };
-    Ok((
-        from_date,
-        to_date,
-        PlaybackStatsFilter {
-            start_utc: Some(start_utc),
-            end_utc: Some(end_utc),
-            tz_offset_mins: tz,
-            user_id_raw: user_id.map(normalize_user_id_raw).filter(|s| !s.is_empty()),
-            item_types: parse_csv_types(filter_csv),
-            min_duration_secs,
-            exclude_ignored_users,
-        },
-    ))
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EmbyReport {
+    DailyActivity,
+    Breakdown,
+    TopMedia,
+    UserActivity,
+    Playlist,
+}
+
+impl EmbyFilteredWindowQuery {
+    async fn stats_filter(
+        &self,
+        state: &ApiState,
+        report: EmbyReport,
+    ) -> AppResult<(NaiveDate, NaiveDate, PlaybackStatsFilter)> {
+        let (from_date, to_date, start_utc, end_utc, tz) = resolve_emby_window(
+            self.days,
+            self.end_date.as_deref(),
+            report != EmbyReport::DailyActivity,
+        )?;
+        let min_duration_secs = if report != EmbyReport::UserActivity {
+            state
+                .playback_reporting
+                .get_config()
+                .await
+                .effective_min_duration_secs()
+        } else {
+            0
+        };
+        Ok((
+            from_date,
+            to_date,
+            PlaybackStatsFilter {
+                start_utc: Some(start_utc),
+                end_utc: Some(end_utc),
+                tz_offset_mins: tz,
+                user_id_raw: self
+                    .user_id
+                    .as_deref()
+                    .filter(|_| report != EmbyReport::UserActivity)
+                    .map(normalize_user_id_raw)
+                    .filter(|s| !s.is_empty()),
+                item_types: match report {
+                    EmbyReport::TopMedia | EmbyReport::UserActivity => Vec::new(),
+                    _ => parse_csv_types(self.filter.as_deref()),
+                },
+                min_duration_secs,
+                exclude_ignored_users: report != EmbyReport::Playlist,
+            },
+        ))
+    }
 }
 
 async fn emby_play_activity(
@@ -270,16 +286,13 @@ async fn emby_play_activity(
     Query(q): Query<EmbyPlayActivityQuery>,
 ) -> AppResult<impl IntoResponse> {
     require_admin(&auth)?;
-    let (from_date, to_date, filter) = build_emby_stats_filter(
-        &state,
-        q.days,
-        q.end_date.as_deref(),
-        false,
-        None,
-        q.filter.as_deref(),
-        true,
-        true,
-    )
+    let (from_date, to_date, filter) = EmbyFilteredWindowQuery {
+        days: q.days,
+        end_date: q.end_date,
+        user_id: None,
+        filter: q.filter,
+    }
+    .stats_filter(&state, EmbyReport::DailyActivity)
     .await?;
     let count_mode = q
         .data_type
@@ -354,17 +367,7 @@ async fn emby_hourly_report(
     Query(q): Query<EmbyFilteredWindowQuery>,
 ) -> AppResult<impl IntoResponse> {
     require_admin(&auth)?;
-    let (_, _, filter) = build_emby_stats_filter(
-        &state,
-        q.days,
-        q.end_date.as_deref(),
-        true,
-        q.user_id.as_deref(),
-        q.filter.as_deref(),
-        true,
-        true,
-    )
-    .await?;
+    let (_, _, filter) = q.stats_filter(&state, EmbyReport::Breakdown).await?;
     let report =
         emby_db::repo::playback_reporting::accumulate_hourly_heatmap(&state.db, &filter).await?;
     Ok(Json(report))
@@ -382,17 +385,7 @@ async fn emby_breakdown_report(
             "Unsupported BreakdownType '{breakdown_type}'. Expected one of: ItemType, PlaybackMethod, ClientName, DeviceName, UserId"
         ))
     })?;
-    let (_, _, filter) = build_emby_stats_filter(
-        &state,
-        q.days,
-        q.end_date.as_deref(),
-        true,
-        q.user_id.as_deref(),
-        q.filter.as_deref(),
-        true,
-        true,
-    )
-    .await?;
+    let (_, _, filter) = q.stats_filter(&state, EmbyReport::Breakdown).await?;
     let rows =
         emby_db::repo::playback_reporting::query_breakdown(&state.db, &filter, dimension).await?;
     let user_names = if dimension == BreakdownDimension::UserId {
@@ -429,17 +422,7 @@ async fn emby_top_media_report(
     is_movies: bool,
 ) -> AppResult<impl IntoResponse> {
     require_admin(&auth)?;
-    let (_, _, filter) = build_emby_stats_filter(
-        &state,
-        q.days,
-        q.end_date.as_deref(),
-        true,
-        q.user_id.as_deref(),
-        None,
-        true,
-        true,
-    )
-    .await?;
+    let (_, _, filter) = q.stats_filter(&state, EmbyReport::TopMedia).await?;
     let rows = if is_movies {
         emby_db::repo::playback_reporting::query_top_movies(&state.db, &filter, None).await?
     } else {
@@ -466,17 +449,7 @@ async fn emby_user_activity(
     require_admin(&auth)?;
     // Reference `ActivityRepository.GetUserReport` excludes UserList and does
     // not apply IgnoreSmallerThan.
-    let (_, _, filter) = build_emby_stats_filter(
-        &state,
-        q.days,
-        q.end_date.as_deref(),
-        true,
-        None,
-        None,
-        false,
-        true,
-    )
-    .await?;
+    let (_, _, filter) = q.stats_filter(&state, EmbyReport::UserActivity).await?;
     let rows =
         emby_db::repo::playback_reporting::query_user_activity_summary(&state.db, &filter).await?;
     let (user_names, image_tags) = load_user_lookup(&state).await?;
@@ -535,16 +508,13 @@ async fn emby_user_playlist(
     Query(q): Query<EmbyUserPlaylistQuery>,
 ) -> AppResult<impl IntoResponse> {
     require_admin(&auth)?;
-    let (_, _, filter) = build_emby_stats_filter(
-        &state,
-        q.days,
-        q.end_date.as_deref(),
-        true,
-        q.user_id.as_deref(),
-        q.filter.as_deref(),
-        true,
-        false,
-    )
+    let (_, _, filter) = EmbyFilteredWindowQuery {
+        days: q.days,
+        end_date: q.end_date,
+        user_id: q.user_id,
+        filter: q.filter,
+    }
+    .stats_filter(&state, EmbyReport::Playlist)
     .await?;
     let rows = emby_db::repo::playback_reporting::query_user_playlist(
         &state.db,

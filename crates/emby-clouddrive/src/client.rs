@@ -5,6 +5,7 @@ use std::future::Future;
 use std::time::{Duration, Instant};
 
 use tokio::sync::{Mutex, RwLock};
+use tracing::warn;
 
 use crate::{
     config::CloudDriveConfig,
@@ -35,15 +36,14 @@ struct CachedJwt {
     expires_at: Instant,
 }
 
-enum CachedMounts {
-    Ready {
-        mounts: Vec<MountPoint>,
-        fetched_at: Instant,
-    },
-    Failed {
-        message: String,
-        failed_at: Instant,
-    },
+#[derive(Default)]
+struct MountCacheState {
+    /// Last-known-good mount points and when they were last refreshed.
+    /// Preserved across transient RPC failures so FUSE/path protections and
+    /// monitor events never drop back to an empty mount table.
+    last_good: Option<(Vec<MountPoint>, Instant)>,
+    /// Most recent refresh failure and timestamp used for error-retry cooldown.
+    last_failure: Option<(String, Instant)>,
 }
 
 pub struct CloudDriveClient {
@@ -51,7 +51,7 @@ pub struct CloudDriveClient {
     overrides: Vec<PrefixOverride>,
     channel: GrpcWebChannel,
     jwt_cache: Mutex<Option<CachedJwt>>,
-    mount_cache: RwLock<Option<CachedMounts>>,
+    mount_cache: RwLock<MountCacheState>,
     mount_refresh_lock: Mutex<()>,
     mount_cache_ttl: Duration,
 }
@@ -59,7 +59,7 @@ pub struct CloudDriveClient {
 impl CloudDriveClient {
     pub fn new(config: CloudDriveConfig) -> Result<Self, GrpcWebError> {
         let config = config.sanitized();
-        let url = config.normalized_url().map_err(GrpcWebError::InvalidUrl)?;
+        let url = config.cloud_drive_url.clone();
         let overrides = parse_prefix_overrides(&config.path_prefix_overrides);
         let channel = GrpcWebChannel::new(url)?;
         Ok(Self {
@@ -67,7 +67,7 @@ impl CloudDriveClient {
             overrides,
             channel,
             jwt_cache: Mutex::new(None),
-            mount_cache: RwLock::new(None),
+            mount_cache: RwLock::new(MountCacheState::default()),
             mount_refresh_lock: Mutex::new(()),
             mount_cache_ttl: DEFAULT_MOUNT_CACHE_TTL,
         })
@@ -78,7 +78,16 @@ impl CloudDriveClient {
     }
 
     pub async fn invalidate_mount_cache(&self) {
-        *self.mount_cache.write().await = None;
+        *self.mount_cache.write().await = MountCacheState::default();
+    }
+
+    pub async fn last_known_good_mounts(&self) -> Option<Vec<MountPoint>> {
+        self.mount_cache
+            .read()
+            .await
+            .last_good
+            .as_ref()
+            .map(|(mounts, _)| mounts.clone())
     }
 
     /// Conditionally clear the cached password-minted JWT when a streaming or
@@ -203,60 +212,132 @@ impl CloudDriveClient {
             .await
     }
 
+    pub async fn get_mount_points(&self) -> Result<Vec<MountPoint>, GrpcWebError> {
+        self.get_mount_points_cached().await
+    }
+
     pub async fn get_mount_points_cached(&self) -> Result<Vec<MountPoint>, GrpcWebError> {
+        self.cached_mounts(None).await
+    }
+
+    pub(crate) async fn manages_path(&self, path: &str) -> bool {
+        if self.overrides.iter().any(|r| {
+            PathFormat::is_under(path, &r.to).is_some()
+                || PathFormat::is_under(path, &r.from).is_some()
+        }) {
+            return true;
+        }
+        // Include waiting for an in-flight admin or monitor refresh in the playback budget.
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(500);
+        let mounts = match self.cached_mounts(Some(deadline)).await {
+            Ok(mounts) => mounts,
+            Err(_) => match self.last_known_good_mounts().await {
+                Some(mounts) => mounts,
+                None => return true,
+            },
+        };
+        mounts.iter().any(|m| {
+            m.is_mounted
+                && !m.mount_path.is_empty()
+                && !m.source_dir.is_empty()
+                && PathFormat::is_under(
+                    path,
+                    &apply_prefix_overrides(&m.mount_path, &self.overrides),
+                )
+                .is_some()
+        })
+    }
+
+    async fn cached_mounts(
+        &self,
+        deadline: Option<tokio::time::Instant>,
+    ) -> Result<Vec<MountPoint>, GrpcWebError> {
         if let Some(result) = self.read_mount_cache_state().await {
             return result;
         }
-        // Single-flight coalescing so concurrent cache misses only trigger one RPC.
-        let _refresh_guard = self.mount_refresh_lock.lock().await;
+        // Single-flight coalescing so concurrent cache misses/refreshes only trigger one RPC.
+        let lock = self.mount_refresh_lock.lock();
+        let _refresh_guard = match deadline {
+            Some(end) => {
+                tokio::time::timeout_at(end, lock)
+                    .await
+                    .map_err(|_| GrpcWebError::Grpc {
+                        status: GrpcStatus::Unavailable,
+                        message: "Mount refresh in progress".into(),
+                    })?
+            }
+            None => lock.await,
+        };
         if let Some(result) = self.read_mount_cache_state().await {
             return result;
         }
-        self.fetch_mount_points_inner().await
+        match self.fetch_mount_points_inner(deadline).await {
+            Ok(mounts) => Ok(mounts),
+            Err(error) => {
+                if let Some(stale_mounts) = self.last_known_good_mounts().await {
+                    warn!(
+                        %error,
+                        mount_count = stale_mounts.len(),
+                        "CloudDrive2 GetMountPoints refresh failed transiently; retaining last-known-good mounts"
+                    );
+                    Ok(stale_mounts)
+                } else {
+                    Err(error)
+                }
+            }
+        }
     }
 
     async fn read_mount_cache_state(&self) -> Option<Result<Vec<MountPoint>, GrpcWebError>> {
         let guard = self.mount_cache.read().await;
-        match guard.as_ref()? {
-            CachedMounts::Ready { mounts, fetched_at }
-                if fetched_at.elapsed() < self.mount_cache_ttl =>
-            {
-                Some(Ok(mounts.clone()))
-            }
-            CachedMounts::Failed { message, failed_at }
-                if failed_at.elapsed() < MOUNT_FAILURE_BACKOFF =>
-            {
-                Some(Err(GrpcWebError::Grpc {
-                    status: GrpcStatus::Unavailable,
-                    message: message.clone(),
-                }))
-            }
-            _ => None,
+        if let Some((mounts, fetched_at)) = guard.last_good.as_ref()
+            && fetched_at.elapsed() < self.mount_cache_ttl
+        {
+            return Some(Ok(mounts.clone()));
         }
+        if let Some((message, failed_at)) = guard.last_failure.as_ref()
+            && failed_at.elapsed() < MOUNT_FAILURE_BACKOFF
+        {
+            if let Some((stale_mounts, _)) = guard.last_good.as_ref() {
+                return Some(Ok(stale_mounts.clone()));
+            }
+            return Some(Err(GrpcWebError::Grpc {
+                status: GrpcStatus::Unavailable,
+                message: message.clone(),
+            }));
+        }
+        None
     }
 
     pub async fn get_mount_points_fresh(&self) -> Result<Vec<MountPoint>, GrpcWebError> {
         let _refresh_guard = self.mount_refresh_lock.lock().await;
-        self.fetch_mount_points_inner().await
+        self.fetch_mount_points_inner(None).await
     }
 
-    async fn fetch_mount_points_inner(&self) -> Result<Vec<MountPoint>, GrpcWebError> {
-        let res: Result<GetMountPointsResult, _> = self
-            .authenticated_unary("GetMountPoints", &EmptyRequest)
-            .await;
+    async fn fetch_mount_points_inner(
+        &self,
+        deadline: Option<tokio::time::Instant>,
+    ) -> Result<Vec<MountPoint>, GrpcWebError> {
+        let rpc = self.authenticated_unary("GetMountPoints", &EmptyRequest);
+        let res: Result<GetMountPointsResult, _> = match deadline {
+            Some(end) => tokio::time::timeout_at(end, rpc).await.unwrap_or_else(|_| {
+                Err(GrpcWebError::Grpc {
+                    status: GrpcStatus::Unavailable,
+                    message: "Playback mount discovery timed out".into(),
+                })
+            }),
+            None => rpc.await,
+        };
         match res {
             Ok(result) => {
-                *self.mount_cache.write().await = Some(CachedMounts::Ready {
-                    mounts: result.mount_points.clone(),
-                    fetched_at: Instant::now(),
-                });
+                let mut cache = self.mount_cache.write().await;
+                cache.last_good = Some((result.mount_points.clone(), Instant::now()));
+                cache.last_failure = None;
                 Ok(result.mount_points)
             }
             Err(error) => {
-                *self.mount_cache.write().await = Some(CachedMounts::Failed {
-                    message: error.to_string(),
-                    failed_at: Instant::now(),
-                });
+                let mut cache = self.mount_cache.write().await;
+                cache.last_failure = Some((error.to_string(), Instant::now()));
                 Err(error)
             }
         }
@@ -416,10 +497,13 @@ impl CloudDriveClient {
                 mappings: self.map_mounts(mounts),
                 error: None,
             },
-            Err(err) => PathMappingsDto {
-                mappings: Vec::new(),
-                error: Some(err.to_string()),
-            },
+            Err(err) => {
+                let fallback = self.last_known_good_mounts().await.unwrap_or_default();
+                PathMappingsDto {
+                    mappings: self.map_mounts(fallback),
+                    error: Some(err.to_string()),
+                }
+            }
         }
     }
 
@@ -572,6 +656,50 @@ mod tests {
             read_only: false,
             is_mounted: true,
         }
+    }
+
+    #[tokio::test]
+    async fn playback_guard_bounds_the_wait_for_an_existing_mount_refresh() {
+        let client = CloudDriveClient::new(CloudDriveConfig {
+            cloud_drive_url: "http://127.0.0.1:1".into(),
+            ..Default::default()
+        })
+        .unwrap();
+        let _refresh = client.mount_refresh_lock.lock().await;
+        let managed = tokio::time::timeout(
+            Duration::from_secs(2),
+            client.manages_path("/unknown/movie.mkv"),
+        )
+        .await
+        .expect("a concurrent refresh must not stall playback");
+        assert!(managed);
+    }
+
+    #[tokio::test]
+    async fn playback_guard_distinguishes_empty_and_stale_mounts() {
+        let client = CloudDriveClient::new(CloudDriveConfig {
+            cloud_drive_url: "http://localhost:1234".into(),
+            path_prefix_overrides: "/CloudNAS=>/media".into(),
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(client.manages_path("/media/a").await);
+        client.mount_cache.write().await.last_good = Some((vec![], Instant::now()));
+        assert!(!client.manages_path("/local/a").await);
+        *client.mount_cache.write().await = MountCacheState {
+            last_good: Some((
+                vec![MountPoint {
+                    mount_path: "/mnt/cd2".into(),
+                    source_dir: "/".into(),
+                    is_mounted: true,
+                    ..Default::default()
+                }],
+                Instant::now() - DEFAULT_MOUNT_CACHE_TTL,
+            )),
+            last_failure: Some(("offline".into(), Instant::now())),
+        };
+        assert!(client.manages_path("/mnt/cd2/a").await);
+        assert!(!client.manages_path("/local/a").await);
     }
 
     #[tokio::test]
@@ -805,6 +933,65 @@ mod tests {
             2,
             "consecutive mount lookup failures must back off instead of retrying every call"
         );
+    }
+
+    #[tokio::test]
+    async fn transient_refresh_failure_preserves_last_known_good_mounts_with_cooldown() {
+        let state = MockState::new();
+        *state.mounts.lock().unwrap() = vec![test_mount("/CloudNAS", "/")];
+        let server = MockServer::start(state.clone()).await;
+
+        let mut client = CloudDriveClient::new(CloudDriveConfig {
+            cloud_drive_url: server.url.clone(),
+            api_token: "valid-api-token".into(),
+            path_prefix_overrides: "/CloudNAS=>/media".into(),
+            ..Default::default()
+        })
+        .unwrap();
+        client.mount_cache_ttl = Duration::from_millis(20);
+        let client = std::sync::Arc::new(client);
+
+        let initial = client.get_mount_points().await.unwrap();
+        assert_eq!(initial.len(), 1);
+        assert_eq!(state.get_mount_points_calls.load(Ordering::SeqCst), 1);
+
+        // Let TTL expire, then simulate a transient CloudDrive2 outage during concurrent refreshes.
+        tokio::time::sleep(Duration::from_millis(35)).await;
+        state.get_mount_points_delay_ms.store(30, Ordering::SeqCst);
+        state
+            .get_mount_points_fail_count
+            .store(10, Ordering::SeqCst);
+
+        let (r1, r2, r3) = tokio::join!(
+            client.get_mount_points(),
+            client.get_mount_points(),
+            client.get_mount_points(),
+        );
+        assert_eq!(
+            r1.unwrap()[0].mount_path,
+            "/CloudNAS",
+            "transient refresh error must not wipe last-known-good mounts"
+        );
+        assert_eq!(r2.unwrap().len(), 1);
+        assert_eq!(r3.unwrap().len(), 1);
+        assert_eq!(
+            state.get_mount_points_calls.load(Ordering::SeqCst),
+            2,
+            "concurrent expired refreshes must coalesce into one RPC and enter failure cooldown"
+        );
+
+        // Follow-up cached lookup within cooldown returns last-known-good mounts with 0 extra RPCs.
+        let during_cooldown = client.get_mount_points().await.unwrap();
+        assert_eq!(during_cooldown.len(), 1);
+        assert_eq!(state.get_mount_points_calls.load(Ordering::SeqCst), 2);
+
+        // Even an explicit fresh diagnostic failure must report its error without wiping last_good.
+        state.get_mount_points_delay_ms.store(0, Ordering::SeqCst);
+        let mappings = client.get_path_mappings().await;
+        assert!(mappings.error.is_some());
+        assert_eq!(mappings.mappings.len(), 1);
+        assert_eq!(mappings.mappings[0].server_prefix, "/media");
+        assert_eq!(client.get_mount_points().await.unwrap().len(), 1);
     }
 
     #[tokio::test]

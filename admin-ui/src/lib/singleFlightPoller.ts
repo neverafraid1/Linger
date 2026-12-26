@@ -66,7 +66,9 @@ export function createSingleFlightPoller(read: (surfaceError: boolean) => Promis
       running = false
       const next = queued
       queued = undefined
-      if (next !== undefined) refresh(next)
+      // Visibility will trigger the next automatic poll. Always honor explicit refreshes.
+      const waitForVisibility = next === false && polling && isDocumentHidden()
+      if (next !== undefined && !waitForVisibility) refresh(next)
       else schedule()
     })
   }

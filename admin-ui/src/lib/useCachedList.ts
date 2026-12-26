@@ -5,21 +5,23 @@ type ListSource<T> =
   | { fetchList: () => Promise<T[]>; fetchPage?: never }
   | { fetchPage: () => Promise<{ Items: T[] }>; fetchList?: never }
 
-export function useCachedList<T>(cacheKey: string, { fetchList, fetchPage }: ListSource<T>) {
+export function useCachedList<T>(
+  cacheKey: string,
+  { fetchList, fetchPage }: ListSource<T>,
+  { silentRefresh = false, errorMessage = '加载失败' } = {},
+) {
   const cached = getCachedView<T[]>(cacheKey)
   const [items, setItems] = useState<T[]>(() => cached || [])
+  const latest = useRef(items)
   const [loading, setLoading] = useState(!cached)
   const [hasLoaded, setHasLoaded] = useState(Boolean(cached))
   const [error, setError] = useState('')
   const loadSeqRef = useRef(0)
+  const mounted = useRef(false)
 
-  const load = useCallback(async (options?: { silent?: boolean } | { preventDefault(): void }) => {
+  const load = useCallback(async ({ silent = silentRefresh }: { silent?: boolean } = {}) => {
+    if (!mounted.current) return
     const seq = ++loadSeqRef.current
-    const silent =
-      typeof options === 'object' &&
-      options !== null &&
-      'silent' in options &&
-      options.silent === true
     if (!silent) setLoading(true)
     setError('')
     try {
@@ -32,20 +34,35 @@ export function useCachedList<T>(cacheKey: string, { fetchList, fetchPage }: Lis
         list = await fetchList()
       }
       if (seq !== loadSeqRef.current) return
+      latest.current = list
       setItems(list)
       setCachedView(cacheKey, list)
       setHasLoaded(true)
     } catch (err) {
-      if (seq === loadSeqRef.current) setError(err instanceof Error ? err.message : '加载失败')
+      if (seq === loadSeqRef.current) setError(err instanceof Error ? err.message : errorMessage)
     } finally {
       if (seq === loadSeqRef.current) setLoading(false)
     }
-  }, [cacheKey, fetchList, fetchPage])
+  }, [cacheKey, fetchList, fetchPage, silentRefresh, errorMessage])
 
   useEffect(() => {
+    mounted.current = true
     void load()
-    return () => { loadSeqRef.current++ }
+    return () => {
+      mounted.current = false
+      loadSeqRef.current++
+    }
   }, [load])
 
-  return { items, setItems, loading, hasLoaded, error, load }
+  // A successful mutation supersedes reads started before it completed.
+  function updateItems(update: (current: T[]) => T[]) {
+    if (!mounted.current) return
+    loadSeqRef.current++
+    latest.current = update(latest.current)
+    setItems(latest.current)
+    setCachedView(cacheKey, latest.current)
+    setLoading(false)
+  }
+
+  return { items, updateItems, loading, hasLoaded, error, load }
 }

@@ -9,10 +9,7 @@ export interface TrackOption {
   label: string
 }
 
-export const AUDIO_TRACK_OPTIONS: TrackOption[] = [
-  { value: 'original', label: '原声（容器默认）' },
-  { value: 'zh-mandarin', label: '国语 / 普通话' },
-  { value: 'zh-cantonese', label: '粤语' },
+const COMMON_LANGUAGES: readonly TrackOption[] = [
   { value: 'zho', label: '任意中文' },
   { value: 'eng', label: '英语' },
   { value: 'jpn', label: '日语' },
@@ -23,19 +20,19 @@ export const AUDIO_TRACK_OPTIONS: TrackOption[] = [
   { value: 'rus', label: '俄语' },
 ]
 
+export const AUDIO_TRACK_OPTIONS: TrackOption[] = [
+  { value: 'original', label: '原声（容器默认）' },
+  { value: 'zh-mandarin', label: '国语 / 普通话' },
+  { value: 'zh-cantonese', label: '粤语' },
+  ...COMMON_LANGUAGES,
+]
+
 export const SUBTITLE_TRACK_OPTIONS: TrackOption[] = [
   { value: 'zh-hans-bilingual', label: '简中双语（如简英 / 简日）' },
   { value: 'zh-hans', label: '简体中文' },
   { value: 'zh-hant-bilingual', label: '繁中双语（如繁英 / 繁日）' },
   { value: 'zh-hant', label: '繁体中文' },
-  { value: 'zho', label: '任意中文' },
-  { value: 'eng', label: '英语' },
-  { value: 'jpn', label: '日语' },
-  { value: 'kor', label: '韩语' },
-  { value: 'fra', label: '法语' },
-  { value: 'deu', label: '德语' },
-  { value: 'spa', label: '西班牙语' },
-  { value: 'rus', label: '俄语' },
+  ...COMMON_LANGUAGES,
 ]
 
 export const SUBTITLE_MODE_OPTIONS: TrackOption[] = [

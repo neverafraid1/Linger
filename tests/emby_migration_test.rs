@@ -4014,8 +4014,7 @@ async fn test_emby_direct_migration_without_scanner_skips_ghosts_and_supports_ca
     std::fs::write(&ep0, b"special").unwrap();
     std::fs::write(&ep1, b"ep1").unwrap();
 
-    // Deliberately spawn WITHOUT `library_scan_tx` to prove direct migration
-    // does NOT require a pre-scan.
+    // Direct migration works without a pre-scan.
     let app = TestApp::spawn().await;
     let (admin_id, admin_token) =
         create_and_login_admin(&app, &pool, &format!("direct_mig_admin_{suffix}")).await;

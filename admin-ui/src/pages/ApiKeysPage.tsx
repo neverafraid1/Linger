@@ -8,13 +8,12 @@ import { Button, DeleteIconButton } from '../components/ui/button'
 import { AlertBanner, Card, EmptyState, LoadingState, PageHeader } from '../components/ui/primitives'
 import { formatDateTime } from '../lib/format'
 import { useCachedList } from '../lib/useCachedList'
-import { getCachedView, setCachedView } from '../lib/viewCache'
 
 const APIKEYS_CACHE_KEY = 'page:apikeys'
 
 export default function ApiKeysPage() {
   const { confirm, toast } = useFeedback()
-  const { items: keys, setItems: setKeys, loading, hasLoaded, error, load } = useCachedList(APIKEYS_CACHE_KEY, {
+  const { items: keys, updateItems: updateKeys, loading, hasLoaded, error, load } = useCachedList(APIKEYS_CACHE_KEY, {
     fetchPage: api.getApiKeys,
   })
   const [showCreate, setShowCreate] = useState(false)
@@ -30,15 +29,11 @@ export default function ApiKeysPage() {
     if (!ok) return
     try {
       await api.deleteApiKey(key.AccessToken)
-      const withoutRevoked = (items: ApiKey[]) => items.filter(item => item.AccessToken !== key.AccessToken)
-      setKeys(withoutRevoked)
-      const latest = getCachedView<ApiKey[]>(APIKEYS_CACHE_KEY)
-      if (latest) setCachedView(APIKEYS_CACHE_KEY, withoutRevoked(latest))
-      // Invalidate any older GET immediately and reconcile concurrent creations.
+      updateKeys(items => items.filter(item => item.AccessToken !== key.AccessToken))
       void load()
       toast.success('已撤销密钥')
     } catch (e) {
-      toast.error(e instanceof Error ? e.message : '撤销失败')
+      toast.exception(e, '撤销失败')
     }
   }
 

@@ -4,6 +4,7 @@ mod delete;
 mod download;
 mod dto;
 mod hierarchy;
+mod parent;
 mod people;
 mod projection;
 mod query;
@@ -21,16 +22,19 @@ use axum::{
 use crate::router::fallback_handler;
 use crate::state::ApiState;
 
-pub(crate) use dto::{display_media_source_name, rows_to_list_dtos_with_server_id};
+pub(crate) use dto::rows_to_list_dtos_with_server_id;
 pub use dto::{
-    normalize_media_sources, normalize_media_streams, row_to_dto, row_to_dto_with_server_id,
+    display_media_source_name, normalize_media_sources, normalize_media_streams, row_to_dto,
+    row_to_dto_with_server_id,
 };
-pub(crate) use hierarchy::finalize_inline_rows;
 pub use hierarchy::{
-    ItemListOptions, apply_parent_or_library_filter, attach_tv_folder_metadata,
-    attach_tv_folder_metadata_for_projection, finalize_item_list, next_up_episode_rows,
-    next_up_global_episode_rows, next_up_global_scoped_episode_rows,
+    ItemListOptions, attach_tv_folder_metadata, attach_tv_folder_metadata_for_projection,
+    finalize_item_list, next_up_episode_rows, next_up_global_episode_rows,
+    next_up_global_scoped_episode_rows,
 };
+pub(crate) use hierarchy::{ListUserData, sort_media_rows_by_requested_ids};
+pub use parent::apply_parent_or_library_filter;
+pub(crate) use parent::{ResolvedParent, apply_parent_or_library_filter_detailed};
 pub use people::{
     PersonRecord, find_person_item_dto_for_user, find_person_record_for_user, public_person_id,
 };
@@ -44,6 +48,7 @@ pub(crate) use query::{
     favorite_filter, get_instant_mix, item_type_filters, latest_item_types, paged_items_value,
     played_filter, resumable_filter, resume_item_page,
 };
+pub(crate) use user_data::{apply_download_capability, attach_user_data_with_access};
 pub use user_data::{
     apply_user_download_policy_to_items, attach_user_data, attach_user_data_to_items,
     default_user_data_json, default_user_data_with_favorite, played_percentage, user_data_json,

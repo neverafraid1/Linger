@@ -16,13 +16,13 @@ use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 use uuid::Uuid;
 
-use super::access::{UserAccessContext, parse_emby_path_user_id, visible_library_ids};
+use super::access::{UserAccessContext, parse_emby_path_user_id};
 use super::items::{
     ItemListOptions, ItemProjection, ResumePage, empty_items_value, favorite_filter,
-    finalize_inline_rows, item_type_filters, latest_item_types, paged_items_value, played_filter,
-    resumable_filter, resume_item_page,
+    item_type_filters, latest_item_types, paged_items_value, played_filter, resumable_filter,
+    resume_item_page,
 };
-use super::library::collection_folder_items;
+use super::library::{collection_folder_items, ensure_system_boxsets_library_for_state};
 use crate::middleware::auth::AuthenticatedUser;
 use crate::resource_ids::parse_media_id;
 use crate::state::ApiState;
@@ -63,16 +63,20 @@ async fn get_user_views(
     require_user_view_scope(&auth, user_id)?;
 
     let include_hidden = q.include_hidden == Some(true);
-    let cache_key = format!("user-views:{include_hidden}");
+    let cache_key = if include_hidden {
+        "user-views:true"
+    } else {
+        "user-views:false"
+    };
     // A client often asks for views from several startup components. Keep a
     // cache hit completely DB-query-free and coalesce misses per user.
     let value = state
         .get_or_compute_user_media_read_json(
             user_id,
-            &cache_key,
+            cache_key,
             Duration::from_secs(60),
             || async {
-                let (libs, _) =
+                let (libs, _, _) =
                     ordered_user_view_libraries(&state, user_id, include_hidden).await?;
                 let items = collection_folder_items(&state, &libs, true).await?;
                 let total = items.len() as i32;
@@ -239,8 +243,37 @@ fn order_displayed_libraries(
             result.push(library);
         }
     }
+    if !result.is_empty() {
+        let known_order: HashSet<i64> = configured_library_display_order(configuration)
+            .into_iter()
+            .collect();
+        let mut newly_added_boxsets: Vec<emby_db::models::LibraryRow> = by_id
+            .into_values()
+            .filter(|lib| {
+                emby_db::repo::libraries::is_system_boxsets_library(lib)
+                    && !known_order.contains(&lib.id)
+            })
+            .collect();
+        newly_added_boxsets.sort_by_key(|lib| lib.id);
+        result.extend(newly_added_boxsets);
+    }
     let ids = result.iter().map(|library| library.id).collect();
     (result, ids)
+}
+
+async fn user_has_visible_collections(
+    state: &ApiState,
+    user_id: Uuid,
+    access: &UserAccessContext,
+) -> AppResult<bool> {
+    emby_db::repo::collections::has_any_visible_collection(
+        &state.db,
+        user_id,
+        false,
+        &access.visible_library_ids,
+        access.visibility_policy(),
+    )
+    .await
 }
 
 async fn get_library_display_preferences(
@@ -250,12 +283,18 @@ async fn get_library_display_preferences(
 ) -> AppResult<impl IntoResponse> {
     let user_id = parse_emby_path_user_id(&user_id_str)?;
     require_user_view_scope(&auth, user_id)?;
+    let _ = ensure_system_boxsets_library_for_state(&state).await?;
     let configuration = user_configuration(&state, user_id).await?;
-    let allowed: HashSet<i64> = visible_library_ids(&state, user_id)
-        .await?
-        .into_iter()
-        .collect();
-    let libraries = emby_db::repo::libraries::get_all(&state.db).await?;
+    let access = UserAccessContext::load(&state, user_id).await?;
+    let allowed: HashSet<i64> = access.visible_library_ids.iter().copied().collect();
+    let mut libraries = emby_db::repo::libraries::get_all(&state.db).await?;
+    if libraries
+        .iter()
+        .any(emby_db::repo::libraries::is_system_boxsets_library)
+        && !user_has_visible_collections(&state, user_id, &access).await?
+    {
+        libraries.retain(|lib| !emby_db::repo::libraries::is_system_boxsets_library(lib));
+    }
     let (_, shown_ids) = order_displayed_libraries(libraries.clone(), &allowed, &configuration);
     let available = libraries
         .into_iter()
@@ -320,14 +359,20 @@ async fn update_library_display_preferences(
 ) -> AppResult<impl IntoResponse> {
     let user_id = parse_emby_path_user_id(&user_id_str)?;
     require_user_view_scope(&auth, user_id)?;
-    let allowed: HashSet<i64> = visible_library_ids(&state, user_id)
-        .await?
-        .into_iter()
-        .collect();
+    let _ = ensure_system_boxsets_library_for_state(&state).await?;
+    let access = UserAccessContext::load(&state, user_id).await?;
+    let allowed: HashSet<i64> = access.visible_library_ids.iter().copied().collect();
     let selected = parse_library_display_ids(body.ordered_views, "OrderedViews", &allowed)?;
     let requested_display_order =
         parse_library_display_ids(body.display_order, "DisplayOrder", &allowed)?;
-    let libraries = emby_db::repo::libraries::get_all(&state.db).await?;
+    let mut libraries = emby_db::repo::libraries::get_all(&state.db).await?;
+    if libraries
+        .iter()
+        .any(emby_db::repo::libraries::is_system_boxsets_library)
+        && !user_has_visible_collections(&state, user_id, &access).await?
+    {
+        libraries.retain(|lib| !emby_db::repo::libraries::is_system_boxsets_library(lib));
+    }
     let available_ids = libraries
         .iter()
         .filter(|library| allowed.contains(&library.id))
@@ -375,28 +420,31 @@ async fn update_library_display_preferences(
     Ok(StatusCode::NO_CONTENT)
 }
 
-async fn ordered_visible_libraries(
-    state: &ApiState,
-    user_id: Uuid,
-) -> AppResult<(Vec<emby_db::models::LibraryRow>, Vec<i64>)> {
-    ordered_user_view_libraries(state, user_id, false).await
-}
-
 async fn ordered_user_view_libraries(
     state: &ApiState,
     user_id: Uuid,
     include_hidden: bool,
-) -> AppResult<(Vec<emby_db::models::LibraryRow>, Vec<i64>)> {
-    let visible_library_ids = visible_library_ids(state, user_id).await?;
+) -> AppResult<(
+    Vec<emby_db::models::LibraryRow>,
+    Vec<i64>,
+    UserAccessContext,
+)> {
+    let _ = ensure_system_boxsets_library_for_state(state).await?;
+    let access = UserAccessContext::load(state, user_id).await?;
     let configuration = user_configuration(state, user_id).await?;
-    let allowed: HashSet<i64> = visible_library_ids.into_iter().collect();
+    let allowed: HashSet<i64> = access.visible_library_ids.iter().copied().collect();
     let libraries = emby_db::repo::libraries::get_all(&state.db).await?;
-    Ok(order_user_view_libraries(
-        libraries,
-        &allowed,
-        &configuration,
-        include_hidden,
-    ))
+    let (mut result, mut ids) =
+        order_user_view_libraries(libraries, &allowed, &configuration, include_hidden);
+    if result
+        .iter()
+        .any(emby_db::repo::libraries::is_system_boxsets_library)
+        && !user_has_visible_collections(state, user_id, &access).await?
+    {
+        result.retain(|lib| !emby_db::repo::libraries::is_system_boxsets_library(lib));
+        ids = result.iter().map(|lib| lib.id).collect();
+    }
+    Ok((result, ids, access))
 }
 
 fn home_section_id(key: &str) -> String {
@@ -437,7 +485,7 @@ async fn get_home_sections(
     let user_id = parse_emby_path_user_id(&user_id_str)?;
     require_user_view_scope(&auth, user_id)?;
 
-    let (libs, _) = ordered_visible_libraries(&state, user_id).await?;
+    let (libs, _, _) = ordered_user_view_libraries(&state, user_id, false).await?;
     let parent_items = collection_folder_items(&state, &libs, true).await?;
 
     let mut sections = Vec::with_capacity(libs.len() + 2);
@@ -457,6 +505,9 @@ async fn get_home_sections(
     ));
 
     for (lib, parent_item) in libs.iter().zip(parent_items) {
+        if emby_db::repo::libraries::is_boxsets_library(lib) {
+            continue;
+        }
         let mut section = home_section_base(
             home_section_id(&format!("latestmedia:{}", lib.id)),
             format!("最新{}", lib.name),
@@ -529,7 +580,7 @@ async fn get_section_items(
 
     let start = q.start_index.unwrap_or(0).max(0);
     let limit = q.limit.unwrap_or(16).max(0);
-    let (libs, visible_ids) = ordered_visible_libraries(&state, user_id).await?;
+    let (libs, visible_ids, access) = ordered_user_view_libraries(&state, user_id, false).await?;
     let page = |items, total| {
         Json(paged_items_value(
             items,
@@ -551,8 +602,15 @@ async fn get_section_items(
         return Ok(page(paged, total));
     }
 
-    let access = UserAccessContext::load(&state, user_id).await?;
-
+    let options = ItemListOptions {
+        projection: ItemProjection::Browse,
+        fields: q.fields.as_deref(),
+        enable_images: q.enable_images,
+        enable_image_types: q.enable_image_types.as_deref(),
+        image_type_limit: q.image_type_limit,
+        enable_user_data: q.enable_user_data,
+        include_tv_counts: false,
+    };
     if section_id.eq_ignore_ascii_case(&home_section_id("resume")) {
         let (rows, total) = resume_item_page(
             &state,
@@ -568,28 +626,25 @@ async fn get_section_items(
             },
         )
         .await?;
-        let items = finalize_inline_rows(
-            &state,
-            rows,
-            user_id,
-            ItemListOptions {
-                projection: ItemProjection::Browse,
-                fields: q.fields.as_deref(),
-                enable_images: q.enable_images,
-                enable_image_types: q.enable_image_types.as_deref(),
-                image_type_limit: q.image_type_limit,
-                enable_user_data: q.enable_user_data,
-                include_tv_counts: false,
-            },
-        )
-        .await?;
+        let items = options
+            .finalize_rows(&state, rows, user_id, None, &access, None)
+            .await?;
         return Ok(page(items, total));
     }
 
     if let Some(lib) = libs.iter().find(|lib| {
         section_id.eq_ignore_ascii_case(&home_section_id(&format!("latestmedia:{}", lib.id)))
     }) {
-        if let Some(vcfg) = lib.virtual_library_config()
+        if emby_db::repo::libraries::is_boxsets_library(lib) {
+            return Ok(page(Vec::new(), 0));
+        }
+        let options = ItemListOptions {
+            projection: ItemProjection::Latest,
+            include_tv_counts: true,
+            ..options
+        };
+        let virtual_config = lib.virtual_library_config();
+        if let Some(vcfg) = &virtual_config
             && vcfg.mode == emby_core::virtual_library::VirtualLibraryMode::ExternalList
         {
             let filters = crate::routes::external_lists::ExternalListEvalFilters {
@@ -604,20 +659,12 @@ async fn get_section_items(
                 &access,
                 user_id,
                 &filters,
-                ItemListOptions {
-                    projection: ItemProjection::Latest,
-                    fields: q.fields.as_deref(),
-                    enable_images: q.enable_images,
-                    enable_image_types: q.enable_image_types.as_deref(),
-                    image_type_limit: q.image_type_limit,
-                    enable_user_data: q.enable_user_data,
-                    include_tv_counts: true,
-                },
+                options,
             )
             .await?;
             return Ok(page(items, total));
         }
-        let query = if let Some(vcfg) = lib.virtual_library_config() {
+        let query = if let Some(vcfg) = virtual_config {
             let mut query = ItemQuery {
                 user_id: Some(user_id),
                 start_index: start,
@@ -661,21 +708,9 @@ async fn get_section_items(
             query
         };
         let result = emby_db::repo::items::query_items(&state.db, &query).await?;
-        let items = finalize_inline_rows(
-            &state,
-            result.items,
-            user_id,
-            ItemListOptions {
-                projection: ItemProjection::Latest,
-                fields: q.fields.as_deref(),
-                enable_images: q.enable_images,
-                enable_image_types: q.enable_image_types.as_deref(),
-                image_type_limit: q.image_type_limit,
-                enable_user_data: q.enable_user_data,
-                include_tv_counts: true,
-            },
-        )
-        .await?;
+        let items = options
+            .finalize_rows(&state, result.items, user_id, None, &access, None)
+            .await?;
         return Ok(page(items, result.total_count as i32));
     }
 
@@ -732,9 +767,22 @@ async fn get_user_suggestions(
         ..Default::default()
     };
     access.apply_to_item_query(&mut query);
+    let options = ItemListOptions {
+        projection: ItemProjection::Suggestions,
+        fields: q.fields.as_deref(),
+        enable_images: q.enable_images,
+        enable_image_types: q.enable_image_types.as_deref(),
+        image_type_limit: q.image_type_limit,
+        enable_user_data: q.enable_user_data,
+        include_tv_counts: false,
+    };
     if let Some(pid) = q.parent_id.as_deref() {
-        if let Some((vlib, vcfg)) =
-            crate::routes::virtual_libraries::load_virtual_library_by_parent_id(&state, pid).await?
+        let parent = crate::routes::items::ResolvedParent::new(Some(pid));
+        if let Some((vlib, Some(vcfg))) =
+            crate::routes::items::apply_parent_or_library_filter_detailed(
+                &state, &mut query, &parent, true,
+            )
+            .await?
         {
             if vcfg.mode == emby_core::virtual_library::VirtualLibraryMode::ExternalList {
                 if force_empty {
@@ -766,15 +814,7 @@ async fn get_user_suggestions(
                         &access,
                         user_id,
                         &ext_filters,
-                        ItemListOptions {
-                            projection: ItemProjection::Suggestions,
-                            fields: q.fields.as_deref(),
-                            enable_images: q.enable_images,
-                            enable_image_types: q.enable_image_types.as_deref(),
-                            image_type_limit: q.image_type_limit,
-                            enable_user_data: q.enable_user_data,
-                            include_tv_counts: false,
-                        },
+                        options,
                     )
                     .await?;
                 return Ok(Json(paged_items_value(
@@ -794,36 +834,20 @@ async fn get_user_suggestions(
                 q.sort_by.as_deref().is_some_and(|s| !s.trim().is_empty());
             crate::routes::virtual_libraries::apply_virtual_library_to_item_query(
                 &state,
-                &vlib,
-                &vcfg,
+                vlib,
+                vcfg,
                 &access,
                 Some(user_id),
                 &mut query,
                 has_explicit_client_sort,
             )
             .await?;
-        } else {
-            let _ =
-                crate::routes::items::apply_parent_or_library_filter(&state, &mut query, pid, true)
-                    .await?;
         }
     }
     let result = emby_db::repo::items::query_items(&state.db, &query).await?;
-    let items = finalize_inline_rows(
-        &state,
-        result.items,
-        user_id,
-        ItemListOptions {
-            projection: ItemProjection::Suggestions,
-            fields: q.fields.as_deref(),
-            enable_images: q.enable_images,
-            enable_image_types: q.enable_image_types.as_deref(),
-            image_type_limit: q.image_type_limit,
-            enable_user_data: q.enable_user_data,
-            include_tv_counts: false,
-        },
-    )
-    .await?;
+    let items = options
+        .finalize_rows(&state, result.items, user_id, None, &access, None)
+        .await?;
     Ok(Json(paged_items_value(
         items,
         result.total_count as i32,
@@ -967,5 +991,56 @@ mod tests {
 
         let (_, with_hidden) = order_user_view_libraries(libraries, &allowed, &configuration, true);
         assert_eq!(with_hidden, vec![12, 11, 10]);
+    }
+
+    #[test]
+    fn newly_created_system_boxsets_library_shows_by_default_until_explicitly_hidden() {
+        let movies = LibraryRow {
+            id: 10,
+            name: "电影".into(),
+            r#type: "movies".into(),
+            paths: json!([]),
+            options: json!({}),
+            created_at: chrono::Utc::now(),
+            last_scan_at: None,
+        };
+        let boxsets = LibraryRow {
+            id: 99,
+            name: "合集".into(),
+            r#type: "boxsets".into(),
+            paths: json!([]),
+            options: json!({ "LinlangSystemBoxsets": true }),
+            created_at: chrono::Utc::now(),
+            last_scan_at: None,
+        };
+        let allowed: HashSet<i64> = [10, 99].into_iter().collect();
+
+        // User saved display preferences before system boxsets existed -> boxsets appears.
+        let before_boxsets_cfg = json!({
+            "LinlangLibraryDisplayConfigured": true,
+            "LinlangLibraryDisplayOrder": ["10"],
+            "OrderedViews": ["10"],
+        });
+        let (_, shown) = order_user_view_libraries(
+            vec![movies.clone(), boxsets.clone()],
+            &allowed,
+            &before_boxsets_cfg,
+            false,
+        );
+        assert_eq!(shown, vec![10, 99]);
+
+        // User explicitly unchecked boxsets -> recorded in DisplayOrder, omitted from OrderedViews.
+        let explicitly_hidden_cfg = json!({
+            "LinlangLibraryDisplayConfigured": true,
+            "LinlangLibraryDisplayOrder": ["10", "99"],
+            "OrderedViews": ["10"],
+        });
+        let (_, hidden) = order_user_view_libraries(
+            vec![movies, boxsets],
+            &allowed,
+            &explicitly_hidden_cfg,
+            false,
+        );
+        assert_eq!(hidden, vec![10]);
     }
 }

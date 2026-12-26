@@ -978,3 +978,108 @@ async fn login_rate_limiting_exempts_lan_ignores_spoofed_proxy_headers_and_locks
     );
     let _ = emby_db::repo::users::delete(&pool, victim_id).await;
 }
+
+#[tokio::test]
+#[ignore = "requires running PostgreSQL (run with --include-ignored)"]
+async fn linlang_atomic_user_creation_and_private_collection_cascade_on_user_delete() {
+    let app = TestApp::spawn().await;
+    let pool = test_pool().await;
+    let suffix = uuid::Uuid::new_v4().simple().to_string();
+    let (_, admin_token, _) = app
+        .create_and_login_user(&pool, &format!("atomic-admin-{suffix}"), true)
+        .await;
+
+    let unique_name = format!("atomic_user_{suffix}");
+    let created = app
+        .post_auth("/Linlang/Users", &admin_token)
+        .json(&serde_json::json!({
+            "Name": unique_name,
+            "Password": "AtomicUserPass!9"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(created.status(), 200);
+    let created_json: serde_json::Value = created.json().await.unwrap();
+    let user_id_str = created_json["Id"].as_str().unwrap().to_string();
+    let user_uuid = uuid::Uuid::parse_str(&user_id_str).unwrap();
+    assert_eq!(
+        created_json["Policy"]["EnableContentDownloading"],
+        serde_json::json!(false),
+        "new users created via /Linlang/Users must default EnableContentDownloading to false"
+    );
+
+    // Empty password login must be rejected immediately (zero empty-password window).
+    let empty_pw_login = app
+        .post("/Users/AuthenticateByName")
+        .json(&serde_json::json!({ "Username": unique_name, "Pw": "" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(empty_pw_login.status(), 401);
+
+    // Configured password succeeds immediately.
+    let login = app
+        .post("/Users/AuthenticateByName")
+        .json(&serde_json::json!({ "Username": unique_name, "Pw": "AtomicUserPass!9" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(login.status(), 200);
+    let user_token = login.json::<serde_json::Value>().await.unwrap()["AccessToken"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(!user_token.is_empty());
+
+    // User owns a private collection with a polymorphic Collection image row;
+    // deleting the user must CASCADE delete the private collection AND clean up
+    // its polymorphic `images` row, never turning user_id NULL (public collection).
+    let col_id =
+        emby_db::repo::collections::insert(&pool, "PrivateSecretBoxSet", Some(user_uuid), false)
+            .await
+            .unwrap();
+    emby_db::repo::images::upsert_owner_image(
+        &pool,
+        "Collection",
+        col_id,
+        "Primary",
+        Some(0),
+        "/tmp/nonexistent-private-collection-cover.jpg",
+        "privtag123",
+        Some(600),
+        Some(900),
+        1234,
+        "jpg",
+    )
+    .await
+    .unwrap();
+
+    let del_resp = app
+        .delete_auth(&format!("/Users/{user_id_str}"), &admin_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(del_resp.status(), 204);
+
+    let remaining = emby_db::repo::collections::get_by_id(&pool, col_id)
+        .await
+        .unwrap();
+    assert!(
+        remaining.is_none(),
+        "deleting user {user_uuid} must cascade-delete private collection {col_id} instead of making it public"
+    );
+    let remaining_img = emby_db::repo::images::get_owner_image_path_and_tag(
+        &pool,
+        "Collection",
+        col_id,
+        "Primary",
+        0,
+    )
+    .await
+    .unwrap();
+    assert!(
+        remaining_img.is_none(),
+        "deleting user {user_uuid} must also delete polymorphic Collection image rows"
+    );
+}

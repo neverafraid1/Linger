@@ -186,7 +186,7 @@ export default function CloudDrivePage() {
       setMappings(cdMappings)
     } catch (reason) {
       if (seq === statusSeqRef.current) {
-        toast.error(reason instanceof Error ? reason.message : '刷新运行状态失败')
+        toast.exception(reason, '刷新运行状态失败')
       }
     } finally {
       if (seq === statusSeqRef.current) {
@@ -238,7 +238,7 @@ export default function CloudDrivePage() {
       toast.success('CloudDrive2 配置已保存并生效')
       void loadLiveStatus(Boolean(saved.CloudDriveUrl?.trim()))
     } catch (reason) {
-      if (seq === saveSeqRef.current) toast.error(reason instanceof Error ? reason.message : '保存失败')
+      if (seq === saveSeqRef.current) toast.exception(reason, '保存失败')
     } finally {
       if (seq === saveSeqRef.current) setSaving(false)
     }
@@ -254,7 +254,7 @@ export default function CloudDrivePage() {
       setTestResult(result)
     } catch (reason) {
       if (seq === testSeqRef.current) {
-        toast.error(reason instanceof Error ? reason.message : '测试连接失败')
+        toast.exception(reason, '测试连接失败')
       }
     } finally {
       if (seq === testSeqRef.current) {

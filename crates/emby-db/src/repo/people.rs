@@ -20,7 +20,18 @@ const PERSON_SELECT: &str = r#"id, identity_key, name, overview, provider_ids, e
     metadata_refreshed_at, metadata_refresh_attempted_at,
     date_created, date_modified"#;
 
-#[derive(Debug, Clone, sqlx::FromRow)]
+pub(crate) fn person_select_cols(alias: &str) -> String {
+    format!(
+        "{alias}.id, {alias}.identity_key, {alias}.name, {alias}.overview, \
+         {alias}.provider_ids, {alias}.external_urls, \
+         {alias}.image_url, {alias}.image_path, {alias}.primary_image_tag, \
+         {alias}.premiere_date, {alias}.production_locations, \
+         {alias}.metadata_refreshed_at, {alias}.metadata_refresh_attempted_at, \
+         {alias}.date_created, {alias}.date_modified"
+    )
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, sqlx::FromRow)]
 pub struct PersonRow {
     pub id: i64,
     pub identity_key: String,
@@ -47,12 +58,13 @@ pub struct PersonStub {
     pub image_url: Option<String>,
 }
 
-struct PeopleFavoriteFilter<'a> {
-    user_id: Uuid,
-    is_favorite: bool,
-    include_item_types: Option<&'a [String]>,
-    parent_id: Option<i64>,
-    recursive: bool,
+pub struct PeopleFavoriteFilter<'a> {
+    pub entity_ids: Option<&'a [i64]>,
+    pub user_id: Uuid,
+    pub is_favorite: bool,
+    pub include_item_types: Option<&'a [String]>,
+    pub parent_id: Option<i64>,
+    pub recursive: bool,
 }
 
 fn push_people_where(
@@ -86,6 +98,11 @@ fn push_people_where(
     .push(")");
 
     if let Some(fav) = favorite {
+        if let Some(ids) = fav.entity_ids {
+            qb.push(" AND entity.id = ANY(")
+                .push_bind(ids.to_vec())
+                .push(")");
+        }
         if let Some(types) = fav.include_item_types.filter(|t| !t.is_empty()) {
             let lowered: Vec<String> = types.iter().map(|t| t.to_ascii_lowercase()).collect();
             qb.push(" AND LOWER(entity.type) = ANY(")
@@ -206,76 +223,66 @@ fn standard_people_order(sort_by_date_created: bool, descending: bool) -> &'stat
     }
 }
 
-/// Return one page of visible people filtered by their user-scoped favourite
-/// flag. Emits search vs non-search SQL shapes so PostgreSQL prepared
-/// statements keep GIN bigram index plans instead of degrading to a seq scan.
+/// Query a page and optionally count it with the exact same scope.
 #[allow(clippy::too_many_arguments)]
-pub async fn list_page_by_favorite_in_libraries(
+pub async fn people_page(
     pool: &PgPool,
-    user_id: Uuid,
-    is_favorite: bool,
     library_ids: &[i64],
     policy: VisibilityPolicy<'_>,
-    include_item_types: Option<&[String]>,
-    parent_id: Option<i64>,
-    recursive: bool,
+    favorite: Option<&PeopleFavoriteFilter<'_>>,
     search_term: Option<&str>,
     enable_chinese_search: bool,
     sort_by_date_created: bool,
     descending: bool,
+    mixed: bool,
     start: i64,
     limit: i64,
-) -> AppResult<Vec<PersonRow>> {
-    let favorite = PeopleFavoriteFilter {
-        user_id,
-        is_favorite,
-        include_item_types,
-        parent_id,
-        recursive,
+    include_total_count: bool,
+) -> AppResult<(Vec<PersonRow>, i64)> {
+    if library_ids.is_empty()
+        || favorite
+            .and_then(|f| f.entity_ids)
+            .is_some_and(<[i64]>::is_empty)
+    {
+        return Ok((Vec::new(), 0));
+    }
+    let rows = if limit <= 0 {
+        Vec::new()
+    } else {
+        let mixed_order;
+        let order = if mixed && favorite.is_none() {
+            mixed_order = mixed_people_order(sort_by_date_created, descending);
+            &mixed_order[..]
+        } else {
+            standard_people_order(sort_by_date_created, descending)
+        };
+        query_people_page(
+            pool,
+            library_ids,
+            policy,
+            favorite,
+            search_term,
+            enable_chinese_search,
+            order,
+            start,
+            limit,
+        )
+        .await?
     };
-    query_people_page(
-        pool,
-        library_ids,
-        policy,
-        Some(&favorite),
-        search_term,
-        enable_chinese_search,
-        standard_people_order(sort_by_date_created, descending),
-        start,
-        limit,
-    )
-    .await
-}
-
-#[allow(clippy::too_many_arguments)]
-pub async fn count_by_favorite_in_libraries(
-    pool: &PgPool,
-    user_id: Uuid,
-    is_favorite: bool,
-    library_ids: &[i64],
-    policy: VisibilityPolicy<'_>,
-    include_item_types: Option<&[String]>,
-    parent_id: Option<i64>,
-    recursive: bool,
-    search_term: Option<&str>,
-    enable_chinese_search: bool,
-) -> AppResult<i64> {
-    let favorite = PeopleFavoriteFilter {
-        user_id,
-        is_favorite,
-        include_item_types,
-        parent_id,
-        recursive,
+    let total = if include_total_count {
+        query_people_count(
+            pool,
+            library_ids,
+            policy,
+            favorite,
+            search_term,
+            enable_chinese_search,
+        )
+        .await?
+    } else {
+        0
     };
-    query_people_count(
-        pool,
-        library_ids,
-        policy,
-        Some(&favorite),
-        search_term,
-        enable_chinese_search,
-    )
-    .await
+    Ok((rows, total))
 }
 
 pub async fn set_favorite(
@@ -496,9 +503,24 @@ pub async fn get_by_name_in_libraries(
     .await?)
 }
 
-/// Fetch one visible stored person for each requested display name.  The
-/// identity-key tie break matches [`get_by_name_in_libraries`] while avoiding
-/// one round trip per item on the Persons taxonomy endpoint.
+fn dedup_lower_person_names(names: &[String]) -> Vec<String> {
+    let mut seen = HashSet::with_capacity(names.len());
+    let mut lower_names = Vec::with_capacity(names.len());
+    for name in names {
+        let lowered = name.to_lowercase();
+        if !lowered.is_empty() && seen.insert(lowered.clone()) {
+            lower_names.push(lowered);
+        }
+    }
+    lower_names
+}
+
+/// Fetch one visible stored person for each requested display name. The
+/// identity-key tie break matches [`get_by_name_in_libraries`] while driving
+/// `people_name_ci_idx` + `person_credits_identity_library_idx` via
+/// `UNNEST` + `CROSS JOIN LATERAL` so PostgreSQL 18 probes one B-tree entry per
+/// name instead of overestimating `LOWER(name) = ANY($1)` into a parallel full
+/// scan of `person_credits` and `media_entities`.
 pub async fn get_by_names_in_libraries(
     pool: &PgPool,
     names: &[String],
@@ -508,25 +530,66 @@ pub async fn get_by_names_in_libraries(
     if names.is_empty() || library_ids.is_empty() {
         return Ok(Vec::new());
     }
-    let names = names
-        .iter()
-        .map(|name| name.to_lowercase())
-        .collect::<Vec<_>>();
+    let lower_names = dedup_lower_person_names(names);
+    if lower_names.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let normalized_tags = normalize_policy_tags(policy.blocked_tags);
+    let has_entity_policy = policy.parental_rating_limit.is_some() || normalized_tags.is_some();
+    let person_cols = person_select_cols("person");
+    let inner_cols = person_select_cols("p");
+
+    if !has_entity_policy {
+        return Ok(sqlx::query_as(trusted_sql!(
+            r#"SELECT {person_cols}
+                 FROM UNNEST($1::text[]) AS req(lower_name)
+                 CROSS JOIN LATERAL (
+                     SELECT {inner_cols}
+                       FROM people AS p
+                      WHERE LOWER(p.name) = req.lower_name
+                        AND EXISTS (
+                            SELECT 1
+                              FROM person_credits AS credit
+                             WHERE credit.identity_key = p.identity_key
+                               AND credit.library_id = ANY($2)
+                        )
+                      ORDER BY p.identity_key ASC
+                      LIMIT 1
+                 ) AS person"#,
+        ))
+        .bind(lower_names)
+        .bind(library_ids)
+        .fetch_all(pool)
+        .await?);
+    }
+
     let (normalized_tags, policy_filter) = positional_policy_filter(
         "entity",
         3,
         policy.blocked_tags,
         policy.tag_blocking_mode_inclusive,
     );
-    let visible_credit = visible_person_credit_sql(&policy_filter);
     Ok(sqlx::query_as(trusted_sql!(
-        r#"SELECT DISTINCT ON (LOWER(person.name)) {PERSON_SELECT}
-             FROM people AS person
-            WHERE LOWER(person.name) = ANY($1)
-              AND {visible_credit}
-            ORDER BY LOWER(person.name), person.identity_key"#,
+        r#"SELECT {person_cols}
+             FROM UNNEST($1::text[]) AS req(lower_name)
+             CROSS JOIN LATERAL (
+                 SELECT {inner_cols}
+                   FROM people AS p
+                  WHERE LOWER(p.name) = req.lower_name
+                    AND EXISTS (
+                        SELECT 1
+                          FROM person_credits AS credit
+                          JOIN media_entities AS entity ON entity.id = credit.entity_id
+                         WHERE credit.identity_key = p.identity_key
+                           AND credit.library_id = ANY($2)
+                           AND {policy_filter}
+                    )
+                  ORDER BY p.identity_key ASC
+                  LIMIT 1
+             ) AS person"#,
     ))
-    .bind(names)
+    .bind(lower_names)
     .bind(library_ids)
     .bind(policy.parental_rating_limit)
     .bind(normalized_tags.as_deref())
@@ -595,58 +658,16 @@ pub async fn list_page_in_libraries(
     .await
 }
 
-/// A page for the mixed ItemsService virtual-Person source.
-#[allow(clippy::too_many_arguments)]
-pub async fn list_mixed_items_page_in_libraries(
-    pool: &PgPool,
-    library_ids: &[i64],
-    policy: VisibilityPolicy<'_>,
-    search_term: Option<&str>,
-    enable_chinese_search: bool,
-    sort_by_date_created: bool,
-    descending: bool,
-    start: i64,
-    limit: i64,
-) -> AppResult<Vec<PersonRow>> {
+fn mixed_people_order(sort_by_date_created: bool, descending: bool) -> String {
     let direction = if descending { "DESC" } else { "ASC" };
     let ascii_sort_name = "translate(person.name, 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz') COLLATE \"C\"";
-    let order = if sort_by_date_created {
+    if sort_by_date_created {
         format!(
             "person.date_created {direction} NULLS LAST, {ascii_sort_name} {direction}, person.identity_key {direction}"
         )
     } else {
         format!("{ascii_sort_name} {direction}, person.identity_key {direction}")
-    };
-    query_people_page(
-        pool,
-        library_ids,
-        policy,
-        None,
-        search_term,
-        enable_chinese_search,
-        &order,
-        start,
-        limit,
-    )
-    .await
-}
-
-pub async fn count_in_libraries(
-    pool: &PgPool,
-    library_ids: &[i64],
-    policy: VisibilityPolicy<'_>,
-    search_term: Option<&str>,
-    enable_chinese_search: bool,
-) -> AppResult<i64> {
-    query_people_count(
-        pool,
-        library_ids,
-        policy,
-        None,
-        search_term,
-        enable_chinese_search,
-    )
-    .await
+    }
 }
 
 /// Resolves a person only when at least one visible library contains a
@@ -1221,4 +1242,52 @@ pub async fn set_local_image_by_id(
 /// returning any previously stored local file path for post-commit cleanup.
 pub async fn clear_local_image_by_id(pool: &PgPool, person_id: i64) -> AppResult<Option<String>> {
     set_local_image_by_column(pool, "id", person_id, None).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::dedup_lower_person_names;
+
+    #[test]
+    fn dedup_lower_person_names_preserves_order_and_drops_duplicates() {
+        let names = vec![
+            "Tom Cruise".to_string(),
+            "Alice".to_string(),
+            "tom cruise".to_string(),
+            String::new(),
+            "Édith Piaf".to_string(),
+            "édith piaf".to_string(),
+            "ALICE".to_string(),
+        ];
+        assert_eq!(
+            dedup_lower_person_names(&names),
+            vec!["tom cruise", "alice", "édith piaf"]
+        );
+    }
+}
+
+#[cfg(test)]
+mod scope_tests {
+    #[test]
+    fn person_facet_filter_embeds_scoped_entity_ids_when_present() {
+        let filter = super::PeopleFavoriteFilter {
+            user_id: uuid::Uuid::nil(),
+            is_favorite: true,
+            include_item_types: None,
+            parent_id: None,
+            recursive: true,
+            entity_ids: Some(&[101, 202]),
+        };
+        let mut qb = sqlx::QueryBuilder::<sqlx::Postgres>::new("SELECT 1 FROM people AS person");
+        super::push_people_where(
+            &mut qb,
+            &[10, 20],
+            Default::default(),
+            Some(&filter),
+            None,
+            false,
+        );
+        let sql = qb.sql().as_str().to_owned();
+        assert!(sql.contains("AND entity.id = ANY("));
+    }
 }

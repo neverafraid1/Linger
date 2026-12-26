@@ -60,19 +60,13 @@ pub fn row_to_dto_with_server_id(
     let parent_id = row
         .parent_id
         .or_else(|| (is_video_like(&item_type) || item_type == "Series").then_some(row.library_id));
-    let is_strm_item = is_strm_item_row(&row);
-    let stored_streams: Vec<MediaStream> =
-        decode_jsonb_or_default(row_id, "media_streams", row.media_streams.clone());
-    let stored_sources: Vec<MediaSourceInfo> =
-        decode_jsonb_or_default(row_id, "media_sources", row.media_sources.clone());
-    let strm_has_target_info =
-        is_strm_item && strm_item_has_target_media_info(&row, &stored_sources, &stored_streams);
-    let media_streams = if is_strm_item && !strm_has_target_info {
-        Vec::new()
-    } else {
-        normalize_media_streams(stored_streams)
-    };
-    let media_sources = normalize_media_sources(stored_sources, &row, &media_streams, None, None);
+    let MediaDescription {
+        media_streams,
+        media_sources,
+        chapters,
+        is_strm_item,
+        strm_has_target_info,
+    } = media_description(&row);
     let real_frame_rate = media_streams
         .iter()
         .find(|stream| stream.stream_type == Some(MediaStreamType::Video))
@@ -283,7 +277,7 @@ pub fn row_to_dto_with_server_id(
         remote_trailers: decode_jsonb_or_default(row_id, "remote_trailers", row.remote_trailers),
         locked_fields: decode_jsonb_or_default(row_id, "locked_fields", row.locked_fields),
         people,
-        chapters: normalized_chapters_for_item(row_id, &row.chapters),
+        chapters,
         media_streams,
         media_sources,
         date_created: Some(emby_date(row.date_created)),
@@ -399,21 +393,87 @@ pub fn normalize_media_streams(mut streams: Vec<MediaStream>) -> Vec<MediaStream
     streams
 }
 
+struct MediaDescription {
+    media_streams: Vec<MediaStream>,
+    media_sources: Vec<MediaSourceInfo>,
+    chapters: Vec<emby_dto::media_source::ChapterInfo>,
+    is_strm_item: bool,
+    strm_has_target_info: bool,
+}
+
+pub fn row_to_media_sources(row: &emby_db::models::MediaItemRow) -> Vec<MediaSourceInfo> {
+    media_description(row).media_sources
+}
+
+fn media_description(row: &emby_db::models::MediaItemRow) -> MediaDescription {
+    let is_strm_item = is_strm_item_row(row);
+    let stored_streams: Vec<MediaStream> =
+        decode_jsonb_or_default(row.id, "media_streams", row.media_streams.clone());
+    let stored_sources: Vec<MediaSourceInfo> =
+        decode_jsonb_or_default(row.id, "media_sources", row.media_sources.clone());
+    let strm_has_target_info =
+        is_strm_item && strm_item_has_target_media_info(row, &stored_sources, &stored_streams);
+    let media_streams = if is_strm_item && !strm_has_target_info {
+        Vec::new()
+    } else {
+        normalize_media_streams(stored_streams)
+    };
+    let chapters = normalized_chapters_for_item(row.id, &row.chapters);
+    let media_sources = normalize_sources(
+        stored_sources,
+        row,
+        &media_streams,
+        None,
+        None,
+        &chapters,
+        is_strm_item,
+        strm_has_target_info,
+    );
+    MediaDescription {
+        media_streams,
+        media_sources,
+        chapters,
+        is_strm_item,
+        strm_has_target_info,
+    }
+}
+
 pub fn normalize_media_sources(
-    mut sources: Vec<MediaSourceInfo>,
+    sources: Vec<MediaSourceInfo>,
     row: &emby_db::models::MediaItemRow,
     streams: &[MediaStream],
     direct_stream_url: Option<String>,
     transcoding_url: Option<String>,
 ) -> Vec<MediaSourceInfo> {
-    if sources.is_empty() && video_item_media_type(&row.r#type).is_some() {
-        sources.push(MediaSourceInfo::default());
-    }
-    let chapters = normalized_chapters_for_item(row.id, &row.chapters);
-
     let is_strm_item = is_strm_item_row(row);
     let strm_has_target_info =
         is_strm_item && strm_item_has_target_media_info(row, &sources, streams);
+    normalize_sources(
+        sources,
+        row,
+        streams,
+        direct_stream_url,
+        transcoding_url,
+        &normalized_chapters_for_item(row.id, &row.chapters),
+        is_strm_item,
+        strm_has_target_info,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn normalize_sources(
+    mut sources: Vec<MediaSourceInfo>,
+    row: &emby_db::models::MediaItemRow,
+    streams: &[MediaStream],
+    direct_stream_url: Option<String>,
+    transcoding_url: Option<String>,
+    chapters: &[emby_dto::media_source::ChapterInfo],
+    is_strm_item: bool,
+    strm_has_target_info: bool,
+) -> Vec<MediaSourceInfo> {
+    if sources.is_empty() && video_item_media_type(&row.r#type).is_some() {
+        sources.push(MediaSourceInfo::default());
+    }
     let default_path = row.play_path().map(String::from);
 
     for (source_index, source) in sources.iter_mut().enumerate() {
@@ -503,7 +563,7 @@ pub fn normalize_media_sources(
             media_streams
         };
         if source.chapters.is_empty() {
-            source.chapters = chapters.clone();
+            source.chapters = chapters.to_vec();
         }
         source.add_api_key_to_direct_stream_url.get_or_insert(false);
         source.has_mixed_protocols.get_or_insert(false);
@@ -567,24 +627,122 @@ fn normalized_chapters_for_item(
 }
 
 pub fn media_protocol_for_path(path: &str) -> (MediaProtocol, bool) {
-    let lower = path.to_ascii_lowercase();
-    if lower.starts_with("http://") || lower.starts_with("https://") {
-        (MediaProtocol::Http, true)
-    } else if lower.starts_with("rtmp://") {
-        (MediaProtocol::Rtmp, true)
-    } else if lower.starts_with("rtsp://") {
-        (MediaProtocol::Rtsp, true)
-    } else if lower.starts_with("ftp://") {
-        (MediaProtocol::Ftp, true)
-    } else if lower.starts_with("mms://") {
-        (MediaProtocol::Mms, true)
-    } else {
-        (MediaProtocol::File, false)
+    if let Some(protocol) = emby_media::strm::remote_media_protocol(path) {
+        return (protocol, true);
+    }
+    match path.split_once("://") {
+        Some((scheme, _)) if scheme.eq_ignore_ascii_case("ftp") => (MediaProtocol::Ftp, true),
+        Some((scheme, _)) if scheme.eq_ignore_ascii_case("mms") => (MediaProtocol::Mms, true),
+        _ => (MediaProtocol::File, false),
     }
 }
 
 fn video_item_media_type(item_type: &str) -> Option<&'static str> {
     matches!(item_type, "Movie" | "Episode" | "Video" | "Trailer").then_some("Video")
+}
+
+fn container_from_path(path: &str) -> Option<String> {
+    let without_query = path
+        .split(['?', '#'])
+        .next()
+        .unwrap_or(path)
+        .trim_end_matches('/');
+    std::path::Path::new(without_query)
+        .extension()
+        .and_then(|v| v.to_str())
+        .and_then(|v| normalize_container_name(Some(v)))
+}
+
+fn strm_playback_container(
+    stored_sources: &[MediaSourceInfo],
+    row: &emby_db::models::MediaItemRow,
+) -> Option<String> {
+    stored_sources
+        .iter()
+        .find_map(|s| {
+            s.container
+                .as_deref()
+                .map(str::trim)
+                .filter(|v| !v.is_empty() && !v.eq_ignore_ascii_case("strm"))
+                .and_then(|v| normalize_container_name(Some(v)))
+        })
+        .or_else(|| {
+            row.container
+                .as_deref()
+                .map(str::trim)
+                .filter(|v| !v.is_empty() && !v.eq_ignore_ascii_case("strm"))
+                .and_then(|v| normalize_container_name(Some(v)))
+        })
+        .or_else(|| row.play_path().and_then(container_from_path))
+}
+
+fn normalize_strm_playback_media_sources(
+    mut sources: Vec<MediaSourceInfo>,
+    row: &emby_db::models::MediaItemRow,
+    streams: &[MediaStream],
+) -> Vec<MediaSourceInfo> {
+    if sources.is_empty() {
+        sources.push(MediaSourceInfo::default());
+    }
+
+    let target = row.play_path();
+    let (protocol, is_remote) = target
+        .map(media_protocol_for_path)
+        .unwrap_or((MediaProtocol::File, false));
+    let container = strm_playback_container(&sources, row);
+
+    for source in &mut sources {
+        source.id = Some(format!("mediasource_{}", row.id));
+        source.item_id = Some(row.id.to_string());
+        source.path = target.map(str::to_owned);
+        source.protocol = Some(protocol.clone());
+        source.source_type.get_or_insert(MediaSourceType::Default);
+        source.container = source
+            .container
+            .as_deref()
+            .filter(|v| !v.eq_ignore_ascii_case("strm"))
+            .and_then(|v| normalize_container_name(Some(v)))
+            .or_else(|| container.clone());
+        source.size = source.size.or(row.size).or(Some(0));
+        source.is_remote = is_remote;
+        source.run_time_ticks = source.run_time_ticks.or(row.run_time_ticks);
+        source.supports_direct_play = true;
+        source.supports_direct_stream = true;
+        source.supports_transcoding = true;
+        source.supports_probing = true;
+        source.video_type = None;
+        // See `normalize_media_sources`: STRM source names are derived values,
+        // not persisted user labels. This also corrects URL-escaped legacy
+        // source names for every PlaybackInfo response.
+        source.name = target.and_then(display_media_source_name);
+
+        let source_streams = if source.media_streams.is_empty() {
+            streams.to_vec()
+        } else {
+            normalize_media_streams(std::mem::take(&mut source.media_streams))
+        };
+        source.media_streams = source_streams;
+        source.bitrate = source
+            .bitrate
+            .or_else(|| source.media_streams.iter().filter_map(|s| s.bit_rate).max());
+        source.add_api_key_to_direct_stream_url.get_or_insert(false);
+        source.has_mixed_protocols.get_or_insert(false);
+    }
+
+    sources
+}
+
+pub fn playback_media_sources_for_row(row: &emby_db::models::MediaItemRow) -> Vec<MediaSourceInfo> {
+    let is_strm_item = is_strm_item_row(row);
+    let stored_streams = serde_json::from_value(row.media_streams.clone()).unwrap_or_default();
+    let media_streams = normalize_media_streams(stored_streams);
+    let stored_sources: Vec<MediaSourceInfo> =
+        serde_json::from_value(row.media_sources.clone()).unwrap_or_default();
+    if is_strm_item {
+        normalize_strm_playback_media_sources(stored_sources, row, &media_streams)
+    } else {
+        normalize_media_sources(stored_sources, row, &media_streams, None, None)
+    }
 }
 
 fn is_strm_item_row(row: &emby_db::models::MediaItemRow) -> bool {

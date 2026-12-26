@@ -474,6 +474,14 @@ pub struct ExternalListRow {
     pub updated_at: DateTime<Utc>,
 }
 
+impl ExternalListRow {
+    /// Until the first successful sync, an adopted collection still owns
+    /// its original membership. Later sync failures retain the last snapshot.
+    pub fn uses_dynamic_projection(&self) -> bool {
+        self.show_missing_items && self.last_synced_at.is_some()
+    }
+}
+
 #[derive(Debug, Clone, FromRow)]
 pub struct ExternalListItemRow {
     pub id: i64,
@@ -501,6 +509,7 @@ pub struct ExternalListItemRow {
 pub struct SmartCollectionRow {
     pub collection_id: i64,
     pub name: String,
+    pub overview: Option<String>,
     pub collection_type: String,
     pub config: JsonValue,
     pub matched_count: i32,

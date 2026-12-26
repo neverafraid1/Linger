@@ -74,7 +74,6 @@ impl CloudDriveService {
 
     pub fn reconfigure(&self, config: CloudDriveConfig) {
         let sanitized = config.sanitized();
-        let next_client = build_client(&sanitized);
 
         let retired = {
             let _guard = self
@@ -86,6 +85,15 @@ impl CloudDriveService {
                 && old.config.is_configured()
                 && old.config.connection_identity() == sanitized.connection_identity();
 
+            let next_client = if same_endpoint
+                && old.config.api_token == sanitized.api_token
+                && old.config.username == sanitized.username
+                && old.config.password == sanitized.password
+            {
+                old.client.clone()
+            } else {
+                build_client(&sanitized)
+            };
             let (next_prefetch, retired) = if same_endpoint {
                 (Arc::clone(&old.prefetch), None)
             } else {
@@ -156,6 +164,14 @@ impl CloudDriveService {
                 account_name: String::new(),
                 error: Some(error.clone()),
             },
+        }
+    }
+
+    pub async fn is_managed_media_path(&self, path: &str) -> bool {
+        let snap = self.snapshot();
+        match &snap.client {
+            Ok(client) => client.manages_path(path).await,
+            Err(_) => snap.config.is_configured(),
         }
     }
 

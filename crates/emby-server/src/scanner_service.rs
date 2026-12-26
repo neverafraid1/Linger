@@ -1,5 +1,6 @@
 //! Library watcher, scan queue coalescing, reconciliation, and ingestion.
 
+mod hierarchy;
 mod ingestion;
 mod post_scan;
 
@@ -10,14 +11,10 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use emby_api::state::LibraryScanRequest;
-use emby_core::jobs::CancelReason;
 use emby_core::library_options::effective_library_options;
-use emby_core::state::{
-    AppState, EnhancementConfig, FsEvent, FsEventKind, RuntimeConfig, TaskCancellationGuard,
-};
+use emby_core::state::{AppState, EnhancementConfig, FsEvent, FsEventKind, RuntimeConfig};
 use emby_db::models::LibraryRow;
-use emby_db::repo::{items, libraries, tasks};
+use emby_db::repo::{items, libraries};
 use emby_media::artifacts::{remove_deleted_media_artifacts, remove_version_caches};
 use emby_metadata::scraper::ProviderBundle;
 use emby_scanner::scanner::{ScanOptions, ScanTarget, scan_targets_stream_with_options_cancelable};
@@ -28,12 +25,13 @@ use tracing::{debug, error, info, warn};
 use crate::media_parser::*;
 use crate::metadata_queue::*;
 use crate::mount_guard::*;
+use crate::scheduled_tasks::dispatch_scheduled_task;
 use crate::workers::{
     DeletedMediaEvent, MAX_LIBRARY_CHANGED_ITEM_IDS, broadcast_library_changed,
     flush_deleted_media_events, record_deleted_media_event, start_deleted_media_refresher,
     wait_for_shutdown,
 };
-use crate::{intro_detection, video_previews};
+use hierarchy::{ResolvedTvHierarchy, TvScanHierarchyCache, resolve_tv_episode_hierarchy};
 use ingestion::ScanIngestion;
 
 pub(crate) type SharedMountProtection = Arc<std::sync::Mutex<MountProtectionState>>;
@@ -79,48 +77,6 @@ async fn ensure_delete_settings(state: &AppState, protection: &SharedMountProtec
     }
 }
 
-fn emit_task_completion_webhook(
-    state: &AppState,
-    completion: emby_db::repo::tasks::TaskCompletion,
-) {
-    let kind = match completion.status {
-        emby_db::repo::tasks::TaskCompletionStatus::Completed => {
-            emby_core::webhook::TaskWebhookKind::Completed
-        }
-        emby_db::repo::tasks::TaskCompletionStatus::Failed => {
-            emby_core::webhook::TaskWebhookKind::Failed
-        }
-        emby_db::repo::tasks::TaskCompletionStatus::Cancelled => {
-            emby_core::webhook::TaskWebhookKind::Cancelled
-        }
-    };
-    state.emit_webhook(emby_core::webhook::WebhookEvent::ScheduledTask {
-        kind,
-        task_id: completion.id,
-        task_name: completion.name,
-        task_key: completion.key,
-        error_message: completion.error_message,
-    });
-}
-
-type FolderLocalAssets = (Option<PathBuf>, Vec<PathBuf>);
-type FolderLocalAssetCache = std::collections::HashMap<(PathBuf, &'static str), FolderLocalAssets>;
-
-#[derive(Default)]
-struct TvScanHierarchyCache {
-    series: std::collections::HashMap<SeriesScanKey, HierarchyItem>,
-    seasons: std::collections::HashMap<(i64, Option<i32>), HierarchyItem>,
-    folder_local: FolderLocalAssetCache,
-}
-
-struct ResolvedTvHierarchy {
-    episode: ParsedEpisodeName,
-    series: HierarchyItem,
-    season: HierarchyItem,
-    series_display_name: String,
-    season_display_name: String,
-}
-
 async fn invalidate_version_media_info(
     state: &AppState,
     version_id: i64,
@@ -130,586 +86,6 @@ async fn invalidate_version_media_info(
     remove_version_caches(&state.config.cache_dir, version_id).await;
     emby_media::probe::delete_central_mediainfo_sidecar(&state.config.data_dir, media_path).await;
     Ok(())
-}
-
-async fn cached_tv_folder_local(
-    cache: &mut TvScanHierarchyCache,
-    dir: Option<&PathBuf>,
-    kind: &'static str,
-) -> Result<FolderLocalAssets, ScanReadError> {
-    let Some(dir) = dir else {
-        return Ok((None, Vec::new()));
-    };
-    let key = (dir.clone(), kind);
-    if let Some(cached) = cache.folder_local.get(&key) {
-        return Ok(cached.clone());
-    }
-    let discovered = discover_tv_folder_local_metadata(dir, kind)
-        .await
-        .map_err(|error| ScanReadError::new(dir, error))?;
-    cache.folder_local.insert(key, discovered.clone());
-    Ok(discovered)
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn resolve_tv_episode_hierarchy(
-    state: &AppState,
-    library_id: i64,
-    opts: &serde_json::Value,
-    file_stem: &str,
-    media_path: &Path,
-    library_paths: &[PathBuf],
-    read_series_local_metadata: bool,
-    is_incremental_scan: bool,
-    changed_sidecars: &HashSet<PathBuf>,
-    enqueue_metadata: bool,
-    prefer_parsed_unscraped_name: bool,
-    cache: &mut TvScanHierarchyCache,
-    new_items: &mut MetadataWorkQueue,
-) -> anyhow::Result<ResolvedTvHierarchy> {
-    let episode = parse_episode_name_for_path(file_stem, media_path, library_paths);
-    let (series_nfo, series_images) =
-        cached_tv_folder_local(cache, episode.series_dir.as_ref(), "Series").await?;
-    let (season_nfo, season_images) =
-        cached_tv_folder_local(cache, episode.season_dir.as_ref(), "Season").await?;
-
-    let series_key = series_scan_key(&episode);
-    let series = if let Some(series) = cache.series.get(&series_key) {
-        series.clone()
-    } else {
-        let mut series = ensure_series_item(
-            &state.db,
-            library_id,
-            &episode.series_name,
-            &episode.series_search_name,
-            episode.year,
-            episode.series_dir.as_deref(),
-            series_nfo.as_deref(),
-            read_series_local_metadata,
-        )
-        .await?;
-        if prefer_parsed_unscraped_name
-            && (!series.has_provider_ids || series.display_name.is_none())
-        {
-            series.display_name = Some(episode.series_name.clone());
-        }
-        series.needs_scrape =
-            series.needs_metadata_or_artwork("Series", opts, &series_images, is_incremental_scan);
-        cache.series.insert(series_key, series.clone());
-        series
-    };
-
-    let series_display_name = series
-        .display_name
-        .clone()
-        .unwrap_or_else(|| episode.series_name.clone());
-    let season_key = (series.id, episode.season_number);
-    let season = if let Some(season) = cache.seasons.get(&season_key) {
-        season.clone()
-    } else {
-        let resolved = ensure_season_item(
-            &state.db,
-            library_id,
-            series.id,
-            &series_display_name,
-            episode.season_number,
-            episode.season_dir.as_deref(),
-        )
-        .await?;
-        let season = HierarchyItem {
-            needs_scrape: resolved.needs_metadata_or_artwork(
-                "Season",
-                opts,
-                &season_images,
-                is_incremental_scan,
-            ),
-            ..resolved
-        };
-        cache.seasons.insert(season_key, season.clone());
-        season
-    };
-
-    let season_display_name = season
-        .display_name
-        .clone()
-        .unwrap_or_else(|| season_display_name(episode.season_number));
-    let series_nfo_changed = series_nfo
-        .as_ref()
-        .is_some_and(|path| changed_sidecars.contains(path));
-    let changed_series_images: Vec<PathBuf> = series_images
-        .iter()
-        .filter(|path| changed_sidecars.contains(*path))
-        .cloned()
-        .collect();
-    if enqueue_metadata && series.needs_scrape {
-        new_items
-            .push(QueuedMetadataItem {
-                id: series.id,
-                name: episode.series_search_name.clone(),
-                year: episode.year,
-                item_type: "Series".into(),
-                media_path: episode.series_dir.clone(),
-                nfo_path: series_nfo,
-                image_paths: series_images,
-                force_title_search: series.force_title_search,
-                replace_local_image_paths: changed_series_images,
-                ..Default::default()
-            })
-            .await?;
-    } else if enqueue_metadata && (series_nfo_changed || !changed_series_images.is_empty()) {
-        new_items
-            .push(QueuedMetadataItem {
-                id: series.id,
-                name: episode.series_search_name.clone(),
-                year: episode.year,
-                item_type: "Series".into(),
-                media_path: episode.series_dir.clone(),
-                nfo_path: series_nfo_changed.then_some(series_nfo).flatten(),
-                replace_local_image_paths: changed_series_images.clone(),
-                image_paths: changed_series_images,
-                local_sidecar_only: true,
-                ..Default::default()
-            })
-            .await?;
-    }
-    let season_nfo_changed = season_nfo
-        .as_ref()
-        .is_some_and(|path| changed_sidecars.contains(path));
-    let changed_season_images: Vec<PathBuf> = season_images
-        .iter()
-        .filter(|path| changed_sidecars.contains(*path))
-        .cloned()
-        .collect();
-    if enqueue_metadata && season.needs_scrape {
-        new_items
-            .push(QueuedMetadataItem {
-                id: season.id,
-                name: season_display_name.clone(),
-                item_type: "Season".into(),
-                media_path: episode.season_dir.clone(),
-                nfo_path: season_nfo,
-                image_paths: season_images,
-                replace_local_image_paths: changed_season_images,
-                ..Default::default()
-            })
-            .await?;
-    } else if enqueue_metadata && (season_nfo_changed || !changed_season_images.is_empty()) {
-        new_items
-            .push(QueuedMetadataItem {
-                id: season.id,
-                name: season_display_name.clone(),
-                item_type: "Season".into(),
-                media_path: episode.season_dir.clone(),
-                nfo_path: season_nfo_changed.then_some(season_nfo).flatten(),
-                replace_local_image_paths: changed_season_images.clone(),
-                image_paths: changed_season_images,
-                local_sidecar_only: true,
-                ..Default::default()
-            })
-            .await?;
-    }
-
-    Ok(ResolvedTvHierarchy {
-        episode,
-        series,
-        season,
-        series_display_name,
-        season_display_name,
-    })
-}
-
-pub(crate) fn spawn_supervised_scheduled_task<F>(state: AppState, key: String, task_fut: F)
-where
-    F: std::future::Future<Output = Result<(), String>> + Send + 'static,
-{
-    let Some(mut claim) = state.take_claimed_task(&key) else {
-        // Shutdown already took ownership while the event was in transit.
-        return;
-    };
-    tokio::spawn(async move {
-        let mut shutdown_rx = state.subscribe_job_shutdown();
-        let outcome = run_scheduled_worker(
-            &key,
-            task_fut,
-            &mut claim.cancel_rx,
-            &mut shutdown_rx,
-            tokio::time::sleep,
-        )
-        .await;
-        // The first cancellation determines the persisted reason and webhook.
-        let reason = *claim.cancel_rx.borrow();
-        finish_scheduled_task(&state, &key, outcome, reason).await;
-        drop(claim);
-    });
-}
-
-/// Drain claims independently of the watcher, which may be blocked on filesystem I/O.
-pub(crate) fn cancel_queued_scheduled_tasks(state: &AppState) {
-    for key in state.claimed_task_keys() {
-        let Some(claim) = state.take_claimed_task(&key) else {
-            continue;
-        };
-        let state = state.clone();
-        tokio::spawn(async move {
-            let reason = claim
-                .cancel_rx
-                .borrow()
-                .unwrap_or(CancelReason::ServerShutdown);
-            finish_scheduled_task(&state, &key, Ok(()), Some(reason)).await;
-            drop(claim);
-        });
-    }
-}
-
-const SCHEDULED_TASK_SHUTDOWN_GRACE: Duration = Duration::from_secs(1);
-
-async fn run_scheduled_worker<F, S>(
-    key: &str,
-    task_fut: F,
-    cancel_rx: &mut watch::Receiver<Option<CancelReason>>,
-    shutdown_rx: &mut watch::Receiver<bool>,
-    sleep: impl FnOnce(Duration) -> S,
-) -> Result<(), String>
-where
-    F: std::future::Future<Output = Result<(), String>> + Send + 'static,
-    S: std::future::Future<Output = ()>,
-{
-    if cancel_rx.borrow().is_some() {
-        return Ok(());
-    }
-    let mut handle = tokio::spawn(task_fut);
-    let force_abort = async {
-        let _ = cancel_rx.changed().await;
-        // A manual cancellation still needs to refresh counts and invalidate
-        // caches. Only shutdown puts a deadline on that cooperative cleanup.
-        if *cancel_rx.borrow() == Some(CancelReason::UserRequested) {
-            let _ = shutdown_rx.wait_for(|&stopping| stopping).await;
-        }
-        sleep(SCHEDULED_TASK_SHUTDOWN_GRACE).await;
-    };
-    let result = tokio::select! {
-        biased;
-        result = &mut handle => result,
-        _ = force_abort => {
-            handle.abort();
-            let _ = handle.await;
-            return Ok(());
-        }
-    };
-    result.map_err(|join_err| {
-        let msg = if join_err.is_panic() {
-            "Scheduled background task panicked"
-        } else {
-            "Scheduled background task was cancelled"
-        };
-        error!(task_key = %key, %join_err, "{msg}");
-        msg.to_string()
-    })?
-}
-
-async fn finish_scheduled_task(
-    state: &AppState,
-    key: &str,
-    outcome: Result<(), String>,
-    reason: Option<CancelReason>,
-) {
-    let completion = match reason {
-        Some(CancelReason::ServerShutdown) => {
-            tasks::finish_cancelled_by_key(
-                &state.db,
-                key,
-                Some("SERVER_SHUTDOWN: Server shut down before this task completed."),
-            )
-            .await
-        }
-        Some(CancelReason::UserRequested) => {
-            tasks::finish_cancelled_by_key(&state.db, key, None).await
-        }
-        None => {
-            if let Err(error) = &outcome {
-                warn!(task_key = %key, "Scheduled task failed: {error}");
-            }
-            tasks::finish_by_key(&state.db, key, outcome.as_ref().err().map(String::as_str)).await
-        }
-    };
-    match completion {
-        Ok(Some(completion)) if reason != Some(CancelReason::ServerShutdown) => {
-            emit_task_completion_webhook(state, completion);
-        }
-        Ok(_) => {}
-        Err(error) => {
-            warn!(task_key = %key, "Cannot record scheduled task completion: {error}");
-        }
-    }
-    state.notify_scheduled_tasks();
-}
-
-async fn register_task_unless_cancelling(
-    state: &AppState,
-    key: &str,
-) -> Option<(watch::Receiver<bool>, TaskCancellationGuard)> {
-    let registration = state.register_task_cancellation(key);
-    if tasks::is_cancelling(&state.db, key).await.unwrap_or(false) {
-        return None;
-    }
-    Some(registration)
-}
-
-// A scheduled refresh can spend its entire lifetime queued behind a slow scan.
-// Supervise the wait as well as the scan so shutdown can settle either case.
-async fn run_scheduled_refresh(
-    state: AppState,
-    pending: Arc<tokio::sync::Mutex<PendingScanQueue>>,
-    notify: Arc<tokio::sync::Notify>,
-) -> Result<(), String> {
-    let key = tasks::REFRESH_LIBRARY_TASK_KEY;
-    let Some((cancel_rx, _guard)) = register_task_unless_cancelling(&state, key).await else {
-        return Ok(());
-    };
-    let (completion, result) = oneshot::channel();
-    let refresh = ScheduledRefresh {
-        cancel_rx,
-        completion,
-    };
-    queue_scan_request(&pending, None, Some(refresh)).await;
-    notify.notify_one();
-    result
-        .await
-        .map_err(|_| "Library scan worker stopped".to_string())?
-}
-
-async fn run_refresh_external_lists_task(state: AppState, task_key: String) -> Result<(), String> {
-    let Some((cancel_rx, _cancel_guard)) = register_task_unless_cancelling(&state, &task_key).await
-    else {
-        return Ok(());
-    };
-    let (succeeded, failed) =
-        emby_app::external_lists::sync_due_external_lists_cancelable(&state, Some(&cancel_rx))
-            .await
-            .map_err(|err| format!("Failed to sync due external lists: {err}"))?;
-    if *cancel_rx.borrow() {
-        return Ok(());
-    }
-    match emby_api::routes::virtual_libraries::refresh_all_smart_collections(&state).await {
-        Ok(refreshed) if refreshed > 0 => {
-            info!(
-                refreshed,
-                "Finished scheduled rule-based smart collection refresh"
-            );
-        }
-        Ok(_) => {}
-        Err(error) => {
-            warn!(%error, "Failed to refresh rule-based smart collections during scheduled task");
-        }
-    }
-    if succeeded > 0 || failed > 0 {
-        info!(succeeded, failed, "Finished scheduled external list sync");
-    }
-    if succeeded == 0 && failed > 0 {
-        return Err(format!("Failed to sync all {failed} due external list(s)"));
-    }
-    Ok(())
-}
-
-async fn run_refresh_library_covers_task(state: AppState, task_key: String) -> Result<(), String> {
-    let Some((cancel_rx, _cancel_guard)) = register_task_unless_cancelling(&state, &task_key).await
-    else {
-        return Ok(());
-    };
-    let outcome = emby_app::cover_generator::generate_batch_covers(
-        &state,
-        None,
-        false,
-        Some(cancel_rx.clone()),
-        Some(&task_key),
-    )
-    .await
-    .map_err(|err| format!("Failed to refresh library and collection covers: {err}"))?;
-    if *cancel_rx.borrow() {
-        return Ok(());
-    }
-    if outcome.failed > 0 {
-        warn!(
-            generated = outcome.generated,
-            skipped_manual = outcome.skipped_manual,
-            skipped_excluded = outcome.skipped_excluded,
-            failed = outcome.failed,
-            "Finished scheduled library and collection cover refresh with failures"
-        );
-    } else if outcome.generated > 0 {
-        info!(
-            generated = outcome.generated,
-            skipped_manual = outcome.skipped_manual,
-            skipped_excluded = outcome.skipped_excluded,
-            "Finished scheduled library and collection cover refresh"
-        );
-    }
-    if outcome.generated == 0 && outcome.failed > 0 {
-        return Err(format!(
-            "Failed to generate all {} cover target(s)",
-            outcome.failed
-        ));
-    }
-    Ok(())
-}
-
-fn dispatch_scheduled_task(
-    state: &AppState,
-    key: String,
-    pending_scans: &Arc<tokio::sync::Mutex<PendingScanQueue>>,
-    scan_notify: &Arc<tokio::sync::Notify>,
-    scrobble_state: &Arc<emby_app::scrobble::ScrobbleState>,
-) {
-    if key == emby_db::repo::tasks::INTRO_MARKERS_TASK_KEY {
-        let state = state.clone();
-        let task_state = state.clone();
-        let task_key = key.clone();
-        spawn_supervised_scheduled_task(state, key, async move {
-            if intro_detection::tasks_is_cancelling(&task_state.db, &task_key).await {
-                return Ok(());
-            }
-            intro_detection::detect_intro_markers_for_task(&task_state, None, Some(&task_key))
-                .await
-                .map_err(|error| error.to_string())
-        });
-    } else if key == emby_db::repo::tasks::REFRESH_LIBRARY_TASK_KEY {
-        spawn_supervised_scheduled_task(
-            state.clone(),
-            key,
-            run_scheduled_refresh(
-                state.clone(),
-                Arc::clone(pending_scans),
-                Arc::clone(scan_notify),
-            ),
-        );
-    } else if key == emby_db::repo::tasks::REFRESH_CHAPTER_IMAGES_TASK_KEY {
-        let state = state.clone();
-        let task_state = state.clone();
-        let task_key = key.clone();
-        spawn_supervised_scheduled_task(state, key, async move {
-            video_previews::extract_video_preview_thumbnails(&task_state, &task_key)
-                .await
-                .map_err(|error| error.to_string())
-        });
-    } else if key == emby_db::repo::tasks::REFRESH_RECENT_EPISODES_TASK_KEY {
-        let state = state.clone();
-        let task_state = state.clone();
-        let task_key = key.clone();
-        spawn_supervised_scheduled_task(state, key, async move {
-            crate::episode_catch_up::refresh_recent_episodes(&task_state, &task_key)
-                .await
-                .map_err(|error| error.to_string())
-        });
-    } else if let Some((provider, is_import)) = match key.as_str() {
-        emby_db::repo::tasks::DUCKLOG_IMPORT_TASK_KEY => {
-            Some((emby_app::scrobble::ScrobbleProvider::DuckLog, true))
-        }
-        emby_db::repo::tasks::TRAKT_IMPORT_TASK_KEY => {
-            Some((emby_app::scrobble::ScrobbleProvider::Trakt, true))
-        }
-        emby_db::repo::tasks::DUCKLOG_EXPORT_TASK_KEY => {
-            Some((emby_app::scrobble::ScrobbleProvider::DuckLog, false))
-        }
-        emby_db::repo::tasks::TRAKT_EXPORT_TASK_KEY => {
-            Some((emby_app::scrobble::ScrobbleProvider::Trakt, false))
-        }
-        _ => None,
-    } {
-        let state = state.clone();
-        let task_state = state.clone();
-        let task_scrobble = Arc::clone(scrobble_state);
-        let task_key = key.clone();
-        spawn_supervised_scheduled_task(state, key, async move {
-            let Some((mut cancel_rx, _cancel_guard)) =
-                register_task_unless_cancelling(&task_state, &task_key).await
-            else {
-                return Ok(());
-            };
-            if is_import {
-                emby_app::scrobble::run_scheduled_import_provider(
-                    &task_state,
-                    &task_scrobble,
-                    provider,
-                    &task_key,
-                    &mut cancel_rx,
-                )
-                .await
-            } else {
-                emby_app::scrobble::run_scheduled_export_provider(
-                    &task_state,
-                    &task_scrobble,
-                    provider,
-                    &task_key,
-                    &mut cancel_rx,
-                )
-                .await
-            }
-        });
-    } else if key == emby_db::repo::tasks::CLEAN_PLAYBACK_REPORTING_TASK_KEY {
-        let state = state.clone();
-        let task_state = state.clone();
-        let task_key = key.clone();
-        spawn_supervised_scheduled_task(state, key, async move {
-            let Some((cancel_rx, _cancel_guard)) =
-                register_task_unless_cancelling(&task_state, &task_key).await
-            else {
-                return Ok(());
-            };
-            let cfg = match emby_db::repo::settings::get(
-                &task_state.db,
-                emby_core::playback_reporting::PLAYBACK_REPORTING_SETTING_KEY,
-            )
-            .await
-            {
-                Ok(Some(raw)) => {
-                    emby_core::playback_reporting::PlaybackReportingConfig::from_json_str(&raw)
-                }
-                Ok(None) => emby_core::playback_reporting::PlaybackReportingConfig::default(),
-                Err(err) => return Err(format!("Cannot load playback reporting config: {err}")),
-            };
-            if cfg.retention_days <= 0 {
-                info!("Playback reporting retention_days is 0; skipping history prune");
-                return Ok(());
-            }
-            let cutoff = chrono::Utc::now() - chrono::Duration::days(i64::from(cfg.retention_days));
-            let deleted = emby_db::repo::playback_reporting::delete_older_than_batched(
-                &task_state.db,
-                cutoff,
-                1_000,
-                Some(&cancel_rx),
-            )
-            .await
-            .map_err(|err| format!("Failed to prune playback history: {err}"))?;
-            if deleted > 0 {
-                info!(
-                    deleted,
-                    retention_days = cfg.retention_days,
-                    "Pruned expired playback reporting records"
-                );
-            }
-            Ok(())
-        });
-    } else if key == emby_db::repo::tasks::REFRESH_EXTERNAL_LISTS_TASK_KEY {
-        let task_state = state.clone();
-        let task_key = key.clone();
-        spawn_supervised_scheduled_task(
-            state.clone(),
-            key,
-            run_refresh_external_lists_task(task_state, task_key),
-        );
-    } else if key == emby_db::repo::tasks::REFRESH_LIBRARY_COVERS_TASK_KEY {
-        let task_state = state.clone();
-        let task_key = key.clone();
-        spawn_supervised_scheduled_task(
-            state.clone(),
-            key,
-            run_refresh_library_covers_task(task_state, task_key),
-        );
-    } else {
-        spawn_supervised_scheduled_task(state.clone(), key, async {
-            Err("Scheduled task is not implemented by Linlang.".into())
-        });
-    }
 }
 
 // Bound each delete transaction so row locks, WAL retention and rollback work
@@ -723,7 +99,6 @@ pub(crate) const MAX_RECONCILE_REMOVED_PATH_LOGS: usize = 100;
 /// scan tasks cleanly before the server process exits.
 pub(crate) async fn start_fs_watcher(
     fs_event_rx: mpsc::Receiver<FsEvent>,
-    mut library_scan_rx: mpsc::Receiver<LibraryScanRequest>,
     app_state: AppState,
     scrobble_state: Arc<emby_app::scrobble::ScrobbleState>,
     mount_protection: SharedMountProtection,
@@ -896,15 +271,6 @@ pub(crate) async fn start_fs_watcher(
     });
 
     let state_for_scan = app_state.clone();
-    let pending_for_api = Arc::clone(&pending_scans);
-    let notify_for_api = Arc::clone(&scan_notify);
-    tokio::spawn(async move {
-        while let Some(request) = library_scan_rx.recv().await {
-            queue_synchronous_scan_request(&pending_for_api, request).await;
-            notify_for_api.notify_one();
-        }
-    });
-
     let scan_dispatcher_handle = tokio::spawn(run_scan_dispatcher(
         state_for_scan,
         pending_scans,
@@ -931,33 +297,34 @@ pub(crate) async fn start_fs_watcher(
             tokio::pin!(notified);
             notified.as_mut().enable();
 
-            let watchers_ok = reconcile_library_watchers(
-                &watcher_state,
-                &mut manager,
-                &mut registered,
-                initial_reconciliation,
-            )
-            .await;
-            reconcile_scheduled_refreshes(
-                &watcher_state,
-                &mut scheduled_refreshes,
-                &watcher_shutdown_rx,
-            )
-            .await;
-
-            if watchers_ok {
-                initial_reconciliation = false;
-                tokio::select! {
-                    _ = wait_for_shutdown(&mut watcher_shutdown_rx) => break,
-                    _ = notified => {}
+            let retry = match libraries::get_all(&watcher_state.db).await {
+                Ok(libraries) => {
+                    reconcile_library_watchers(
+                        &watcher_state,
+                        &libraries,
+                        &mut manager,
+                        &mut registered,
+                        initial_reconciliation,
+                    )
+                    .await;
+                    reconcile_scheduled_refreshes(
+                        &watcher_state,
+                        &libraries,
+                        &mut scheduled_refreshes,
+                        &watcher_shutdown_rx,
+                    );
+                    initial_reconciliation = false;
+                    false
                 }
-            } else {
-                // Retry after a short backoff only when the DB read failed.
-                tokio::select! {
-                    _ = wait_for_shutdown(&mut watcher_shutdown_rx) => break,
-                    _ = notified => {}
-                    _ = tokio::time::sleep(Duration::from_secs(5)) => {}
+                Err(error) => {
+                    warn!("Cannot reconcile library watchers and refresh schedules: {error}");
+                    true
                 }
+            };
+            tokio::select! {
+                _ = wait_for_shutdown(&mut watcher_shutdown_rx) => break,
+                _ = notified => {}
+                _ = tokio::time::sleep(Duration::from_secs(5)), if retry => {}
             }
         }
         for (_, entry) in scheduled_refreshes.drain() {
@@ -971,17 +338,11 @@ pub(crate) async fn start_fs_watcher(
 
 pub(crate) async fn reconcile_library_watchers(
     state: &AppState,
+    libraries: &[LibraryRow],
     manager: &mut emby_scanner::watcher::FsWatcherManager,
     registered: &mut std::collections::HashMap<i64, Vec<PathBuf>>,
     initial_reconciliation: bool,
-) -> bool {
-    let libraries = match emby_db::repo::libraries::get_all(&state.db).await {
-        Ok(libraries) => libraries,
-        Err(error) => {
-            warn!("Cannot reconcile library filesystem watchers: {error}");
-            return false;
-        }
-    };
+) {
     let mut desired = std::collections::HashMap::<i64, (String, Vec<PathBuf>, bool)>::new();
     for library in libraries {
         if library.is_virtual() {
@@ -999,7 +360,7 @@ pub(crate) async fn reconcile_library_watchers(
             desired.insert(
                 library.id,
                 (
-                    library.name,
+                    library.name.clone(),
                     paths,
                     initial_reconciliation
                         || state.is_library_import_active(library.id)
@@ -1039,17 +400,10 @@ pub(crate) async fn reconcile_library_watchers(
         registered.insert(library_id, paths);
         info!("Realtime monitor configured for library: {name}");
     }
-    true
 }
 
 pub(crate) const MAX_INCREMENTAL_SCAN_PATHS: usize = 64;
 const MAX_TRACKED_CHANGED_SIDECARS: usize = 16_384;
-
-static NEXT_PENDING_SCAN_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-
-fn next_pending_scan_seq() -> u64 {
-    NEXT_PENDING_SCAN_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-}
 
 struct FinishedScanSlotGuard {
     tx: mpsc::UnboundedSender<Option<i64>>,
@@ -1265,14 +619,10 @@ pub(crate) struct PendingScan {
     pub(crate) full_scan: bool,
     pub(crate) skip_enrichment: bool,
     pub(crate) completions: Vec<tokio::sync::oneshot::Sender<Result<(), String>>>,
-    enqueued_seq: u64,
 }
 
 impl PendingScan {
     fn merge_work(&mut self, refresh: Option<ScheduledRefresh>) {
-        if self.enqueued_seq == 0 {
-            self.enqueued_seq = next_pending_scan_seq();
-        }
         self.has_non_scheduled_work |= refresh.is_none();
         self.refresh = refresh.or_else(|| {
             self.refresh
@@ -1293,36 +643,12 @@ impl PendingScanQueue {
     pub(crate) fn new() -> Self {
         Self::default()
     }
-}
 
-pub(crate) trait PendingScanQueueStorage {
-    fn requests(
-        &self,
-    ) -> &std::collections::HashMap<Option<i64>, std::collections::VecDeque<PendingScan>>;
-    fn requests_mut(
-        &mut self,
-    ) -> &mut std::collections::HashMap<Option<i64>, std::collections::VecDeque<PendingScan>>;
-    fn record_library_queued(&mut self, library_id: i64);
-    fn drain_all_ordered(&mut self) -> Vec<(Option<i64>, std::collections::VecDeque<PendingScan>)>;
-    fn pop_next_runnable_library(&mut self, active_libraries: &HashSet<i64>) -> Option<i64>;
-    fn requeue_library_tail(&mut self, library_id: i64);
-    fn is_closed(&self) -> bool {
-        false
-    }
-    fn close(&mut self) {}
-}
-
-impl PendingScanQueueStorage for PendingScanQueue {
-    fn requests(
-        &self,
-    ) -> &std::collections::HashMap<Option<i64>, std::collections::VecDeque<PendingScan>> {
-        &self.requests
-    }
-
-    fn requests_mut(
-        &mut self,
-    ) -> &mut std::collections::HashMap<Option<i64>, std::collections::VecDeque<PendingScan>> {
-        &mut self.requests
+    fn queue_for(&mut self, library: Option<i64>) -> &mut std::collections::VecDeque<PendingScan> {
+        if let Some(id) = library {
+            self.record_library_queued(id);
+        }
+        self.requests.entry(library).or_default()
     }
 
     fn record_library_queued(&mut self, library_id: i64) {
@@ -1366,63 +692,8 @@ impl PendingScanQueueStorage for PendingScanQueue {
             }
             idx += 1;
         }
-        // Fallback if an entry was inserted directly without `record_library_queued`.
-        let fallback = self
-            .requests
-            .iter()
-            .filter_map(|(k, q)| {
-                k.filter(|id| !active_libraries.contains(id))
-                    .map(|id| (id, q.front().map_or(u64::MAX, |s| s.enqueued_seq)))
-            })
-            .min_by_key(|&(_, seq)| seq)
-            .map(|(id, _)| id);
-        if let Some(id) = fallback {
-            self.fifo_order.retain(|existing| *existing != id);
-        }
-        fallback
+        None
     }
-
-    fn requeue_library_tail(&mut self, library_id: i64) {
-        if !self.fifo_order.contains(&library_id) {
-            self.fifo_order.push_back(library_id);
-        }
-    }
-}
-
-impl PendingScanQueueStorage
-    for std::collections::HashMap<Option<i64>, std::collections::VecDeque<PendingScan>>
-{
-    fn requests(
-        &self,
-    ) -> &std::collections::HashMap<Option<i64>, std::collections::VecDeque<PendingScan>> {
-        self
-    }
-
-    fn requests_mut(
-        &mut self,
-    ) -> &mut std::collections::HashMap<Option<i64>, std::collections::VecDeque<PendingScan>> {
-        self
-    }
-
-    fn record_library_queued(&mut self, _library_id: i64) {}
-
-    fn drain_all_ordered(&mut self) -> Vec<(Option<i64>, std::collections::VecDeque<PendingScan>)> {
-        let mut drained: Vec<_> = self.drain().collect();
-        drained.sort_by_key(|(_, q)| q.front().map_or(u64::MAX, |s| s.enqueued_seq));
-        drained
-    }
-
-    fn pop_next_runnable_library(&mut self, active_libraries: &HashSet<i64>) -> Option<i64> {
-        self.iter()
-            .filter_map(|(k, q)| {
-                k.filter(|id| !active_libraries.contains(id))
-                    .map(|id| (id, q.front().map_or(u64::MAX, |s| s.enqueued_seq)))
-            })
-            .min_by_key(|&(_, seq)| seq)
-            .map(|(id, _)| id)
-    }
-
-    fn requeue_library_tail(&mut self, _library_id: i64) {}
 }
 
 pub(crate) struct ScanRequest {
@@ -1491,8 +762,17 @@ fn partition_sidecars_for_chunk(
         .collect()
 }
 
-pub(crate) async fn queue_synchronous_scan_request<Q: PendingScanQueueStorage>(
-    pending: &tokio::sync::Mutex<Q>,
+#[cfg(test)]
+#[derive(Debug)]
+pub(crate) struct LibraryScanRequest {
+    pub library_id: i64,
+    pub skip_enrichment: bool,
+    pub completion: tokio::sync::oneshot::Sender<Result<(), String>>,
+}
+
+#[cfg(test)]
+pub(crate) async fn queue_synchronous_scan_request(
+    pending: &tokio::sync::Mutex<PendingScanQueue>,
     request: LibraryScanRequest,
 ) {
     let mut pending = pending.lock().await;
@@ -1502,11 +782,7 @@ pub(crate) async fn queue_synchronous_scan_request<Q: PendingScanQueueStorage>(
             .send(Err(SHUTDOWN_SCAN_WORKER_STOPPED_ERR.to_string()));
         return;
     }
-    pending.record_library_queued(request.library_id);
-    let scans = pending
-        .requests_mut()
-        .entry(Some(request.library_id))
-        .or_default();
+    let scans = pending.queue_for(Some(request.library_id));
     if let Some(scan) = scans.iter_mut().find(|scan| !scan.completions.is_empty()) {
         scan.skip_enrichment &= request.skip_enrichment;
         scan.completions.push(request.completion);
@@ -1521,37 +797,33 @@ pub(crate) async fn queue_synchronous_scan_request<Q: PendingScanQueueStorage>(
         has_non_scheduled_work: true,
         skip_enrichment: request.skip_enrichment,
         completions: vec![request.completion],
-        enqueued_seq: next_pending_scan_seq(),
         ..PendingScan::default()
     });
 }
 
-pub(crate) async fn queue_scan_request<Q: PendingScanQueueStorage>(
-    pending: &tokio::sync::Mutex<Q>,
+pub(crate) async fn queue_scan_request(
+    pending: &tokio::sync::Mutex<PendingScanQueue>,
     library_id: Option<i64>,
     refresh: Option<ScheduledRefresh>,
 ) {
     queue_scan_request_with_path(pending, library_id, refresh, None).await;
 }
 
-pub(crate) async fn queue_incremental_scan_request<Q: PendingScanQueueStorage>(
-    pending: &tokio::sync::Mutex<Q>,
+pub(crate) async fn queue_incremental_scan_request(
+    pending: &tokio::sync::Mutex<PendingScanQueue>,
     library_id: i64,
     path: PathBuf,
 ) {
     queue_scan_request_with_path(pending, Some(library_id), None, Some(path)).await;
 }
 
-fn coalesce_global_scan_request<Q: PendingScanQueueStorage>(
-    pending: &mut Q,
+fn coalesce_global_scan_request(
+    pending: &mut PendingScanQueue,
     refresh: Option<ScheduledRefresh>,
     incremental_path: Option<&Path>,
 ) {
     let mut synchronous = Vec::<(Option<i64>, std::collections::VecDeque<PendingScan>)>::new();
-    let mut global = PendingScan {
-        enqueued_seq: next_pending_scan_seq(),
-        ..PendingScan::default()
-    };
+    let mut global = PendingScan::default();
     for (queued_lib_id, requests) in pending.drain_all_ordered() {
         let mut kept_sync = std::collections::VecDeque::new();
         for request in requests {
@@ -1575,14 +847,9 @@ fn coalesce_global_scan_request<Q: PendingScanQueueStorage>(
     if let Some(path) = incremental_path {
         record_changed_sidecar_bounded(&mut global.changed_sidecars, path);
     }
-    pending
-        .requests_mut()
-        .insert(None, std::collections::VecDeque::from([global]));
+    pending.queue_for(None).push_back(global);
     for (queued_lib_id, kept_sync) in synchronous {
-        if let Some(id) = queued_lib_id {
-            pending.record_library_queued(id);
-        }
-        pending.requests_mut().insert(queued_lib_id, kept_sync);
+        *pending.queue_for(queued_lib_id) = kept_sync;
     }
 }
 
@@ -1606,7 +873,6 @@ fn enqueue_library_incremental_path(
         Some(idx) => idx,
         None => {
             requests.push_back(PendingScan {
-                enqueued_seq: next_pending_scan_seq(),
                 ..PendingScan::default()
             });
             requests.len() - 1
@@ -1657,7 +923,6 @@ fn enqueue_library_incremental_path(
                 extra_chunk,
                 &all_collapsed_set,
             ),
-            enqueued_seq: next_pending_scan_seq(),
             ..PendingScan::default()
         })
         .collect();
@@ -1672,16 +937,12 @@ fn coalesce_library_full_scan(
     // library into one full library scan while preserving changed sidecars.
     let mut merged = PendingScan {
         full_scan: true,
-        enqueued_seq: next_pending_scan_seq(),
         ..PendingScan::default()
     };
     let mut kept = std::collections::VecDeque::with_capacity(requests.len() + 1);
     let mut inserted_full = false;
     for existing in requests.drain(..) {
         if existing.completions.is_empty() {
-            if existing.enqueued_seq != 0 && existing.enqueued_seq < merged.enqueued_seq {
-                merged.enqueued_seq = existing.enqueued_seq;
-            }
             merged.has_non_scheduled_work |= existing.has_non_scheduled_work;
             merged.refresh = merged.refresh.or(existing.refresh);
             extend_changed_sidecars_bounded(
@@ -1707,8 +968,8 @@ fn coalesce_library_full_scan(
     *requests = kept;
 }
 
-pub(crate) async fn queue_scan_request_with_path<Q: PendingScanQueueStorage>(
-    pending: &tokio::sync::Mutex<Q>,
+pub(crate) async fn queue_scan_request_with_path(
+    pending: &tokio::sync::Mutex<PendingScanQueue>,
     library_id: Option<i64>,
     refresh: Option<ScheduledRefresh>,
     incremental_path: Option<PathBuf>,
@@ -1726,11 +987,11 @@ pub(crate) async fn queue_scan_request_with_path<Q: PendingScanQueueStorage>(
         return;
     }
     if library_id.is_none() {
-        coalesce_global_scan_request(&mut *pending, refresh, incremental_path.as_deref());
+        coalesce_global_scan_request(&mut pending, refresh, incremental_path.as_deref());
         return;
     }
     if let Some(global) = pending
-        .requests_mut()
+        .requests
         .get_mut(&None)
         .and_then(|scans| scans.front_mut())
     {
@@ -1740,10 +1001,7 @@ pub(crate) async fn queue_scan_request_with_path<Q: PendingScanQueueStorage>(
         }
         return;
     }
-    if let Some(id) = library_id {
-        pending.record_library_queued(id);
-    }
-    let requests = pending.requests_mut().entry(library_id).or_default();
+    let requests = pending.queue_for(library_id);
     match incremental_path {
         Some(path) => enqueue_library_incremental_path(requests, refresh, path),
         None => coalesce_library_full_scan(requests, refresh),
@@ -1751,14 +1009,14 @@ pub(crate) async fn queue_scan_request_with_path<Q: PendingScanQueueStorage>(
 }
 
 #[cfg(test)]
-pub(crate) async fn take_scan_request<Q: PendingScanQueueStorage>(
-    pending: &tokio::sync::Mutex<Q>,
+pub(crate) async fn take_scan_request(
+    pending: &tokio::sync::Mutex<PendingScanQueue>,
 ) -> Option<ScanRequest> {
     take_next_runnable_scan_request(pending, &HashSet::new(), false).await
 }
 
-pub(crate) async fn take_next_runnable_scan_request<Q: PendingScanQueueStorage>(
-    pending: &tokio::sync::Mutex<Q>,
+pub(crate) async fn take_next_runnable_scan_request(
+    pending: &tokio::sync::Mutex<PendingScanQueue>,
     active_libraries: &HashSet<i64>,
     global_scan_active: bool,
 ) -> Option<ScanRequest> {
@@ -1766,7 +1024,7 @@ pub(crate) async fn take_next_runnable_scan_request<Q: PendingScanQueueStorage>(
         return None;
     }
     let mut pending = pending.lock().await;
-    let library_id = if pending.requests().contains_key(&None) {
+    let library_id = if pending.requests.contains_key(&None) {
         if !active_libraries.is_empty() {
             return None;
         }
@@ -1775,16 +1033,16 @@ pub(crate) async fn take_next_runnable_scan_request<Q: PendingScanQueueStorage>(
         Some(pending.pop_next_runnable_library(active_libraries)?)
     };
     let (request, has_more) = {
-        let requests = pending.requests_mut().get_mut(&library_id)?;
+        let requests = pending.requests.get_mut(&library_id)?;
         let request = requests.pop_front()?;
         (request, !requests.is_empty())
     };
     if has_more {
         if let Some(id) = library_id {
-            pending.requeue_library_tail(id);
+            pending.record_library_queued(id);
         }
     } else {
-        pending.requests_mut().remove(&library_id);
+        pending.requests.remove(&library_id);
     }
     let incremental_paths =
         (library_id.is_some() && !request.full_scan && !request.incremental_paths.is_empty())
@@ -2825,20 +2083,14 @@ pub(crate) struct ScheduledLibraryRefresh {
     pub(crate) task: tokio::task::JoinHandle<()>,
 }
 
-pub(crate) async fn reconcile_scheduled_refreshes(
+fn reconcile_scheduled_refreshes(
     state: &AppState,
+    libraries: &[LibraryRow],
     scheduled: &mut std::collections::HashMap<i64, ScheduledLibraryRefresh>,
     shutdown_rx: &watch::Receiver<bool>,
 ) {
-    let libraries = match emby_db::repo::libraries::get_all(&state.db).await {
-        Ok(libraries) => libraries,
-        Err(error) => {
-            warn!("Cannot reconcile automatic library refresh schedules: {error}");
-            return;
-        }
-    };
     let desired: std::collections::HashMap<i64, u64> = libraries
-        .into_iter()
+        .iter()
         .filter(|library| !library.is_virtual())
         .filter_map(|library| {
             let days = library
@@ -2932,9 +2184,37 @@ async fn incremental_root<'a>(
     })
 }
 
+fn is_hidden_os_name(name: Option<&std::ffi::OsStr>) -> bool {
+    name.is_some_and(|n| n.as_encoded_bytes().starts_with(b"."))
+}
+
+fn has_hidden_relative_component(library_root: &Path, target: &Path) -> bool {
+    let Ok(relative) = target.strip_prefix(library_root) else {
+        return false;
+    };
+    relative.components().any(|component| {
+        matches!(
+            component,
+            std::path::Component::Normal(name) if name.as_encoded_bytes().starts_with(b".")
+        )
+    })
+}
+
+fn sidecar_is_hidden_under_roots(library_paths: &[PathBuf], sidecar: &Path) -> bool {
+    let Some(root) = library_paths
+        .iter()
+        .filter(|root| sidecar.starts_with(root.as_path()))
+        .max_by_key(|root| root.components().count())
+    else {
+        return false;
+    };
+    has_hidden_relative_component(root, sidecar)
+}
+
 async fn incremental_candidate(
     roots: &[IncrementalRoot<'_>],
     path: &Path,
+    ignore_hidden: bool,
     protection: &SharedMountProtection,
 ) -> Option<ScanTarget> {
     // Watchers may deliver the canonical spelling of a configured symlink.
@@ -2969,6 +2249,13 @@ async fn incremental_candidate(
         })
         .max_by_key(|(r, _)| r.path.components().count())?;
 
+    if ignore_hidden
+        && (has_hidden_relative_component(matched.path, &candidate)
+            || (dir != path && is_hidden_os_name(path.file_name())))
+    {
+        return None;
+    }
+
     // Never climb from a vanished subdirectory to a recursive root scan.
     if vanished && matched.exists {
         if !is_sidecar_file(path) {
@@ -3000,8 +2287,19 @@ pub(crate) async fn incremental_scan_targets_async(
     changed_paths: &HashSet<PathBuf>,
     protection: &SharedMountProtection,
 ) -> Vec<ScanTarget> {
+    incremental_scan_targets_with_options_async(library_paths, changed_paths, false, protection)
+        .await
+}
+
+#[cfg(test)]
+pub(crate) async fn incremental_scan_targets_with_options_async(
+    library_paths: &[PathBuf],
+    changed_paths: &HashSet<PathBuf>,
+    ignore_hidden: bool,
+    protection: &SharedMountProtection,
+) -> Vec<ScanTarget> {
     let roots = collect_incremental_roots(library_paths, protection).await;
-    incremental_scan_targets_for_roots(&roots, changed_paths, protection).await
+    incremental_scan_targets_for_roots(&roots, changed_paths, ignore_hidden, protection).await
 }
 
 async fn collect_incremental_roots<'a>(
@@ -3020,6 +2318,7 @@ async fn collect_incremental_roots<'a>(
 async fn incremental_scan_targets_for_roots(
     roots: &[IncrementalRoot<'_>],
     changed_paths: &HashSet<PathBuf>,
+    ignore_hidden: bool,
     protection: &SharedMountProtection,
 ) -> Vec<ScanTarget> {
     if roots.is_empty() {
@@ -3029,7 +2328,7 @@ async fn incremental_scan_targets_for_roots(
     let mut shallow_candidates = std::collections::HashSet::new();
 
     for path in changed_paths {
-        match incremental_candidate(roots, path, protection).await {
+        match incremental_candidate(roots, path, ignore_hidden, protection).await {
             Some(ScanTarget::ShallowDir(dir)) => {
                 shallow_candidates.insert(dir);
             }
@@ -3217,86 +2516,6 @@ fn minimize_scan_candidates(candidates: std::collections::HashSet<PathBuf>) -> V
         minimized.push(candidate);
     }
     minimized
-}
-
-/// Discover `tvshow.nfo` / `season.nfo` and folder-level artwork (`poster.*`,
-/// `fanart.*`, `clearlogo.*`, `banner.*`, `thumb.*`, `landscape.*`, etc.) in a
-/// TV Series or Season directory.
-async fn discover_tv_folder_local_metadata(
-    dir: &Path,
-    item_type: &str,
-) -> std::io::Result<FolderLocalAssets> {
-    let expected_nfo = if item_type.eq_ignore_ascii_case("Series") {
-        "tvshow.nfo"
-    } else if item_type.eq_ignore_ascii_case("Season") {
-        "season.nfo"
-    } else {
-        return Ok((None, Vec::new()));
-    };
-    let mut entries =
-        run_mount_probe_with_timeout(MOUNT_PROBE_TIMEOUT, "TV folder", tokio::fs::read_dir(dir))
-            .await?;
-    let mut nfo_path = None;
-    let mut image_paths = Vec::new();
-    while let Some(entry) =
-        run_mount_probe_with_timeout(MOUNT_PROBE_TIMEOUT, "TV folder entry", entries.next_entry())
-            .await?
-    {
-        let path = entry.path();
-        let Some(file_name) = path.file_name().and_then(|name| name.to_str()) else {
-            continue;
-        };
-        if nfo_path.is_none() && file_name.eq_ignore_ascii_case(expected_nfo) {
-            nfo_path = Some(path);
-            continue;
-        }
-        let is_image = path
-            .extension()
-            .and_then(|ext| ext.to_str())
-            .is_some_and(|ext| {
-                matches!(
-                    ext.to_ascii_lowercase().as_str(),
-                    "jpg" | "jpeg" | "png" | "webp" | "tbn" | "bmp" | "gif"
-                )
-            });
-        if !is_image {
-            continue;
-        }
-        let stem = path
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or_default()
-            .to_ascii_lowercase();
-        let is_folder_art = matches!(
-            stem.as_str(),
-            "poster"
-                | "folder"
-                | "cover"
-                | "default"
-                | "movie"
-                | "show"
-                | "fanart"
-                | "backdrop"
-                | "extrafanart"
-                | "clearlogo"
-                | "logo"
-                | "thumb"
-                | "landscape"
-                | "banner"
-                | "clearart"
-                | "art"
-                | "disc"
-                | "discart"
-        ) || stem.starts_with("fanart")
-            || stem.starts_with("backdrop")
-            || (item_type.eq_ignore_ascii_case("Season")
-                && (stem.starts_with("season") && stem.contains("poster")));
-        if is_folder_art {
-            image_paths.push(path);
-        }
-    }
-    image_paths.sort();
-    Ok((nfo_path, image_paths))
 }
 
 pub(crate) fn existing_item_needs_metadata_refresh(
@@ -3513,6 +2732,58 @@ pub(crate) async fn run_library_scan_with_sidecars(
     Ok(())
 }
 
+async fn resolve_library_scan_targets_and_sidecars(
+    lib: &LibraryRow,
+    library_paths: &[PathBuf],
+    incremental_paths: Option<&HashSet<PathBuf>>,
+    changed_sidecars: &HashSet<PathBuf>,
+    ignore_hidden: bool,
+    protection: &SharedMountProtection,
+) -> Option<(Vec<ScanTarget>, HashSet<PathBuf>)> {
+    let (targets, mut sidecars) = match incremental_paths {
+        Some(paths) => {
+            let roots = collect_incremental_roots(library_paths, protection).await;
+            let resolved =
+                incremental_scan_targets_for_roots(&roots, paths, ignore_hidden, protection).await;
+            if resolved.is_empty() {
+                debug!(
+                    library = %lib.name,
+                    library_id = %lib.id,
+                    "Incremental scan had no surviving target paths; skipping without full-library fallback"
+                );
+                return None;
+            }
+            let sidecars = if changed_sidecars.is_empty() {
+                HashSet::new()
+            } else {
+                rebase_changed_sidecars_for_roots(&roots, changed_sidecars, protection).await
+            };
+            (resolved, sidecars)
+        }
+        None => {
+            let targets = minimize_scan_candidates(library_paths.iter().cloned().collect())
+                .into_iter()
+                .map(ScanTarget::RecursiveDir)
+                .collect();
+            let sidecars = if changed_sidecars.is_empty() {
+                HashSet::new()
+            } else {
+                let roots = collect_incremental_roots(library_paths, protection).await;
+                if roots.is_empty() {
+                    changed_sidecars.clone()
+                } else {
+                    rebase_changed_sidecars_for_roots(&roots, changed_sidecars, protection).await
+                }
+            };
+            (targets, sidecars)
+        }
+    };
+    if ignore_hidden {
+        sidecars.retain(|path| !sidecar_is_hidden_under_roots(library_paths, path));
+    }
+    Some((targets, sidecars))
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn scan_single_library(
     state: &AppState,
@@ -3542,42 +2813,18 @@ async fn scan_single_library(
     }
 
     let effective_options = effective_library_options(&lib.options, &lib.r#type);
-    let (scan_targets, rebased_sidecars) = match incremental_paths {
-        Some(paths) => {
-            let roots = collect_incremental_roots(&library_paths, protection).await;
-            let resolved = incremental_scan_targets_for_roots(&roots, paths, protection).await;
-            if resolved.is_empty() {
-                debug!(
-                    library = %lib.name,
-                    library_id = %lib.id,
-                    "Incremental scan had no surviving target paths; skipping without full-library fallback"
-                );
-                return Ok(());
-            }
-            let sidecars = if changed_sidecars.is_empty() {
-                HashSet::new()
-            } else {
-                rebase_changed_sidecars_for_roots(&roots, changed_sidecars, protection).await
-            };
-            (resolved, sidecars)
-        }
-        None => {
-            let targets = minimize_scan_candidates(library_paths.iter().cloned().collect())
-                .into_iter()
-                .map(ScanTarget::RecursiveDir)
-                .collect();
-            let sidecars = if changed_sidecars.is_empty() {
-                HashSet::new()
-            } else {
-                let roots = collect_incremental_roots(&library_paths, protection).await;
-                if roots.is_empty() {
-                    changed_sidecars.clone()
-                } else {
-                    rebase_changed_sidecars_for_roots(&roots, changed_sidecars, protection).await
-                }
-            };
-            (targets, sidecars)
-        }
+    let ignore_hidden = library_option_bool(&effective_options, "IgnoreHiddenFiles", false);
+    let Some((scan_targets, rebased_sidecars)) = resolve_library_scan_targets_and_sidecars(
+        &lib,
+        &library_paths,
+        incremental_paths,
+        changed_sidecars,
+        ignore_hidden,
+        protection,
+    )
+    .await
+    else {
+        return Ok(());
     };
 
     let scan = LibraryScan::new(
@@ -3634,7 +2881,8 @@ impl LibraryScan {
         let (metadata_lang, provider_bundle) =
             crate::metadata_resume::scan_providers(state, rt, opts, cancel_rx.clone());
         let read_series_local_metadata =
-            scrape_options_for_item(opts, "Series").read_local_metadata;
+            emby_metadata::scraper::ScrapeOptions::from_library_options(opts, "Series")
+                .read_local_metadata;
         Self {
             protection: Arc::clone(protection),
             delete_settings_ready: ensure_delete_settings(state, protection).await,
@@ -4290,71 +3538,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn scheduled_cleanup_has_a_deadline_only_after_shutdown() -> anyhow::Result<()> {
-        use emby_core::jobs::JobCancellationRegistry;
-        use futures_util::poll;
-
-        let key = tasks::REFRESH_LIBRARY_TASK_KEY;
-        for (reason, shutdown_at) in [
-            (CancelReason::UserRequested, None),
-            (CancelReason::ServerShutdown, Some(Duration::ZERO)),
-            (CancelReason::UserRequested, Some(Duration::from_secs(2))),
-        ] {
-            let jobs = JobCancellationRegistry::new();
-            let (mut cancel_rx, _guard) = jobs.register(key);
-            let first_reason = cancel_rx.clone();
-            let mut shutdown_rx = jobs.subscribe_shutdown();
-            // Drive both timers with one virtual clock, without wall-clock sleeps.
-            let (clock, mut now) = watch::channel(Duration::ZERO);
-            let mut worker_clock = now.clone();
-            let mut worker_cancel = cancel_rx.clone();
-            let (cleaning, started) = oneshot::channel();
-            let (cleaned, completed) = oneshot::channel();
-            let cleanup_time = Duration::from_secs(4);
-            let worker = async move {
-                let _ = worker_cancel.wait_for(Option::is_some).await;
-                let _ = cleaning.send(());
-                let _ = worker_clock.wait_for(|&time| time >= cleanup_time).await;
-                let _ = cleaned.send(());
-                Ok(())
-            };
-            let sleep = |delay: Duration| {
-                assert_eq!(shutdown_at, Some(*now.borrow()));
-                assert_eq!(delay, Duration::from_secs(1));
-                let deadline = *now.borrow() + delay;
-                async move {
-                    let _ = now.wait_for(|&time| time >= deadline).await;
-                }
-            };
-            let supervisor =
-                run_scheduled_worker(key, worker, &mut cancel_rx, &mut shutdown_rx, sleep);
-            tokio::pin!(supervisor);
-            assert!(poll!(&mut supervisor).is_pending());
-            assert!(jobs.cancel(key, reason));
-            assert!(poll!(&mut supervisor).is_pending());
-            started.await?;
-
-            if let Some(at) = shutdown_at {
-                clock.send_replace(at);
-                jobs.cancel_all(CancelReason::ServerShutdown);
-                assert!(poll!(&mut supervisor).is_pending());
-                clock.send_replace(at + Duration::from_millis(999));
-                assert!(poll!(&mut supervisor).is_pending());
-                clock.send_replace(at + Duration::from_secs(1));
-            } else {
-                clock.send_replace(Duration::from_secs(2));
-                assert!(poll!(&mut supervisor).is_pending());
-                clock.send_replace(cleanup_time);
-            }
-            let outcome = tokio::time::timeout(Duration::from_secs(1), supervisor).await?;
-            assert_eq!(outcome, Ok(()));
-            assert_eq!(completed.await.is_ok(), shutdown_at.is_none());
-            assert_eq!(*first_reason.borrow(), Some(reason));
-        }
-        Ok(())
-    }
-
-    #[tokio::test]
     async fn cancelled_global_refresh_still_scans_coalesced_filesystem_work() {
         for cancel_first in [true, false] {
             let pending = tokio::sync::Mutex::new(PendingScanQueue::new());
@@ -4816,5 +3999,81 @@ mod tests {
             Err(SHUTDOWN_SCAN_WORKER_STOPPED_ERR.to_string())
         );
         assert!(take_scan_request(&pending).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn incremental_ignore_hidden_filters_hidden_ancestors_strictly_below_library_root() {
+        let temp = tempfile::tempdir().unwrap();
+        // Ancestor above library root AND library root name itself start with `.` —
+        // neither must ever cause visible library content below root to be rejected!
+        let library_root = temp.path().join(".dot_mount").join(".movies_root");
+        let visible_film_dir = library_root.join("Inception (2010)");
+        let visible_film = visible_film_dir.join("Inception.mkv");
+        let root_loose_film = library_root.join("Loose.mkv");
+        let root_hidden_file = library_root.join(".DS_Store");
+        let nested_hidden_file = visible_film_dir.join(".smbdelete123");
+        let hidden_leaf_dir = library_root.join(".SynologyWorkingDirectory");
+        let hidden_ancestor_film_dir = library_root.join(".Trash-1000").join("Avatar (2009)");
+        let hidden_ancestor_film = hidden_ancestor_film_dir.join("Avatar.mkv");
+
+        std::fs::create_dir_all(&visible_film_dir).unwrap();
+        std::fs::create_dir_all(&hidden_leaf_dir).unwrap();
+        std::fs::create_dir_all(&hidden_ancestor_film_dir).unwrap();
+        std::fs::write(&visible_film, b"video").unwrap();
+        std::fs::write(&root_loose_film, b"video").unwrap();
+        std::fs::write(&root_hidden_file, b"meta").unwrap();
+        std::fs::write(&nested_hidden_file, b"temp").unwrap();
+        std::fs::write(&hidden_ancestor_film, b"video").unwrap();
+
+        let protection = Arc::new(std::sync::Mutex::new(MountProtectionState::new()));
+        let hidden_changes = HashSet::from([
+            root_hidden_file,
+            nested_hidden_file,
+            hidden_leaf_dir.clone(),
+            hidden_ancestor_film,
+        ]);
+
+        // With IgnoreHiddenFiles = true, every hidden leaf or hidden intermediate
+        // ancestor strictly below `library_root` is rejected.
+        let filtered = incremental_scan_targets_with_options_async(
+            std::slice::from_ref(&library_root),
+            &hidden_changes,
+            true,
+            &protection,
+        )
+        .await;
+        assert!(
+            filtered.is_empty(),
+            "hidden relative paths under library root must be ignored: {filtered:?}"
+        );
+
+        // Visible items inside `.dot_mount/.movies_root` are preserved even though
+        // ancestors at/above the library root start with `.`.
+        let visible_changes = HashSet::from([visible_film, root_loose_film]);
+        let allowed = incremental_scan_targets_with_options_async(
+            std::slice::from_ref(&library_root),
+            &visible_changes,
+            true,
+            &protection,
+        )
+        .await;
+        assert_eq!(
+            allowed,
+            vec![
+                ScanTarget::ShallowDir(library_root.clone()),
+                ScanTarget::RecursiveDir(visible_film_dir),
+            ]
+        );
+
+        // With IgnoreHiddenFiles = false, hidden directories below root remain scannable.
+        let unfiltered = incremental_scan_targets_with_options_async(
+            std::slice::from_ref(&library_root),
+            &hidden_changes,
+            false,
+            &protection,
+        )
+        .await;
+        assert!(unfiltered.contains(&ScanTarget::RecursiveDir(hidden_leaf_dir)));
+        assert!(unfiltered.contains(&ScanTarget::RecursiveDir(hidden_ancestor_film_dir)));
     }
 }

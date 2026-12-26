@@ -6,7 +6,7 @@ import type {
   EmbyMigrationRequest,
   EmbyMigrationSummary,
 } from '../api'
-import { parseLiveIntegerDraft } from '../lib/numericInput'
+import { parseLiveIntegerDraft } from '../lib/numericInput.js'
 
 interface HistoryDaysOption {
   label: string

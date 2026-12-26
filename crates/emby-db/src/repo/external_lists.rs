@@ -104,92 +104,21 @@ struct PreparedListItem {
     genres: JsonValue,
 }
 
-#[derive(FromRow)]
-struct JoinedExternalListItemRow {
-    item_id: i64,
-    item_list_id: i64,
-    item_position: i32,
-    item_media_type: String,
-    item_title: String,
-    item_original_title: Option<String>,
-    item_production_year: Option<i32>,
-    item_overview: Option<String>,
-    item_community_rating: Option<f32>,
-    item_tmdb_id: Option<String>,
-    item_imdb_id: Option<String>,
-    item_poster_url: Option<String>,
-    item_backdrop_url: Option<String>,
-    item_genres: JsonValue,
-    item_updated_at: DateTime<Utc>,
-    list_id: i64,
-    list_name: String,
-    list_provider: String,
-    list_source_url: String,
-    list_source_list_id: String,
-    list_output_mode: String,
-    list_target_library_id: Option<i64>,
-    list_target_collection_id: Option<i64>,
-    list_show_missing_items: bool,
-    list_collection_type: String,
-    list_source_library_ids: Vec<i64>,
-    list_pinned_item_ids: Vec<i64>,
-    list_max_items: Option<i32>,
-    list_auto_refresh_hours: i32,
-    list_enabled: bool,
-    list_last_synced_at: Option<DateTime<Utc>>,
-    list_last_sync_status: String,
-    list_last_error: Option<String>,
-    list_total_entries: i32,
-    list_matched_entries: i32,
-    list_created_at: DateTime<Utc>,
-    list_updated_at: DateTime<Utc>,
+#[derive(Debug, FromRow)]
+pub struct ExternalListAccess {
+    pub output_mode: String,
+    pub target_library_id: Option<i64>,
+    pub target_collection_id: Option<i64>,
+    pub show_missing_items: bool,
+    pub source_library_ids: Vec<i64>,
 }
 
-impl From<JoinedExternalListItemRow> for (ExternalListItemRow, ExternalListRow) {
-    fn from(row: JoinedExternalListItemRow) -> Self {
-        let item = ExternalListItemRow {
-            id: row.item_id,
-            list_id: row.item_list_id,
-            position: row.item_position,
-            media_type: row.item_media_type,
-            title: row.item_title,
-            original_title: row.item_original_title,
-            production_year: row.item_production_year,
-            overview: row.item_overview,
-            community_rating: row.item_community_rating,
-            tmdb_id: row.item_tmdb_id,
-            imdb_id: row.item_imdb_id,
-            poster_url: row.item_poster_url,
-            backdrop_url: row.item_backdrop_url,
-            genres: row.item_genres,
-            updated_at: row.item_updated_at,
-        };
-        let list = ExternalListRow {
-            id: row.list_id,
-            name: row.list_name,
-            provider: row.list_provider,
-            source_url: row.list_source_url,
-            source_list_id: row.list_source_list_id,
-            output_mode: row.list_output_mode,
-            target_library_id: row.list_target_library_id,
-            target_collection_id: row.list_target_collection_id,
-            show_missing_items: row.list_show_missing_items,
-            collection_type: row.list_collection_type,
-            source_library_ids: row.list_source_library_ids,
-            pinned_item_ids: row.list_pinned_item_ids,
-            max_items: row.list_max_items,
-            auto_refresh_hours: row.list_auto_refresh_hours,
-            enabled: row.list_enabled,
-            last_synced_at: row.list_last_synced_at,
-            last_sync_status: row.list_last_sync_status,
-            last_error: row.list_last_error,
-            total_entries: row.list_total_entries,
-            matched_entries: row.list_matched_entries,
-            created_at: row.list_created_at,
-            updated_at: row.list_updated_at,
-        };
-        (item, list)
-    }
+#[derive(FromRow)]
+struct JoinedExternalListItemRow {
+    #[sqlx(flatten)]
+    item: ExternalListItemRow,
+    #[sqlx(flatten)]
+    access: ExternalListAccess,
 }
 
 pub async fn get_all(pool: &PgPool) -> AppResult<Vec<ExternalListRow>> {
@@ -238,6 +167,50 @@ pub async fn get_by_target_collection_id(
 }
 
 pub async fn insert(pool: &PgPool, input: &NewExternalList<'_>) -> AppResult<ExternalListRow> {
+    let mut conn = pool.acquire().await?;
+    insert_on(&mut conn, input).await
+}
+
+/// Bind the list at insertion so a concurrent adoption cannot observe a partial target.
+pub async fn insert_with_collection(
+    pool: &PgPool,
+    input: &NewExternalList<'_>,
+    adopt_id: Option<i64>,
+    overview: Option<&str>,
+    update_overview: bool,
+) -> AppResult<(ExternalListRow, i64)> {
+    use super::collections;
+    let mut tx = pool.begin().await?;
+    let id = if let Some(id) = adopt_id {
+        collections::lock_adoptable_global_collection_tx(&mut tx, id).await?;
+        id
+    } else {
+        collections::insert_on(&mut tx, input.name, None, false).await?
+    };
+    if adopt_id.is_some() || update_overview {
+        collections::update_manual_metadata_tx(
+            &mut tx,
+            id,
+            Some(input.name),
+            overview,
+            update_overview,
+            None,
+            None,
+        )
+        .await?;
+    }
+    let mut bound = input.clone();
+    bound.target_library_id = None;
+    bound.target_collection_id = Some(id);
+    let row = insert_on(&mut tx, &bound).await?;
+    tx.commit().await?;
+    Ok((row, id))
+}
+
+async fn insert_on(
+    pool: &mut sqlx::PgConnection,
+    input: &NewExternalList<'_>,
+) -> AppResult<ExternalListRow> {
     let row = sqlx::query_as::<_, ExternalListRow>(trusted_sql!(
         r#"INSERT INTO external_lists (
                name, provider, source_url, source_list_id, output_mode,
@@ -267,10 +240,40 @@ pub async fn insert(pool: &PgPool, input: &NewExternalList<'_>) -> AppResult<Ext
     Ok(row)
 }
 
-pub async fn update(
+/// Atomically updates an `external_lists` row and, when `source_changed` is
+/// `true`, resets sync metadata (`last_synced_at = NULL`, `last_sync_status =
+/// 'pending'`, `last_error = NULL`, `total_entries = 0`, `matched_entries = 0`)
+/// and clears stale `external_list_items` in the same transaction.
+pub async fn update_and_reset_if_source_changed(
     pool: &PgPool,
     id: i64,
     input: &UpdateExternalList<'_>,
+    source_changed: bool,
+) -> AppResult<Option<ExternalListRow>> {
+    if !source_changed {
+        let mut connection = pool.acquire().await?;
+        return update_on(&mut connection, id, input, "").await;
+    }
+    let mut tx = pool.begin().await?;
+    let reset = "last_synced_at = NULL, last_sync_status = 'pending', last_error = NULL,
+                 total_entries = 0, matched_entries = 0,";
+    let row = update_on(&mut tx, id, input, reset).await?;
+    if row.is_some() {
+        sqlx::query("DELETE FROM external_list_items WHERE list_id = $1")
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+    }
+
+    tx.commit().await?;
+    Ok(row)
+}
+
+async fn update_on(
+    conn: &mut sqlx::PgConnection,
+    id: i64,
+    input: &UpdateExternalList<'_>,
+    reset: &'static str,
 ) -> AppResult<Option<ExternalListRow>> {
     let row = sqlx::query_as::<_, ExternalListRow>(trusted_sql!(
         r#"UPDATE external_lists
@@ -286,6 +289,7 @@ pub async fn update(
                   max_items = $11,
                   auto_refresh_hours = $12,
                   enabled = $13,
+                  {reset}
                   updated_at = NOW()
             WHERE id = $1
         RETURNING {LIST_SELECT_COLS}"#
@@ -303,7 +307,7 @@ pub async fn update(
     .bind(input.max_items)
     .bind(input.auto_refresh_hours)
     .bind(input.enabled)
-    .fetch_optional(pool)
+    .fetch_optional(conn)
     .await?;
     Ok(row)
 }
@@ -313,20 +317,21 @@ pub async fn set_targets(
     id: i64,
     target_library_id: Option<i64>,
     target_collection_id: Option<i64>,
-) -> AppResult<()> {
-    sqlx::query(
+) -> AppResult<ExternalListRow> {
+    let row = sqlx::query_as::<_, ExternalListRow>(trusted_sql!(
         r#"UPDATE external_lists
               SET target_library_id = $2,
                   target_collection_id = $3,
                   updated_at = NOW()
-            WHERE id = $1"#,
-    )
+            WHERE id = $1
+        RETURNING {LIST_SELECT_COLS}"#
+    ))
     .bind(id)
     .bind(target_library_id)
     .bind(target_collection_id)
-    .execute(pool)
+    .fetch_one(pool)
     .await?;
-    Ok(())
+    Ok(row)
 }
 
 pub async fn update_name_by_target_library_id(
@@ -347,18 +352,10 @@ pub async fn update_name_by_target_library_id(
     Ok(result.rows_affected())
 }
 
-pub async fn update_matched_entries(pool: &PgPool, id: i64, matched_entries: i32) -> AppResult<()> {
-    sqlx::query(
-        r#"UPDATE external_lists
-              SET matched_entries = $2,
-                  updated_at = NOW()
-            WHERE id = $1"#,
-    )
-    .bind(id)
-    .bind(matched_entries)
-    .execute(pool)
-    .await?;
-    Ok(())
+pub struct DeletedExternalList {
+    pub target_library_id: Option<i64>,
+    pub removed_collection_id: Option<i64>,
+    pub removed_collection_images: Vec<String>,
 }
 
 pub async fn delete(pool: &PgPool, id: i64) -> AppResult<bool> {
@@ -367,6 +364,60 @@ pub async fn delete(pool: &PgPool, id: i64) -> AppResult<bool> {
         .execute(pool)
         .await?;
     Ok(result.rows_affected() > 0)
+}
+
+/// Atomically delete an external list and, when `delete_target` is true, its
+/// owned target collection under a single `FOR UPDATE` transaction so no
+/// concurrent re-adoption can slip between unbinding and collection deletion.
+pub async fn delete_with_collection_target(
+    pool: &PgPool,
+    id: i64,
+    delete_target: bool,
+) -> AppResult<Option<DeletedExternalList>> {
+    let mut tx = pool.begin().await?;
+    let Some((target_library_id, target_collection_id)) = sqlx::query_as::<
+        _,
+        (Option<i64>, Option<i64>),
+    >(
+        "SELECT target_library_id, target_collection_id FROM external_lists WHERE id = $1 FOR UPDATE",
+    )
+    .bind(id)
+    .fetch_optional(&mut *tx)
+    .await?
+    else {
+        tx.rollback().await?;
+        return Ok(None);
+    };
+
+    let locked_collection = if delete_target && let Some(col_id) = target_collection_id {
+        sqlx::query_scalar::<_, i64>("SELECT id FROM collections WHERE id = $1 FOR UPDATE")
+            .bind(col_id)
+            .fetch_optional(&mut *tx)
+            .await?
+    } else {
+        None
+    };
+
+    sqlx::query("DELETE FROM external_lists WHERE id = $1")
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+
+    let mut removed_collection_id = None;
+    let mut removed_collection_images = Vec::new();
+    if let Some(col_id) = locked_collection
+        && !crate::repo::collections::is_collection_managed_tx(&mut tx, col_id).await?
+    {
+        removed_collection_images = crate::repo::collections::delete_tx(&mut tx, col_id).await?;
+        removed_collection_id = Some(col_id);
+    }
+
+    tx.commit().await?;
+    Ok(Some(DeletedExternalList {
+        target_library_id,
+        removed_collection_id,
+        removed_collection_images,
+    }))
 }
 
 fn non_empty_opt(value: Option<&str>) -> Option<String> {
@@ -555,8 +606,48 @@ pub async fn update_sync_status(
     total_entries: i32,
     matched_entries: i32,
     synced_at: Option<DateTime<Utc>>,
-) -> AppResult<()> {
-    sqlx::query(
+) -> AppResult<ExternalListRow> {
+    let (row, _) = complete_sync_and_replace_collection(
+        pool,
+        id,
+        status,
+        last_error,
+        total_entries,
+        matched_entries,
+        synced_at,
+        None,
+    )
+    .await?;
+    Ok(row)
+}
+
+/// Atomically replace target `collection_items` (when provided) and update
+/// `external_lists` sync metadata (`last_synced_at`, counts, status) in one
+/// transaction so a failed status write never leaves an adopted collection
+/// wiped with `last_synced_at IS NULL`.
+#[allow(clippy::too_many_arguments)]
+pub async fn complete_sync_and_replace_collection(
+    pool: &PgPool,
+    id: i64,
+    status: &str,
+    last_error: Option<&str>,
+    total_entries: i32,
+    matched_entries: i32,
+    synced_at: Option<DateTime<Utc>>,
+    target_collection_items: Option<(i64, &[i64])>,
+) -> AppResult<(ExternalListRow, Option<usize>)> {
+    let mut tx = pool.begin().await?;
+    let synced_count = if let Some((collection_id, ordered_ids)) = target_collection_items {
+        Some(
+            crate::repo::collections::replace_items_ordered_tx(&mut tx, collection_id, ordered_ids)
+                .await?
+                .unwrap_or(0),
+        )
+    } else {
+        None
+    };
+
+    let row = sqlx::query_as::<_, ExternalListRow>(trusted_sql!(
         r#"UPDATE external_lists
               SET last_sync_status = $2,
                   last_error = $3,
@@ -564,17 +655,20 @@ pub async fn update_sync_status(
                   matched_entries = $5,
                   last_synced_at = COALESCE($6, last_synced_at),
                   updated_at = NOW()
-            WHERE id = $1"#,
-    )
+            WHERE id = $1
+        RETURNING {LIST_SELECT_COLS}"#
+    ))
     .bind(id)
     .bind(status)
     .bind(last_error)
     .bind(total_entries)
     .bind(matched_entries)
     .bind(synced_at)
-    .execute(pool)
+    .fetch_one(&mut *tx)
     .await?;
-    Ok(())
+
+    tx.commit().await?;
+    Ok((row, synced_count))
 }
 
 pub async fn list_items(pool: &PgPool, list_id: i64) -> AppResult<Vec<ExternalListItemRow>> {
@@ -590,45 +684,10 @@ pub async fn list_items(pool: &PgPool, list_id: i64) -> AppResult<Vec<ExternalLi
 pub async fn get_item_by_id(
     pool: &PgPool,
     item_id: i64,
-) -> AppResult<Option<(ExternalListItemRow, ExternalListRow)>> {
+) -> AppResult<Option<(ExternalListItemRow, ExternalListAccess)>> {
     let row = sqlx::query_as::<_, JoinedExternalListItemRow>(
-        r#"SELECT eli.id AS item_id,
-                  eli.list_id AS item_list_id,
-                  eli.position AS item_position,
-                  eli.media_type AS item_media_type,
-                  eli.title AS item_title,
-                  eli.original_title AS item_original_title,
-                  eli.production_year AS item_production_year,
-                  eli.overview AS item_overview,
-                  eli.community_rating AS item_community_rating,
-                  eli.tmdb_id AS item_tmdb_id,
-                  eli.imdb_id AS item_imdb_id,
-                  eli.poster_url AS item_poster_url,
-                  eli.backdrop_url AS item_backdrop_url,
-                  eli.genres AS item_genres,
-                  eli.updated_at AS item_updated_at,
-                  el.id AS list_id,
-                  el.name AS list_name,
-                  el.provider AS list_provider,
-                  el.source_url AS list_source_url,
-                  el.source_list_id AS list_source_list_id,
-                  el.output_mode AS list_output_mode,
-                  el.target_library_id AS list_target_library_id,
-                  el.target_collection_id AS list_target_collection_id,
-                  el.show_missing_items AS list_show_missing_items,
-                  el.collection_type AS list_collection_type,
-                  el.source_library_ids AS list_source_library_ids,
-                  el.pinned_item_ids AS list_pinned_item_ids,
-                  el.max_items AS list_max_items,
-                  el.auto_refresh_hours AS list_auto_refresh_hours,
-                  el.enabled AS list_enabled,
-                  el.last_synced_at AS list_last_synced_at,
-                  el.last_sync_status AS list_last_sync_status,
-                  el.last_error AS list_last_error,
-                  el.total_entries AS list_total_entries,
-                  el.matched_entries AS list_matched_entries,
-                  el.created_at AS list_created_at,
-                  el.updated_at AS list_updated_at
+        r#"SELECT eli.*, el.output_mode, el.target_library_id, el.target_collection_id,
+                  el.show_missing_items, el.source_library_ids
              FROM external_list_items eli
              JOIN external_lists el ON el.id = eli.list_id
             WHERE eli.id = $1"#,
@@ -636,7 +695,7 @@ pub async fn get_item_by_id(
     .bind(item_id)
     .fetch_optional(pool)
     .await?;
-    Ok(row.map(Into::into))
+    Ok(row.map(|row| (row.item, row.access)))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -857,126 +916,114 @@ async fn query_jsonb_fallback_provider_targets(
     Ok(out)
 }
 
-/// Match entries of an external list to locally available `(entity_id, version_id)`
-/// targets inside `allowed_library_ids`, enforcing the caller's [`VisibilityPolicy`].
-///
-/// Queries `media_entity_provider_ids` directly via `media_entity_provider_ids_lookup_idx`
-/// (`(lower(provider), lower(external_id), entity_id)`) without wrapping `p.external_id`
-/// in `BTRIM`, and only falls back to `media_entities.provider_ids` JSONB for entities
-/// lacking a normalized provider row. Prefers TMDB matches over IMDb matches and breaks
-/// ties deterministically by lowest `primary_version_id`.
+pub trait MatchEntry {
+    fn match_key(&self) -> (i64, &str, Option<&str>, Option<&str>);
+}
+
+impl MatchEntry for ExternalListItemStub {
+    fn match_key(&self) -> (i64, &str, Option<&str>, Option<&str>) {
+        (
+            self.id,
+            &self.media_type,
+            self.tmdb_id.as_deref(),
+            self.imdb_id.as_deref(),
+        )
+    }
+}
+
+impl MatchEntry for ExternalListItemRow {
+    fn match_key(&self) -> (i64, &str, Option<&str>, Option<&str>) {
+        (
+            self.id,
+            &self.media_type,
+            self.tmdb_id.as_deref(),
+            self.imdb_id.as_deref(),
+        )
+    }
+}
+
+type ProviderKey = (String, String);
+
+async fn provider_targets(
+    pool: &PgPool,
+    provider: &'static str,
+    keys: &HashSet<ProviderKey>,
+    libraries: &[i64],
+    policy: VisibilityPolicy<'_>,
+) -> AppResult<HashMap<ProviderKey, LocalMatchTarget>> {
+    if keys.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let ids: Vec<_> = keys
+        .iter()
+        .map(|(_, id)| id.clone())
+        .collect::<HashSet<_>>()
+        .into_iter()
+        .collect();
+    let mut found = query_indexed_provider_targets(pool, provider, &ids, libraries, policy).await?;
+    let missing: Vec<_> = keys
+        .iter()
+        .filter(|key| !found.contains_key(*key))
+        .map(|(_, id)| id.clone())
+        .collect::<HashSet<_>>()
+        .into_iter()
+        .collect();
+    if !missing.is_empty() {
+        let fallback =
+            query_jsonb_fallback_provider_targets(pool, provider, &missing, libraries, policy)
+                .await?;
+        for (key, target) in fallback {
+            found.entry(key).or_insert(target);
+        }
+    }
+    Ok(found)
+}
+
 pub async fn match_items_to_local_targets(
     pool: &PgPool,
-    list_id: i64,
+    entries: &[impl MatchEntry + Sync],
     allowed_library_ids: &[i64],
     policy: VisibilityPolicy<'_>,
 ) -> AppResult<HashMap<i64, LocalMatchTarget>> {
-    if allowed_library_ids.is_empty() {
+    if allowed_library_ids.is_empty() || entries.is_empty() {
         return Ok(HashMap::new());
     }
-    let stubs = list_item_stubs(pool, list_id).await?;
-    if stubs.is_empty() {
-        return Ok(HashMap::new());
-    }
-
-    let mut tmdb_set = HashSet::new();
-    let mut imdb_set = HashSet::new();
-    for stub in &stubs {
-        if let Some(id) = normalized_non_empty_lower(stub.tmdb_id.as_deref()) {
-            tmdb_set.insert(id);
-        }
-        if let Some(id) = normalized_non_empty_lower(stub.imdb_id.as_deref()) {
-            imdb_set.insert(id);
-        }
-    }
-
-    let tmdb_ids: Vec<String> = tmdb_set.into_iter().collect();
-    let imdb_ids: Vec<String> = imdb_set.into_iter().collect();
-
-    let mut tmdb_matches =
-        query_indexed_provider_targets(pool, "tmdb", &tmdb_ids, allowed_library_ids, policy)
-            .await?;
-    let mut imdb_matches =
-        query_indexed_provider_targets(pool, "imdb", &imdb_ids, allowed_library_ids, policy)
-            .await?;
-
-    // Collect only keys that still need a JSONB fallback (entities without a
-    // normalized `media_entity_provider_ids` row).
-    let mut missing_tmdb = HashSet::new();
-    let mut missing_imdb = HashSet::new();
-    for stub in &stubs {
-        let tmdb_norm = normalized_non_empty_lower(stub.tmdb_id.as_deref());
-        let imdb_norm = normalized_non_empty_lower(stub.imdb_id.as_deref());
-        let has_tmdb = tmdb_norm
-            .as_ref()
-            .is_some_and(|id| tmdb_matches.contains_key(&(stub.media_type.clone(), id.clone())));
-        let has_imdb = imdb_norm
-            .as_ref()
-            .is_some_and(|id| imdb_matches.contains_key(&(stub.media_type.clone(), id.clone())));
-        if !has_tmdb && let Some(id) = tmdb_norm {
-            missing_tmdb.insert(id);
-        }
-        if !has_tmdb
-            && !has_imdb
-            && let Some(id) = imdb_norm
-        {
-            missing_imdb.insert(id);
-        }
-    }
-
-    if !missing_tmdb.is_empty() {
-        let fallback_ids: Vec<String> = missing_tmdb.into_iter().collect();
-        let fallback = query_jsonb_fallback_provider_targets(
-            pool,
-            "tmdb",
-            &fallback_ids,
-            allowed_library_ids,
-            policy,
-        )
-        .await?;
-        for (key, target) in fallback {
-            tmdb_matches.entry(key).or_insert(target);
-        }
-    }
-    if !missing_imdb.is_empty() {
-        let fallback_ids: Vec<String> = missing_imdb.into_iter().collect();
-        let fallback = query_jsonb_fallback_provider_targets(
-            pool,
-            "imdb",
-            &fallback_ids,
-            allowed_library_ids,
-            policy,
-        )
-        .await?;
-        for (key, target) in fallback {
-            imdb_matches.entry(key).or_insert(target);
-        }
-    }
-
-    let mut out = HashMap::new();
-    for stub in stubs {
-        let matched = normalized_non_empty_lower(stub.tmdb_id.as_deref())
-            .and_then(|id| tmdb_matches.get(&(stub.media_type.clone(), id)).copied())
-            .or_else(|| {
-                normalized_non_empty_lower(stub.imdb_id.as_deref())
-                    .and_then(|id| imdb_matches.get(&(stub.media_type.clone(), id)).copied())
-            });
-        if let Some(target) = matched {
-            out.insert(stub.id, target);
-        }
-    }
-    Ok(out)
+    let keys: Vec<_> = entries
+        .iter()
+        .map(|entry| {
+            let (id, kind, tmdb, imdb) = entry.match_key();
+            let key = |raw| normalized_non_empty_lower(raw).map(|id| (kind.to_owned(), id));
+            (id, key(tmdb), key(imdb))
+        })
+        .collect();
+    let tmdb = keys.iter().filter_map(|(_, key, _)| key.clone()).collect();
+    let primary = provider_targets(pool, "tmdb", &tmdb, allowed_library_ids, policy).await?;
+    let imdb = keys
+        .iter()
+        .filter(|(_, key, _)| !key.as_ref().is_some_and(|key| primary.contains_key(key)))
+        .filter_map(|(_, _, key)| key.clone())
+        .collect();
+    let secondary = provider_targets(pool, "imdb", &imdb, allowed_library_ids, policy).await?;
+    Ok(keys
+        .into_iter()
+        .filter_map(|(id, tmdb, imdb)| {
+            let target = tmdb
+                .and_then(|key| primary.get(&key))
+                .or_else(|| imdb.and_then(|key| secondary.get(&key)))?;
+            Some((id, *target))
+        })
+        .collect())
 }
 
 /// Match entries of an external list to locally available primary media version
 /// IDs inside `allowed_library_ids`, enforcing the caller's [`VisibilityPolicy`].
 pub async fn match_items_to_local_versions(
     pool: &PgPool,
-    list_id: i64,
+    entries: &[ExternalListItemRow],
     allowed_library_ids: &[i64],
     policy: VisibilityPolicy<'_>,
 ) -> AppResult<HashMap<i64, i64>> {
-    let targets = match_items_to_local_targets(pool, list_id, allowed_library_ids, policy).await?;
+    let targets = match_items_to_local_targets(pool, entries, allowed_library_ids, policy).await?;
     Ok(targets
         .into_iter()
         .map(|(item_id, target)| (item_id, target.version_id))
@@ -997,93 +1044,41 @@ pub async fn find_matched_provider_keys(
         return Ok((HashSet::new(), HashSet::new()));
     }
 
-    let policy = VisibilityPolicy::default();
-
-    let mut matched_tmdb = HashSet::new();
-    if !tmdb_pairs.is_empty() {
-        let mut unique_ids = HashSet::new();
-        for (_, id) in tmdb_pairs {
-            if let Some(norm) = normalized_non_empty_lower(Some(id)) {
-                unique_ids.insert(norm);
-            }
-        }
-        let ids: Vec<String> = unique_ids.into_iter().collect();
-        let mut found =
-            query_indexed_provider_targets(pool, "tmdb", &ids, allowed_library_ids, policy).await?;
-        let missing_ids: Vec<String> = tmdb_pairs
+    async fn matched_keys(
+        pool: &PgPool,
+        libraries: &[i64],
+        provider: &'static str,
+        pairs: &[ProviderKey],
+    ) -> AppResult<HashSet<ProviderKey>> {
+        let normalize = |(kind, raw): &ProviderKey| {
+            Some((kind.clone(), normalized_non_empty_lower(Some(raw))?))
+        };
+        let keys = pairs.iter().filter_map(normalize).collect();
+        let found = provider_targets(
+            pool,
+            provider,
+            &keys,
+            libraries,
+            VisibilityPolicy::default(),
+        )
+        .await?;
+        Ok(pairs
             .iter()
-            .filter_map(|(media_type, raw_id)| {
-                let norm = normalized_non_empty_lower(Some(raw_id))?;
-                (!found.contains_key(&(media_type.clone(), norm.clone()))).then_some(norm)
+            .filter_map(|pair| {
+                let key = normalize(pair)?;
+                found.contains_key(&key).then(|| {
+                    if provider == "tmdb" {
+                        pair.clone()
+                    } else {
+                        key
+                    }
+                })
             })
-            .collect::<HashSet<_>>()
-            .into_iter()
-            .collect();
-        if !missing_ids.is_empty() {
-            let fallback = query_jsonb_fallback_provider_targets(
-                pool,
-                "tmdb",
-                &missing_ids,
-                allowed_library_ids,
-                policy,
-            )
-            .await?;
-            for (k, v) in fallback {
-                found.entry(k).or_insert(v);
-            }
-        }
-        for (media_type, raw_id) in tmdb_pairs {
-            if let Some(norm) = normalized_non_empty_lower(Some(raw_id))
-                && found.contains_key(&(media_type.clone(), norm))
-            {
-                matched_tmdb.insert((media_type.clone(), raw_id.clone()));
-            }
-        }
+            .collect())
     }
-
-    let mut matched_imdb = HashSet::new();
-    if !imdb_pairs.is_empty() {
-        let mut unique_ids = HashSet::new();
-        for (_, id) in imdb_pairs {
-            if let Some(norm) = normalized_non_empty_lower(Some(id)) {
-                unique_ids.insert(norm);
-            }
-        }
-        let ids: Vec<String> = unique_ids.into_iter().collect();
-        let mut found =
-            query_indexed_provider_targets(pool, "imdb", &ids, allowed_library_ids, policy).await?;
-        let missing_ids: Vec<String> = imdb_pairs
-            .iter()
-            .filter_map(|(media_type, raw_id)| {
-                let norm = normalized_non_empty_lower(Some(raw_id))?;
-                (!found.contains_key(&(media_type.clone(), norm.clone()))).then_some(norm)
-            })
-            .collect::<HashSet<_>>()
-            .into_iter()
-            .collect();
-        if !missing_ids.is_empty() {
-            let fallback = query_jsonb_fallback_provider_targets(
-                pool,
-                "imdb",
-                &missing_ids,
-                allowed_library_ids,
-                policy,
-            )
-            .await?;
-            for (k, v) in fallback {
-                found.entry(k).or_insert(v);
-            }
-        }
-        for (media_type, raw_id) in imdb_pairs {
-            if let Some(norm) = normalized_non_empty_lower(Some(raw_id))
-                && found.contains_key(&(media_type.clone(), norm.clone()))
-            {
-                matched_imdb.insert((media_type.clone(), norm));
-            }
-        }
-    }
-
-    Ok((matched_tmdb, matched_imdb))
+    let tmdb = matched_keys(pool, allowed_library_ids, "tmdb", tmdb_pairs).await?;
+    let imdb = matched_keys(pool, allowed_library_ids, "imdb", imdb_pairs).await?;
+    Ok((tmdb, imdb))
 }
 
 pub async fn list_due_for_refresh(

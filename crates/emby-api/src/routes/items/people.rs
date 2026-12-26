@@ -570,14 +570,23 @@ pub(super) async fn person_dtos_with_optional_user_data(
     state: &ApiState,
     user_id: Uuid,
     rows: Vec<emby_db::repo::people::PersonRow>,
+    known_favorite: Option<bool>,
     include_user_data: bool,
 ) -> AppResult<Vec<BaseItemDto>> {
     let server_id = state.config.server_id.as_str();
-    let dtos = rows
+    let mut dtos = rows
         .into_iter()
         .map(person_record_from_stored)
         .map(|record| person_record_to_dto(record, Some(server_id)))
         .collect::<Vec<_>>();
+    if let Some(favorite) = known_favorite {
+        if include_user_data {
+            for dto in &mut dtos {
+                dto.user_data = Some(default_user_data_with_favorite(favorite));
+            }
+        }
+        return Ok(dtos);
+    }
     apply_person_favorites(state, user_id, dtos, None, include_user_data).await
 }
 
@@ -612,13 +621,21 @@ pub(super) async fn project_person_rows_with_user_data(
     state: &ApiState,
     user_id: Uuid,
     rows: Vec<emby_db::repo::people::PersonRow>,
+    known_favorite: Option<bool>,
     include_user_data: bool,
     fields: Option<&str>,
     enable_images: Option<bool>,
     enable_image_types: Option<&str>,
     image_type_limit: Option<i32>,
 ) -> AppResult<Vec<Value>> {
-    let dtos = person_dtos_with_optional_user_data(state, user_id, rows, include_user_data).await?;
+    let dtos = person_dtos_with_optional_user_data(
+        state,
+        user_id,
+        rows,
+        known_favorite,
+        include_user_data,
+    )
+    .await?;
     Ok(dtos
         .into_iter()
         .map(|dto| {
@@ -715,14 +732,14 @@ pub(super) fn projected_name_text(item: &Value) -> String {
 }
 
 pub(super) fn sort_projected_items(
-    items: &mut [Value],
+    items: &mut [(Value, ItemProjection)],
     sort_by: Option<&str>,
     sort_order: Option<&str>,
 ) {
     use emby_db::repo::items::{SortKey, SortSpec, parental_rating_value};
 
     let spec = SortSpec::parse(sort_by, sort_order);
-    items.sort_by(|left, right| {
+    items.sort_by(|(left, _), (right, _)| {
         for clause in &spec.clauses {
             let desc = clause.direction.is_descending();
             let ord = match clause.key {
@@ -961,74 +978,40 @@ pub(super) async fn person_dtos_page_for_mixed_items(
     let sort_by_date_created = sort_spec.is_primary_date_created();
     let descending = sort_spec.primary_direction.is_descending();
     let enable_chinese_search = item_query.enable_chinese_search;
-    let rows = match item_query.is_favorite {
-        Some(is_favorite) => {
-            emby_db::repo::people::list_page_by_favorite_in_libraries(
-                &state.db,
+    let filter =
+        item_query
+            .is_favorite
+            .map(|is_favorite| emby_db::repo::people::PeopleFavoriteFilter {
                 user_id,
                 is_favorite,
-                library_ids,
-                policy,
-                None,
-                None,
-                true,
-                search_term,
-                enable_chinese_search,
-                sort_by_date_created,
-                descending,
-                0,
-                take,
-            )
-            .await?
-        }
-        None => {
-            emby_db::repo::people::list_mixed_items_page_in_libraries(
-                &state.db,
-                library_ids,
-                policy,
-                search_term,
-                enable_chinese_search,
-                sort_by_date_created,
-                descending,
-                0,
-                take,
-            )
-            .await?
-        }
-    };
-    let people =
-        person_dtos_with_optional_user_data(state, user_id, rows, include_user_data).await?;
-    let total = if include_total_count {
-        match item_query.is_favorite {
-            Some(is_favorite) => {
-                emby_db::repo::people::count_by_favorite_in_libraries(
-                    &state.db,
-                    user_id,
-                    is_favorite,
-                    library_ids,
-                    policy,
-                    None,
-                    None,
-                    true,
-                    search_term,
-                    enable_chinese_search,
-                )
-                .await?
-            }
-            None => {
-                emby_db::repo::people::count_in_libraries(
-                    &state.db,
-                    library_ids,
-                    policy,
-                    search_term,
-                    enable_chinese_search,
-                )
-                .await?
-            }
-        }
-    } else {
-        0
-    };
+                include_item_types: None,
+                parent_id: None,
+                recursive: true,
+                entity_ids: None,
+            });
+    let (rows, total) = emby_db::repo::people::people_page(
+        &state.db,
+        library_ids,
+        policy,
+        filter.as_ref(),
+        search_term,
+        enable_chinese_search,
+        sort_by_date_created,
+        descending,
+        true,
+        0,
+        take,
+        include_total_count,
+    )
+    .await?;
+    let people = person_dtos_with_optional_user_data(
+        state,
+        user_id,
+        rows,
+        item_query.is_favorite,
+        include_user_data,
+    )
+    .await?;
     Ok((people, total))
 }
 

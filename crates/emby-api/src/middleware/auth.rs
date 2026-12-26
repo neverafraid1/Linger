@@ -172,38 +172,35 @@ pub(crate) fn parse_emby_auth_header(value: &str) -> EmbyAuthHeader {
     for part in split_auth_fields(body) {
         let part = part.trim();
         if let Some((key, val)) = part.split_once('=') {
-            let key = key.trim().to_lowercase();
-            let val = val.trim().trim_matches('"').to_string();
-            match key.as_str() {
-                "token" => auth.token = Some(val),
-                "deviceid" => auth.device_id = Some(val),
-                "client" => auth.client = Some(val),
-                "device" => auth.device = Some(val),
-                "version" => auth.version = Some(val),
-                _ => {}
-            }
+            let key = key.trim();
+            let slot = if key.eq_ignore_ascii_case("token") {
+                &mut auth.token
+            } else if key.eq_ignore_ascii_case("deviceid") {
+                &mut auth.device_id
+            } else if key.eq_ignore_ascii_case("client") {
+                &mut auth.client
+            } else if key.eq_ignore_ascii_case("device") {
+                &mut auth.device
+            } else if key.eq_ignore_ascii_case("version") {
+                &mut auth.version
+            } else {
+                continue;
+            };
+            *slot = Some(val.trim().trim_matches('"').to_owned());
         }
     }
 
     auth
 }
 
-fn split_auth_fields(value: &str) -> Vec<&str> {
-    let mut fields = Vec::new();
-    let mut start = 0;
+fn split_auth_fields(value: &str) -> impl Iterator<Item = &str> {
     let mut quoted = false;
-    for (index, character) in value.char_indices() {
-        match character {
-            '"' => quoted = !quoted,
-            ',' if !quoted => {
-                fields.push(&value[start..index]);
-                start = index + character.len_utf8();
-            }
-            _ => {}
+    value.split(move |ch| {
+        if ch == '"' {
+            quoted = !quoted;
         }
-    }
-    fields.push(&value[start..]);
-    fields
+        ch == ',' && !quoted
+    })
 }
 
 pub(crate) fn parse_emby_auth_headers(headers: &HeaderMap) -> EmbyAuthHeader {
@@ -254,7 +251,14 @@ fn api_key_session_id(token: &str, device_id: &str) -> String {
 }
 
 /// Extract token from request (header or query param).
+#[cfg(test)]
 fn extract_token(req: &Request<Body>) -> Option<String> {
+    request_token(req, &Default::default())
+}
+
+type ParsedHeader = std::sync::OnceLock<EmbyAuthHeader>;
+
+fn request_token(req: &Request<Body>, header: &ParsedHeader) -> Option<String> {
     // 0. Many Emby clients use lightweight token headers for image/media requests.
     for header_name in ["X-Emby-Token", "X-MediaBrowser-Token"] {
         if let Some(token) = req
@@ -269,18 +273,9 @@ fn extract_token(req: &Request<Body>) -> Option<String> {
     }
 
     // 1. Try X-Emby-Authorization header
-    if let Some(auth_header) = req
-        .headers()
-        .get("X-Emby-Authorization")
-        .or_else(|| req.headers().get("Authorization"))
-        .and_then(|v| v.to_str().ok())
-    {
-        let parsed = parse_emby_auth_header(auth_header);
-        if let Some(token) = parsed.token
-            && !token.is_empty()
-        {
-            return Some(token);
-        }
+    let parsed = header.get_or_init(|| parse_emby_auth_headers(req.headers()));
+    if let Some(token) = parsed.token.as_ref().filter(|token| !token.is_empty()) {
+        return Some(token.clone());
     }
 
     // 2. Try query parameters used by browsers and several third-party clients.
@@ -312,10 +307,16 @@ fn extract_token(req: &Request<Body>) -> Option<String> {
 
 /// Fast-path extraction of a caller's reported `DeviceId` without parsing IP
 /// forwarding headers or allocating full device metadata.
+#[cfg(test)]
 fn extract_request_device_id(req: &Request<Body>) -> Option<String> {
-    let headers = req.headers();
-    parse_emby_auth_headers(headers)
+    request_device_id(req.headers(), &Default::default())
+}
+
+fn request_device_id(headers: &HeaderMap, header: &ParsedHeader) -> Option<String> {
+    header
+        .get_or_init(|| parse_emby_auth_headers(headers))
         .device_id
+        .clone()
         .filter(|v| !v.trim().is_empty())
         .or_else(|| header_value(headers, &["X-Emby-Device-Id", "X-MediaBrowser-Device-Id"]))
 }
@@ -323,16 +324,21 @@ fn extract_request_device_id(req: &Request<Body>) -> Option<String> {
 /// Extract device info from Emby auth headers and lightweight client headers.
 #[cfg(test)]
 fn extract_device_info(req: &Request<Body>, is_behind_proxy: bool) -> RequestDeviceInfo {
-    extract_device_info_with_networks(req, is_behind_proxy, &[])
+    extract_device_info_with_networks(
+        req,
+        is_behind_proxy,
+        &[],
+        parse_emby_auth_headers(req.headers()),
+    )
 }
 
 fn extract_device_info_with_networks(
     req: &Request<Body>,
     is_behind_proxy: bool,
     local_networks: &[String],
+    parsed: EmbyAuthHeader,
 ) -> RequestDeviceInfo {
     let headers = req.headers();
-    let parsed = parse_emby_auth_headers(headers);
     let header_device_id = header_value(headers, &["X-Emby-Device-Id", "X-MediaBrowser-Device-Id"]);
     let header_client = header_value(headers, &["X-Emby-Client", "X-MediaBrowser-Client"]);
     let header_device_name = header_value(
@@ -499,7 +505,8 @@ pub async fn auth_middleware(
     }
 
     // Extract token
-    let token = match extract_token(&req) {
+    let parsed = ParsedHeader::new();
+    let token = match request_token(&req, &parsed) {
         Some(t) => t,
         None => {
             if is_image_request_without_auth_allowed(&req) {
@@ -528,7 +535,8 @@ pub async fn auth_middleware(
     // API key traffic hits memory without thrashing PostgreSQL.
     let cached = match state.cached_session(&token).await {
         Some(s) if s.is_api_key => {
-            let req_device_id = extract_request_device_id(&req).unwrap_or_else(|| "unknown".into());
+            let req_device_id =
+                request_device_id(req.headers(), &parsed).unwrap_or_else(|| "unknown".into());
             if req_device_id == s.device_id {
                 Some(s)
             } else {
@@ -536,7 +544,8 @@ pub async fn auth_middleware(
             }
         }
         None => {
-            let req_device_id = extract_request_device_id(&req).unwrap_or_else(|| "unknown".into());
+            let req_device_id =
+                request_device_id(req.headers(), &parsed).unwrap_or_else(|| "unknown".into());
             state.cached_api_key_session(&token, &req_device_id).await
         }
         other => other,
@@ -584,9 +593,14 @@ pub async fn auth_middleware(
     }
 
     let auth_epoch = state.auth_cache_epoch();
+    let parsed = parsed
+        .into_inner()
+        .unwrap_or_else(|| parse_emby_auth_headers(req.headers()));
     match emby_db::repo::api_keys::get_by_key(&state.db, &token).await {
-        Ok(Some(key)) => authenticate_api_key(&state, req, next, token, key, auth_epoch).await,
-        Ok(None) => authenticate_stored_session(&state, req, next, token, auth_epoch).await,
+        Ok(Some(key)) => {
+            authenticate_api_key(&state, req, next, token, key, auth_epoch, parsed).await
+        }
+        Ok(None) => authenticate_stored_session(&state, req, next, token, auth_epoch, parsed).await,
         Err(error) => error.into_response(),
     }
 }
@@ -598,6 +612,7 @@ async fn authenticate_api_key(
     token: String,
     api_key: emby_db::models::ApiKeyRow,
     auth_epoch: u64,
+    parsed: EmbyAuthHeader,
 ) -> Response {
     // API key auth — treat as admin if no user_id
     let user_id = api_key.user_id.unwrap_or(uuid::Uuid::nil());
@@ -636,9 +651,9 @@ async fn authenticate_api_key(
         crate::routes::access::client_network_settings_for_app_state(state)
             .await
             .unwrap_or((false, Vec::new()));
-    let raw_req_device_id = extract_request_device_id(&req).unwrap_or_else(|| "unknown".into());
     let mut request_device =
-        extract_device_info_with_networks(&req, is_behind_proxy, &local_networks);
+        extract_device_info_with_networks(&req, is_behind_proxy, &local_networks, parsed);
+    let raw_req_device_id = request_device.device_id.clone();
     if request_device.device_id == "unknown"
         && let Some(reported_device_id) = api_key.reported_device_id.as_deref()
     {
@@ -741,6 +756,7 @@ async fn authenticate_stored_session(
     next: Next,
     token: String,
     auth_epoch: u64,
+    parsed: EmbyAuthHeader,
 ) -> Response {
     let session_row = match emby_db::repo::sessions::get_by_token(&state.db, &token).await {
         Ok(Some(session)) if session.is_active => session,
@@ -816,7 +832,7 @@ async fn authenticate_stored_session(
             .await
             .unwrap_or((false, Vec::new()));
     let mut request_device =
-        extract_device_info_with_networks(&req, is_behind_proxy, &local_networks);
+        extract_device_info_with_networks(&req, is_behind_proxy, &local_networks, parsed);
     request_device.device_id = session_row.device_id.clone();
     if request_device.client_name.is_none() {
         request_device.client_name = session_row.client_name.clone();

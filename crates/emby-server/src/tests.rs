@@ -9,6 +9,7 @@ use crate::media_parser::*;
 use crate::metadata_queue::*;
 use crate::mount_guard::*;
 use crate::scanner_service::*;
+use crate::scheduled_tasks::spawn_supervised_scheduled_task;
 use crate::workers::*;
 
 #[test]
@@ -99,7 +100,7 @@ fn scheduled_refresh() -> (
 
 #[tokio::test]
 async fn global_scan_request_coalesces_pending_library_scans() {
-    let pending = tokio::sync::Mutex::new(std::collections::HashMap::new());
+    let pending = tokio::sync::Mutex::new(PendingScanQueue::new());
     let first = 10_i64;
     let second = 11_i64;
 
@@ -996,7 +997,8 @@ fn explicit_empty_image_fetchers_do_not_requeue_remote_artwork() {
         }]
     });
 
-    let scrape_options = scrape_options_for_item(&options, "Movie");
+    let scrape_options =
+        emby_metadata::scraper::ScrapeOptions::from_library_options(&options, "Movie");
     assert!(scrape_options.image_fetchers_configured);
     assert!(scrape_options.image_fetcher_order.is_empty());
     assert!(!item_needs_image_scrape(
@@ -1063,9 +1065,15 @@ fn large_library_change_omits_item_ids_but_small_changes_remain_precise() {
 
 #[test]
 fn empty_local_metadata_order_keeps_emby_nfo_default_enabled() {
-    assert!(scrape_options_for_item(&serde_json::json!({}), "Movie").read_local_metadata);
     assert!(
-        !scrape_options_for_item(
+        emby_metadata::scraper::ScrapeOptions::from_library_options(
+            &serde_json::json!({}),
+            "Movie"
+        )
+        .read_local_metadata
+    );
+    assert!(
+        !emby_metadata::scraper::ScrapeOptions::from_library_options(
             &serde_json::json!({
                 "DisabledLocalMetadataReaders": ["Nfo"],
                 "LocalMetadataReaderOrder": []
@@ -4118,14 +4126,14 @@ async fn jemalloc_process_probes_real_media_clip_via_libavformat_without_crash()
     .expect("resolve_media_probe should succeed under jemalloc")
     .expect("live probe should return metadata");
 
-    let db_fields = resolved.result.to_db_fields();
+    let db_fields = resolved.to_db_fields();
     assert!(db_fields.has_av_stream);
     assert_eq!(db_fields.video_codec.as_deref(), Some("h264"));
     assert_eq!(db_fields.audio_codec.as_deref(), Some("aac"));
     assert_eq!(db_fields.width, Some(320));
     assert_eq!(db_fields.height, Some(240));
 
-    let streams = &resolved.result.source_info.media_streams;
+    let streams = &resolved.source_info.media_streams;
     let video = streams
         .iter()
         .find(|s| s.width.is_some())

@@ -7,7 +7,7 @@ use std::collections::{HashMap, HashSet};
 
 use super::user_data::default_user_data_json;
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ItemProjection {
     Browse,
     Search,
@@ -27,24 +27,38 @@ pub fn project_items_with_image_options(
     enable_image_types: Option<&str>,
     image_type_limit: Option<i32>,
 ) -> Vec<Value> {
-    let honor_image_filter = !matches!(projection, ItemProjection::Detail);
-    let requested_image_types = if honor_image_filter && enable_images != Some(false) {
-        parse_requested_image_types(enable_image_types)
-    } else {
-        None
-    };
-    let mut allowed_cache: HashMap<(String, bool), HashSet<&'static str>> = HashMap::new();
+    project_values(
+        items
+            .into_iter()
+            .map(|item| (serde_json::to_value(item).unwrap_or_default(), projection)),
+        fields,
+        enable_images,
+        enable_image_types,
+        image_type_limit,
+    )
+}
+
+type AllowedKeys = HashMap<(ItemProjection, String, bool), HashSet<&'static str>>;
+
+pub(super) fn project_values(
+    items: impl Iterator<Item = (Value, ItemProjection)>,
+    fields: Option<&str>,
+    enable_images: Option<bool>,
+    enable_image_types: Option<&str>,
+    image_type_limit: Option<i32>,
+) -> Vec<Value> {
+    let requested = parse_requested_image_types(enable_image_types);
+    let mut cache = AllowedKeys::new();
     items
-        .into_iter()
-        .map(|item| {
-            project_item_dto_with_cache(
+        .map(|(item, projection)| {
+            project_value_with_cache(
                 item,
                 projection,
                 fields,
                 enable_images,
-                requested_image_types.as_ref(),
+                requested.as_ref(),
                 image_type_limit,
-                &mut allowed_cache,
+                &mut cache,
             )
         })
         .collect()
@@ -73,9 +87,9 @@ pub fn project_item_dto_with_image_options(
     } else {
         None
     };
-    let mut allowed_cache: HashMap<(String, bool), HashSet<&'static str>> = HashMap::new();
-    project_item_dto_with_cache(
-        item,
+    let mut allowed_cache: AllowedKeys = HashMap::new();
+    project_value_with_cache(
+        serde_json::to_value(item).unwrap_or_default(),
         projection,
         fields,
         enable_images,
@@ -85,16 +99,16 @@ pub fn project_item_dto_with_image_options(
     )
 }
 
-fn project_item_dto_with_cache(
-    item: BaseItemDto,
+fn project_value_with_cache(
+    item: Value,
     projection: ItemProjection,
     fields: Option<&str>,
     enable_images: Option<bool>,
     requested_image_types: Option<&HashSet<String>>,
     image_type_limit: Option<i32>,
-    allowed_cache: &mut HashMap<(String, bool), HashSet<&'static str>>,
+    allowed_cache: &mut AllowedKeys,
 ) -> Value {
-    let mut object = match serde_json::to_value(item).unwrap_or_else(|_| json!({})) {
+    let mut object = match item {
         Value::Object(object) => object,
         _ => Map::new(),
     };
@@ -105,7 +119,7 @@ fn project_item_dto_with_cache(
         .to_string();
     let include_user_data = object.get("UserData").is_some_and(|value| !value.is_null());
     let honor_image_filter = !matches!(projection, ItemProjection::Detail);
-    let cache_key = (item_type.clone(), include_user_data);
+    let cache_key = (projection, item_type.clone(), include_user_data);
     let allowed = allowed_cache.entry(cache_key).or_insert_with(|| {
         let mut keys = projection_keys(projection, fields, &item_type, include_user_data);
         if honor_image_filter && enable_images == Some(false) {
@@ -549,6 +563,7 @@ fn requested_field_keys(field: &str) -> &'static [&'static str] {
         "status" => &["Status"],
         "officialrating" => &["OfficialRating"],
         "candelete" => &["CanDelete"],
+        "linlangisprivatecollection" => &["LinlangIsPrivateCollection"],
         "candownload" => &["CanDownload"],
         "communityrating" => &["CommunityRating"],
         "criticrating" => &["CriticRating"],

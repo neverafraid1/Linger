@@ -257,24 +257,33 @@ pub(super) async fn authentication_result_json(
 pub(super) async fn ensure_default_authentication_provider(
     state: &ApiState,
     user: &mut emby_db::models::UserRow,
+    expected_auth_epoch: u64,
 ) -> AppResult<bool> {
-    let Some(policy) = user.policy.as_object_mut() else {
+    if !user.policy.is_object() {
         return Ok(false);
-    };
+    }
     let provider_id = "Emby.Server.Implementations.Library.DefaultAuthenticationProvider";
-    if policy
+    if user
+        .policy
         .get("AuthenticationProviderId")
         .and_then(Value::as_str)
         .is_some_and(|value| value == provider_id)
     {
         return Ok(false);
     }
-    policy.insert(
-        "AuthenticationProviderId".into(),
-        Value::String(provider_id.into()),
-    );
-    emby_db::repo::users::update_policy(&state.db, user.id, &user.policy).await?;
-    state.cache_user_policy(user.id, user.policy.clone()).await;
+    let Some(updated_user) =
+        emby_db::repo::users::ensure_authentication_provider_id(&state.db, user.id, provider_id)
+            .await?
+    else {
+        if let Some(fresh_user) = emby_db::repo::users::get_by_id(&state.db, user.id).await? {
+            *user = fresh_user;
+        }
+        return Ok(false);
+    };
+    *user = updated_user;
+    state
+        .cache_user_policy_if_current(user.id, user.policy.clone(), expected_auth_epoch)
+        .await;
     Ok(true)
 }
 
@@ -333,9 +342,44 @@ async fn resolve_login_client(
 }
 
 #[allow(clippy::too_many_arguments)]
+async fn verify_post_password_login_access(
+    state: &ApiState,
+    row: &emby_db::models::UserRow,
+    device: &LoginDeviceInfo,
+    rate_limit_ip: Option<IpAddr>,
+    account_key: &str,
+) -> AppResult<()> {
+    if user_disabled(row) {
+        if let Some(ip) = rate_limit_ip {
+            state.login_rate_limiter.record_failure(ip, account_key);
+        }
+        emit_authentication_failed_for_device(state, Some(row.id), &row.name, device);
+        return Err(AppError::Forbidden("User account is disabled".into()));
+    }
+    if crate::middleware::auth::device_is_disabled(state, &device.device_id).await? {
+        if let Some(ip) = rate_limit_ip {
+            state.login_rate_limiter.record_failure(ip, account_key);
+        }
+        emit_authentication_failed_for_device(state, Some(row.id), &row.name, device);
+        return Err(AppError::Forbidden("This device has been disabled".into()));
+    }
+    if !user_policy_allows_device(&row.policy, &device.device_id) {
+        if let Some(ip) = rate_limit_ip {
+            state.login_rate_limiter.record_failure(ip, account_key);
+        }
+        emit_authentication_failed_for_device(state, Some(row.id), &row.name, device);
+        return Err(AppError::PlainText {
+            status: StatusCode::FORBIDDEN,
+            message: DEVICE_ACCESS_DENIED_MESSAGE.into(),
+        });
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn complete_user_authentication(
     state: &ApiState,
-    mut row: emby_db::models::UserRow,
+    row: emby_db::models::UserRow,
     headers: &HeaderMap,
     query: &HashMap<String, String>,
     remote_end_point: Option<String>,
@@ -353,7 +397,8 @@ async fn complete_user_authentication(
         return Err(AppError::Forbidden("User account is disabled".into()));
     }
 
-    if !verify_password_off_thread(state, provided_pw, &row.password_hash).await? {
+    let verified_password_hash = row.password_hash.clone();
+    if !verify_password_off_thread(state, provided_pw, &verified_password_hash).await? {
         if let Some(ip) = rate_limit_ip {
             state.login_rate_limiter.record_failure(ip, account_key);
         }
@@ -361,23 +406,34 @@ async fn complete_user_authentication(
         return Err(AppError::Unauthorized(invalid_password_message.into()));
     }
 
-    // Validate device access strictly BEFORE mutating user policy or creating a session.
-    if crate::middleware::auth::device_is_disabled(state, &device.device_id).await? {
+    // Capture the authorization cache epoch BEFORE reloading the post-Argon2
+    // UserRow so any concurrent policy/device/password invalidation suppresses
+    // caching stale authorization state.
+    let auth_epoch = state.auth_cache_epoch();
+    let user_id = row.id;
+    let previous_name = row.name;
+    let Some(mut row) = emby_db::repo::users::get_by_id(&state.db, user_id).await? else {
+        if let Some(ip) = rate_limit_ip {
+            state.login_rate_limiter.record_failure(ip, account_key);
+        }
+        emit_authentication_failed_for_device(state, Some(user_id), &previous_name, &device);
+        return Err(AppError::Unauthorized(invalid_password_message.into()));
+    };
+    if row.password_hash != verified_password_hash {
         if let Some(ip) = rate_limit_ip {
             state.login_rate_limiter.record_failure(ip, account_key);
         }
         emit_authentication_failed_for_device(state, Some(row.id), &row.name, &device);
-        return Err(AppError::Forbidden("This device has been disabled".into()));
+        return Err(AppError::Unauthorized(invalid_password_message.into()));
     }
-    if !user_policy_allows_device(&row.policy, &device.device_id) {
-        if let Some(ip) = rate_limit_ip {
-            state.login_rate_limiter.record_failure(ip, account_key);
-        }
-        emit_authentication_failed_for_device(state, Some(row.id), &row.name, &device);
-        return Err(AppError::PlainText {
-            status: StatusCode::FORBIDDEN,
-            message: DEVICE_ACCESS_DENIED_MESSAGE.into(),
-        });
+
+    // Re-validate user & device access strictly against the fresh post-Argon2 row.
+    verify_post_password_login_access(state, &row, &device, rate_limit_ip, account_key).await?;
+
+    let authentication_provider_updated =
+        ensure_default_authentication_provider(state, &mut row, auth_epoch).await?;
+    if authentication_provider_updated {
+        verify_post_password_login_access(state, &row, &device, rate_limit_ip, account_key).await?;
     }
 
     if let Some(ip) = rate_limit_ip {
@@ -386,29 +442,52 @@ async fn complete_user_authentication(
 
     let (token, session_id, device, internal_device_id) =
         create_login_session(state, &row, device).await?;
-    let authentication_provider_updated =
-        ensure_default_authentication_provider(state, &mut row).await?;
 
-    let is_admin = row
-        .policy
-        .get("IsAdministrator")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
-    state
-        .cache_session(
-            token.clone(),
-            emby_core::state::SessionCache {
-                session_id: session_id.clone(),
-                user_id: row.id,
-                user_name: Some(row.name.clone()),
-                device_id: device.device_id.clone(),
-                is_admin,
-                is_api_key: false,
-                client_name: device.client_name.clone(),
-                device_name: device.device_name.clone(),
-            },
-        )
-        .await;
+    // If an admin invalidated user/device auth while the session row was being
+    // written, re-check the live DB row and revoke the freshly created token if
+    // access is no longer permitted.
+    if state.auth_cache_epoch() != auth_epoch {
+        let Some(fresh_row) = emby_db::repo::users::get_by_id(&state.db, row.id).await? else {
+            let _ = emby_db::repo::sessions::logout_by_access_token(&state.db, &token).await;
+            state.remove_cached_session(&token).await;
+            return Err(AppError::Unauthorized(invalid_password_message.into()));
+        };
+        if fresh_row.password_hash != verified_password_hash {
+            let _ = emby_db::repo::sessions::logout_by_access_token(&state.db, &token).await;
+            state.remove_cached_session(&token).await;
+            return Err(AppError::Unauthorized(invalid_password_message.into()));
+        }
+        if let Err(err) =
+            verify_post_password_login_access(state, &fresh_row, &device, None, account_key).await
+        {
+            let _ = emby_db::repo::sessions::logout_by_access_token(&state.db, &token).await;
+            state.remove_cached_session(&token).await;
+            return Err(err);
+        }
+        row = fresh_row;
+    } else {
+        let is_admin = row
+            .policy
+            .get("IsAdministrator")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        state
+            .cache_session_if_current(
+                &token,
+                emby_core::state::SessionCache {
+                    session_id: session_id.clone(),
+                    user_id: row.id,
+                    user_name: Some(row.name.clone()),
+                    device_id: device.device_id.clone(),
+                    is_admin,
+                    is_api_key: false,
+                    client_name: device.client_name.clone(),
+                    device_name: device.device_name.clone(),
+                },
+                auth_epoch,
+            )
+            .await;
+    }
 
     emby_db::repo::users::touch_login(&state.db, row.id).await?;
     activity::record_user_authenticated(

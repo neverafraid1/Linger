@@ -1,9 +1,9 @@
 import { useState } from 'react'
-import { Film, ListVideo, Plus, X } from 'lucide-react'
+import { ListVideo, Plus } from 'lucide-react'
 import { api, type BaseItem, type Playlist } from '../api'
-import { formatRuntime } from '../lib/format'
+import { pageAfterRemoval } from '../lib/pagination'
 import MediaPickerModal from '../components/MediaPickerModal'
-import ItemThumbnail from '../components/ItemThumbnail'
+import MediaItemList from '../components/MediaItemList'
 import CreateNameDialog from '../components/CreateNameDialog'
 import { useFeedback } from '../components/Feedback'
 import { Button, DeleteIconButton } from '../components/ui/button'
@@ -37,7 +37,7 @@ export default function PlaylistsPage() {
       onSuccess: () => {
         toast.success('已删除播放列表')
         clearSelection(pl.Id)
-        const nextPage = playlists.length === 1 && playlistPage > 0 ? playlistPage - 1 : playlistPage
+        const nextPage = pageAfterRemoval(playlistPage, playlists.length)
         loadPlaylists(nextPage)
       },
     })
@@ -48,10 +48,10 @@ export default function PlaylistsPage() {
     try {
       if (!item.PlaylistItemId) throw new Error('缺少条目 ID')
       await api.removePlaylistItems(selectedId, [item.PlaylistItemId])
-      const nextPage = items.length === 1 && itemPage > 0 ? itemPage - 1 : itemPage
+      const nextPage = pageAfterRemoval(itemPage, items.length)
       loadItems(selectedId, nextPage)
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : '移除失败')
+      toast.exception(err, '移除失败')
     }
   }
 
@@ -143,57 +143,14 @@ export default function PlaylistsPage() {
                 </Button>
               </div>
 
-              <Card className={cn('divide-y divide-line overflow-hidden transition-opacity duration-150', itemsLoading && items.length > 0 && 'opacity-60')}>
-                {itemsLoading && items.length === 0 ? (
-                  <LoadingState />
-                ) : items.length === 0 ? (
-                  <EmptyState
-                    compact
-                    icon={<Film className="h-5 w-5" />}
-                    title="播放列表为空"
-                    action={
-                      <Button variant="secondary" size="sm" onClick={() => setShowAddItems(true)}>
-                        <Plus className="h-3.5 w-3.5" />
-                        添加媒体
-                      </Button>
-                    }
-                  />
-                ) : (
-                  items.map((item, idx) => (
-                    <div key={item.PlaylistItemId || item.Id} className="flex items-center gap-3 px-4 py-2.5 transition-colors hover:bg-subtle/60">
-                      <span className="w-6 text-right text-xs text-ink-faint tabular-nums shrink-0">
-                        {itemPage * PAGE_SIZE + idx + 1}
-                      </span>
-                      <ItemThumbnail item={item} compact quality={80} alt={item.Name} />
-                      <div className="min-w-0 flex-1">
-                        <div className="truncate text-sm font-medium text-ink">
-                          {item.SeriesName ? `${item.SeriesName} · ` : ''}
-                          {item.Name}
-                        </div>
-                        <div className="text-xs text-ink-faint">
-                          {item.Type}
-                          {item.RunTimeTicks ? ` · ${formatRuntime(item.RunTimeTicks)}` : ''}
-                        </div>
-                      </div>
-                      <Button
-                        variant="ghost"
-                        size="icon-sm"
-                        className="hover:text-danger hover:bg-danger-soft"
-                        title="移除"
-                        onClick={() => void handleRemoveItem(item)}
-                      >
-                        <X className="h-4 w-4" />
-                      </Button>
-                    </div>
-                  ))
-                )}
-              </Card>
-
-              <Pagination
+              <MediaItemList
+                items={items}
+                loading={itemsLoading}
                 page={itemPage}
-                totalPages={Math.ceil(itemTotal / PAGE_SIZE)}
                 total={itemTotal}
-                disabled={itemsLoading}
+                playlist
+                onAdd={() => setShowAddItems(true)}
+                onRemove={handleRemoveItem}
                 onChange={next => selectedId && loadItems(selectedId, next)}
               />
             </div>

@@ -53,7 +53,7 @@ pub fn format_emby_item_name(
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, FromRow)]
 pub struct PlaybackItemContext {
     pub item_id: i64,
     pub entity_id: i64,
@@ -255,25 +255,6 @@ pub struct LibraryAssetStats {
 
 // ── Context & Write Operations ──────────────────────────────────
 
-#[derive(FromRow)]
-struct MediaContextRow {
-    item_id: i64,
-    entity_id: i64,
-    series_id: Option<i64>,
-    series_name: Option<String>,
-    item_type: String,
-    item_name: String,
-    season_number: Option<i32>,
-    episode_number: Option<i32>,
-}
-
-#[derive(FromRow)]
-struct SessionContextRow {
-    client_name: Option<String>,
-    device_name: Option<String>,
-    remote_end_point: Option<String>,
-}
-
 /// Resolves media entity/version/series metadata plus optional user & session
 /// snapshots for a playback start event. Never fails when the user or session
 /// row is absent (e.g. API key playback or concurrent user deletion).
@@ -283,7 +264,7 @@ pub async fn get_playback_context(
     user_id: Uuid,
     session_id: &str,
 ) -> AppResult<Option<PlaybackItemContext>> {
-    let media = sqlx::query_as::<_, MediaContextRow>(
+    Ok(sqlx::query_as::<_, PlaybackItemContext>(
         r#"SELECT mv.id AS item_id,
                   mv.entity_id,
                   me.series_id,
@@ -291,56 +272,23 @@ pub async fn get_playback_context(
                   me.type AS item_type,
                   me.name AS item_name,
                   me.parent_index_number AS season_number,
-                  me.index_number AS episode_number
+                  me.index_number AS episode_number,
+                  u.id IS NOT NULL AS user_exists, u.name AS user_name,
+                  s.client_name AS session_client_name, s.device_name AS session_device_name,
+                  s.remote_end_point AS session_remote_address
            FROM media_versions mv
            JOIN media_entities me ON me.id = mv.entity_id
            LEFT JOIN media_versions sv ON sv.id = me.series_id
            LEFT JOIN media_entities se ON se.id = sv.entity_id
+           LEFT JOIN users u ON u.id = $2
+           LEFT JOIN sessions s ON s.id = $3
            WHERE mv.id = $1"#,
     )
     .bind(item_id)
+    .bind((!user_id.is_nil()).then_some(user_id))
+    .bind((!session_id.trim().is_empty()).then_some(session_id))
     .fetch_optional(pool)
-    .await?;
-
-    let Some(media) = media else {
-        return Ok(None);
-    };
-
-    let user_name: Option<String> = if user_id.is_nil() {
-        None
-    } else {
-        sqlx::query_scalar("SELECT name FROM users WHERE id = $1")
-            .bind(user_id)
-            .fetch_optional(pool)
-            .await?
-    };
-
-    let session = if session_id.trim().is_empty() {
-        None
-    } else {
-        sqlx::query_as::<_, SessionContextRow>(
-            "SELECT client_name, device_name, remote_end_point FROM sessions WHERE id = $1",
-        )
-        .bind(session_id)
-        .fetch_optional(pool)
-        .await?
-    };
-
-    Ok(Some(PlaybackItemContext {
-        item_id: media.item_id,
-        entity_id: media.entity_id,
-        series_id: media.series_id,
-        series_name: media.series_name,
-        item_type: media.item_type,
-        item_name: media.item_name,
-        season_number: media.season_number,
-        episode_number: media.episode_number,
-        user_exists: user_name.is_some(),
-        user_name,
-        session_client_name: session.as_ref().and_then(|s| s.client_name.clone()),
-        session_device_name: session.as_ref().and_then(|s| s.device_name.clone()),
-        session_remote_address: session.as_ref().and_then(|s| s.remote_end_point.clone()),
-    }))
+    .await?)
 }
 
 pub async fn insert_activity(pool: &PgPool, entry: &NewPlaybackActivity) -> AppResult<i64> {

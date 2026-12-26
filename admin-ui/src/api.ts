@@ -10,7 +10,6 @@ import type {
   CoverBatchGenerateRequest,
   CoverBatchGenerateResponse,
   CoverFontInfoDto,
-  CoverFontScaleDto,
   CoverFontUploadResponse,
   CoverGenerateRequest,
   CoverGenerateResponse,
@@ -35,9 +34,9 @@ import type {
   EnhancementsPayload,
   ExternalListDto,
   ExternalListListResponse,
+  ExternalListPresetsResponse,
   ExternalListOutputModeDto,
   ExternalListPresetDto,
-  ExternalListPresetsResponse,
   ExternalListProviderDto,
   ExternalListSyncResponse,
   MetadataIssuePage,
@@ -77,11 +76,11 @@ import type {
   VirtualLibraryConfigDto,
   VirtualLibraryDto,
   VirtualLibraryListResponse,
+  VirtualLibraryTemplatesResponse,
   VirtualLibraryModeDto,
   VirtualLibraryPreviewRequest,
   VirtualLibraryPreviewResponse,
   VirtualLibraryTemplateDto,
-  VirtualLibraryTemplatesResponse,
   VirtualOutputModeDto,
   VirtualRandomPickEveryDto,
   VirtualResolutionFilterDto,
@@ -89,17 +88,16 @@ import type {
   WebhookDeliveryRecord,
   WebhookTestResult,
 } from './api/generated'
-import { closeSocket } from './lib/closeSocket'
-import { buildSubtitleUploadPayload } from './lib/subtitleUpload'
-import { clearViewCache } from './lib/viewCache'
-import type { CoverGeneratorApiAdapter } from './pages/coverGeneratorLogic'
+import { closeSocket } from './lib/closeSocket.js'
+import { buildSubtitleUploadPayload } from './lib/subtitleUpload.js'
+import { clearViewCache } from './lib/viewCache.js'
 import type { LibraryOptions } from './types/library'
 
 export type * from './api/generated'
 
 const BASE = ''  // 相对路径，生产环境和开发代理都能用
 
-interface CachedUserSummary {
+export interface CachedUserSummary {
   id: string
   name: string
   isAdmin: boolean
@@ -123,13 +121,13 @@ function readCachedUserSummary(): CachedUserSummary | null {
   }
 }
 
+export function userSummary(user: Pick<User, 'Id' | 'Name' | 'Policy'>): CachedUserSummary {
+  return { id: user.Id, name: user.Name, isAdmin: user.Policy?.IsAdministrator === true }
+}
+
 function writeCachedUserSummary(user: Pick<User, 'Id' | 'Name' | 'Policy'>) {
   try {
-    const summary: CachedUserSummary = {
-      id: user.Id,
-      name: user.Name,
-      isAdmin: user.Policy?.IsAdministrator === true,
-    }
+    const summary = userSummary(user)
     localStorage.setItem(USER_SUMMARY_KEY, JSON.stringify(summary))
   } catch {
     // Ignore storage quota errors.
@@ -331,7 +329,34 @@ export type ExternalListProvider = ExternalListProviderDto
 export type ExternalListOutputMode = ExternalListOutputModeDto
 export type ExternalList = ExternalListDto
 export type ExternalListPreset = ExternalListPresetDto
-export type CoverFontScale = CoverFontScaleDto
+export type CoverGeneratorApiAdapter = typeof api.coverGenerator
+
+export interface ImageEntry {
+  ImageType: string
+  ImageIndex?: number
+  Width?: number
+  Height?: number
+}
+
+export interface RemoteImage {
+  Url: string
+  ThumbnailUrl?: string
+  Type: string
+  ProviderName?: string
+  Width?: number
+  Height?: number
+  Language?: string
+  CommunityRating?: number
+}
+
+export interface RemoteSearchResult {
+  Name: string
+  ProductionYear?: number
+  ImageUrl?: string
+  Overview?: string
+  SearchProviderName?: string
+  ProviderIds: Record<string, string>
+}
 
 export interface Library {
   Id: string
@@ -407,6 +432,7 @@ export interface BaseItem {
   Name: string
   Type: string
   CanDelete?: boolean
+  LinlangIsPrivateCollection?: boolean
   OriginalTitle?: string
   SortName?: string
   Tags?: string[]
@@ -866,9 +892,6 @@ function postBody<B, T>(path: string) {
   return async (body: B) => request<T>('POST', path, body)
 }
 
-// 播放统计页面使用 camelCase，查询参数使用生成的 PascalCase 字段。
-type PlaybackParams<T> = { [K in keyof T as Uncapitalize<K & string>]: T[K] }
-
 function queryString(params: Record<string, string | number | boolean | undefined | null>): string {
   const qs = new URLSearchParams()
   Object.entries(params).forEach(([key, value]) => {
@@ -923,7 +946,7 @@ export const api = {
   getCachedUserSummary(): CachedUserSummary | null {
     const userId = currentUserId()
     const summary = readCachedUserSummary()
-    if (!summary || (userId && summary.id !== userId)) return null
+    if (!summary || !userId || summary.id !== userId) return null
     return summary
   },
 
@@ -942,29 +965,16 @@ export const api = {
   },
 
   async getUser(id: string): Promise<User> {
+    const generation = currentAuthGeneration()
     const user = await request<User>('GET', `/Users/${id}`)
-    if (id === currentUserId()) {
+    if (id === currentUserId() && generation === currentAuthGeneration()) {
       writeCachedUserSummary(user)
     }
     return user
   },
 
   async createUser(name: string, password: string): Promise<User> {
-    const user = await request<User>('POST', '/Users/New', { Name: name })
-    if (password) {
-      try {
-        await request('POST', `/Users/${user.Id}/Password`, { NewPw: password })
-      } catch (err) {
-        const reason = err instanceof Error ? err.message : '未知错误'
-        try {
-          await request('DELETE', `/Users/${user.Id}`)
-        } catch {
-          throw new Error(`用户「${name}」已创建，但密码设置失败（${reason}），请在用户列表中手动重设密码`)
-        }
-        throw new Error(`密码设置失败，已回滚用户创建：${reason}`)
-      }
-    }
-    return user
+    return request<User>('POST', '/Linlang/Users', { Name: name, Password: password })
   },
 
   async deleteUser(id: string) {
@@ -1133,9 +1143,9 @@ export const api = {
     async deleteFont(fontId: string): Promise<void> {
       await request<void>('DELETE', `/Linlang/CoverGenerator/Fonts/${encodeURIComponent(fontId)}`)
     },
-  } satisfies CoverGeneratorApiAdapter,
+  },
 
-  async getItemImages(id: string): Promise<Array<{ ImageType: string; ImageIndex?: number; Width?: number; Height?: number }>> {
+  async getItemImages(id: string): Promise<ImageEntry[]> {
     return request('GET', `/Items/${id}/Images`)
   },
 
@@ -1178,14 +1188,7 @@ export const api = {
     searchProviderName?: string,
   ) {
     const endpoint = itemType === 'Series' ? '/Items/RemoteSearch/Series' : '/Items/RemoteSearch/Movie'
-    return request<Array<{
-      Name: string
-      ProductionYear?: number
-      ImageUrl?: string
-      Overview?: string
-      SearchProviderName?: string
-      ProviderIds: Record<string, string>
-    }>>('POST', endpoint, {
+    return request<RemoteSearchResult[]>('POST', endpoint, {
       SearchInfo: { Name: name, Year: year, ItemId: itemId },
       SearchProviderName: searchProviderName || undefined,
       IncludeDisabledProviders: Boolean(searchProviderName),
@@ -1205,7 +1208,7 @@ export const api = {
 
   async getRemoteImages(id: string, imageType?: string) {
     const params = imageType ? `?Type=${imageType}` : ''
-    return request<{ Images: Array<{ Url: string; ThumbnailUrl?: string; Type: string; Width?: number; Height?: number; Language?: string; CommunityRating?: number }>; TotalRecordCount: number }>('GET', `/Items/${id}/RemoteImages${params}`)
+    return request<{ Images: RemoteImage[]; TotalRecordCount: number }>('GET', `/Items/${id}/RemoteImages${params}`)
   },
 
   async downloadRemoteImage(id: string, url: string, imageType: string, providerName?: string): Promise<void> {
@@ -1280,8 +1283,13 @@ export const api = {
 
   async getCollections(startIndex = 0, limit = 50): Promise<QueryResult<BaseItem>> {
     return api.getItems({
-      UserId: currentUserId(), IncludeItemTypes: 'BoxSet', Recursive: true, Fields: 'CanDelete',
-      SortBy: 'SortName', StartIndex: startIndex, Limit: limit,
+      UserId: currentUserId(),
+      IncludeItemTypes: 'BoxSet',
+      Recursive: true,
+      Fields: 'ProviderIds,Overview,ChildCount,CanDelete,LinlangIsPrivateCollection',
+      SortBy: 'SortName',
+      StartIndex: startIndex,
+      Limit: limit,
     })
   },
 
@@ -1538,34 +1546,12 @@ export const api = {
   },
 
   // 播放统计
-  async getPlaybackStatsSummary(params?: PlaybackParams<PlaybackStatsSummaryQuery>): Promise<PlaybackStatsSummary> {
-    return request(
-      'GET',
-      `/Linlang/PlaybackStats/Summary${queryString({
-        Days: params?.days,
-        UserId: params?.userId,
-        ItemType: params?.itemType,
-        TzOffsetMinutes: params?.tzOffsetMinutes,
-      } satisfies PlaybackStatsSummaryQuery)}`,
-    )
+  async getPlaybackStatsSummary(params: PlaybackStatsSummaryQuery = {}): Promise<PlaybackStatsSummary> {
+    return request('GET', `/Linlang/PlaybackStats/Summary${queryString(params)}`)
   },
 
-  async getPlaybackStatsHistory(params?: PlaybackParams<PlaybackHistoryQuery>): Promise<PlaybackHistoryPage> {
-    return request(
-      'GET',
-      `/Linlang/PlaybackStats/History${queryString({
-        Days: params?.days,
-        UserId: params?.userId,
-        ItemType: params?.itemType,
-        Search: params?.search,
-        Client: params?.client,
-        Device: params?.device,
-        RemoteAddress: params?.remoteAddress,
-        TzOffsetMinutes: params?.tzOffsetMinutes,
-        StartIndex: params?.startIndex,
-        Limit: params?.limit,
-      } satisfies PlaybackHistoryQuery)}`,
-    )
+  async getPlaybackStatsHistory(params: PlaybackHistoryQuery = {}): Promise<PlaybackHistoryPage> {
+    return request('GET', `/Linlang/PlaybackStats/History${queryString(params)}`)
   },
 
   async deletePlaybackStatsHistoryItem(id: PlaybackHistoryEntry['Id']): Promise<void> {

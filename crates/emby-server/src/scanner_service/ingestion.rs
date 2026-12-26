@@ -54,9 +54,8 @@ impl ScanIngestion {
                 .map(|item| (item.path.clone(), item))
                 .collect::<std::collections::HashMap<_, _>>();
         let mut batch_seen = std::collections::HashSet::with_capacity(discovered_batch.len());
-        for discovered in discovered_batch.drain(..) {
-            let path_str = discovered.media_path.to_string_lossy().to_string();
-            if !batch_seen.insert(path_str.clone()) {
+        for (discovered, path_str) in discovered_batch.drain(..).zip(&batch_paths) {
+            if !batch_seen.insert(path_str) {
                 continue;
             }
             let path = &discovered.media_path;
@@ -71,7 +70,7 @@ impl ScanIngestion {
                 continue;
             }
             self.scanned_paths.push(path_str.clone());
-            let existing = existing_by_path.remove(&path_str);
+            let existing = existing_by_path.remove(path_str);
             if existing
                 .as_ref()
                 .is_some_and(|row| super::is_directory_container(&row.r#type))
@@ -80,10 +79,7 @@ impl ScanIngestion {
                     .push(format!("Media path conflicts with a container: {path_str}"));
                 continue;
             }
-            if let Err(error) = self
-                .ingest_item(scan, discovered, &path_str, existing)
-                .await
-            {
+            if let Err(error) = self.ingest_item(scan, discovered, existing).await {
                 let Some(failure) = error.downcast_ref::<ScanReadError>() else {
                     return Err(error);
                 };
@@ -102,7 +98,6 @@ impl ScanIngestion {
         &mut self,
         scan: &LibraryScan,
         discovered: DiscoveredItem,
-        path_str: &str,
         existing: Option<ScannerMediaItemRow>,
     ) -> anyhow::Result<()> {
         let raw_file_stem = discovered
@@ -110,7 +105,7 @@ impl ScanIngestion {
             .file_stem()
             .and_then(|s| s.to_str())
             .unwrap_or("Unknown");
-        let is_strm = is_strm_path(path_str);
+        let is_strm = emby_scanner::formats::is_strm_file(&discovered.media_path);
         // A number of importers write URL-escaped remote filenames as the
         // `.strm` filename. Decode that *display* value before parsing it,
         // but keep the filesystem path and target URL entirely verbatim.
@@ -134,15 +129,9 @@ impl ScanIngestion {
             };
             Some(
                 resolve_tv_episode_hierarchy(
-                    &scan.state,
-                    scan.lib.id,
-                    &scan.opts,
+                    scan,
                     &file_stem,
                     &discovered.media_path,
-                    &scan.library_paths,
-                    scan.read_series_local_metadata,
-                    scan.is_incremental_scan,
-                    &scan.changed_sidecars,
                     enqueue,
                     indexed,
                     &mut self.tv_cache,
@@ -391,17 +380,11 @@ impl ScanIngestion {
                 discovered.nfo_path.is_some(),
                 !discovered.image_paths.is_empty(),
             );
-        let changed_nfo = discovered
-            .nfo_path
-            .as_ref()
-            .filter(|path| scan.changed_sidecars.contains(*path))
-            .cloned();
-        let changed_images: Vec<std::path::PathBuf> = discovered
-            .image_paths
-            .iter()
-            .filter(|path| scan.changed_sidecars.contains(*path))
-            .cloned()
-            .collect();
+        let (changed_nfo, changed_images) = super::hierarchy::changed_assets(
+            scan,
+            discovered.nfo_path.as_ref(),
+            &discovered.image_paths,
+        );
         let sidecar_changed = changed_nfo.is_some() || !changed_images.is_empty();
         if let Some((series_id, needs_structure_update)) = touched_tv_series
             && (needs_structure_update || content_changed || wants_media_info)

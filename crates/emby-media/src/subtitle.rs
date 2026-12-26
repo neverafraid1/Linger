@@ -143,18 +143,71 @@ impl HlsSubtitleSegment {
     }
 
     pub fn render_file(self, path: &str, data: &[u8]) -> AppResult<Vec<u8>> {
+        Ok(IndexedSubtitleCues::parse(path, data)?.render(self))
+    }
+}
+
+/// Sorted starts plus prefix maximum ends allow cues spanning segment boundaries.
+pub struct IndexedSubtitleCues {
+    cues: Vec<SubtitleCue>,
+    prefix_max_end: Vec<u64>,
+}
+
+impl IndexedSubtitleCues {
+    pub fn parse(path: &str, data: &[u8]) -> AppResult<Self> {
         let mut cues = parse_file_cues(path, data)?;
-        // Keep the full absolute timing of every cue visible during the
-        // segment, including cues that began in an earlier segment.
-        cues.retain(|cue| {
-            cue.start_ms < cue.end_ms && cue.start_ms < self.end_ms && cue.end_ms > self.start_ms
+        cues.retain(|cue| cue.start_ms < cue.end_ms);
+        cues.sort_by(|a, b| {
+            a.start_ms
+                .cmp(&b.start_ms)
+                .then_with(|| a.index.cmp(&b.index))
         });
+        let mut prefix_max_end = Vec::with_capacity(cues.len());
+        let mut running_max = 0_u64;
+        for cue in &cues {
+            running_max = running_max.max(cue.end_ms);
+            prefix_max_end.push(running_max);
+        }
+        Ok(Self {
+            cues,
+            prefix_max_end,
+        })
+    }
+
+    pub fn approx_bytes(&self) -> usize {
+        self.cues
+            .iter()
+            .map(|c| std::mem::size_of::<SubtitleCue>() + c.text.len())
+            .sum::<usize>()
+            .saturating_add(self.prefix_max_end.len() * std::mem::size_of::<u64>())
+            .max(64)
+    }
+
+    pub fn render(&self, window: HlsSubtitleSegment) -> Vec<u8> {
+        let Self {
+            cues,
+            prefix_max_end,
+        } = self;
+        let upper = cues.partition_point(|cue| cue.start_ms < window.end_ms);
+        let lower = prefix_max_end[..upper].partition_point(|&max_end| max_end <= window.start_ms);
+        let mut matched: Vec<&SubtitleCue> = cues[lower..upper]
+            .iter()
+            .filter(|cue| cue.end_ms > window.start_ms)
+            .collect();
+        if matched.len() > 1
+            && !matched
+                .windows(2)
+                .all(|pair| pair[0].index <= pair[1].index)
+        {
+            matched.sort_by_key(|cue| cue.index);
+        }
+
         let header = format!(
             "WEBVTT\nX-TIMESTAMP-MAP=MPEGTS:{},LOCAL:{}\n\n",
-            self.clock.mpegts,
-            ms_to_vtt_ts(self.clock.local_ms)
+            window.clock.mpegts,
+            format_vtt_timestamp(window.clock.local_ms)
         );
-        Ok(render_vtt(&cues, &header).into_bytes())
+        render_vtt_cues(matched, &header).into_bytes()
     }
 }
 

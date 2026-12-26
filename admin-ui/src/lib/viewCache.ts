@@ -35,40 +35,22 @@ export function invalidateUserMediaStateCaches(): void {
   invalidateViewCache(['page:home', 'page:media:'])
 }
 
+const mediaPrefixes = ['page:collections', 'page:smart-curation', 'page:media:', 'page:home']
+const libraryPrefixes = [...mediaPrefixes, 'page:enhancements', 'page:metadata:', 'page:dashboard']
+const curationPrefixes = [...libraryPrefixes, 'page:libraries', 'page:external-lists']
+
 export function invalidateLibraryRelatedCaches(): void {
-  invalidateViewCache([
-    'page:collections',
-    'page:enhancements',
-    'page:smart-curation',
-    'page:media:',
-    'page:home',
-    'page:metadata:',
-    'page:dashboard',
-  ])
+  invalidateViewCache(libraryPrefixes)
 }
 
 export function invalidateCoverTargetCaches(): void {
-  invalidateViewCache([
-    'page:collections',
-    'page:libraries',
-    'page:smart-curation',
-    'page:media:',
-    'page:home',
-  ])
+  invalidateViewCache([...mediaPrefixes, 'page:libraries'])
+}
+
+export function invalidateAllCurationCaches(): void {
+  invalidateViewCache(curationPrefixes)
 }
 
 export function invalidateMigrationCaches(): void {
-  invalidateViewCache([
-    'page:libraries',
-    'page:external-lists',
-    'page:smart-curation',
-    'page:collections',
-    'page:playlists',
-    'page:users',
-    'page:home',
-    'page:media:',
-    'page:dashboard',
-    'page:metadata:',
-    'page:enhancements',
-  ])
+  invalidateViewCache([...curationPrefixes, 'page:playlists', 'page:users'])
 }

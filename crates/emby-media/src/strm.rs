@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 
 use bytes::Bytes;
 use emby_core::error::{AppError, AppResult};
+use emby_dto::enums::MediaProtocol;
 use futures_util::{Stream, TryStreamExt};
 use reqwest::Client;
 use tokio::io::AsyncReadExt;
@@ -92,7 +93,7 @@ impl MediaSource {
     /// disagree about the same STRM entry.
     pub fn from_resolved_strm_target(target: impl Into<String>) -> Self {
         let target = target.into();
-        if is_remote_media_url(&target) || target.contains("://") {
+        if target.contains("://") {
             Self::Remote { url: target }
         } else {
             Self::Local {
@@ -110,7 +111,7 @@ pub fn resolve_strm_target(strm_path: &std::path::Path, content: &str) -> Option
         .lines()
         .map(str::trim)
         .find(|line| !line.is_empty())?;
-    if is_remote_media_url(target) || target.contains("://") {
+    if target.contains("://") {
         return Some(MediaSource::from_resolved_strm_target(target));
     }
     let path = if is_local_path(target) {
@@ -157,12 +158,23 @@ fn looks_like_windows_drive_path(target: &str) -> bool {
         && matches!(bytes[2], b'\\' | b'/')
 }
 
-fn is_remote_media_url(s: &str) -> bool {
-    let s = s.to_ascii_lowercase();
-    s.starts_with("http://")
-        || s.starts_with("https://")
-        || s.starts_with("rtmp://")
-        || s.starts_with("rtsp://")
+pub fn is_remote_media_url(s: &str) -> bool {
+    remote_media_protocol(s).is_some()
+}
+
+/// Protocols accepted for remote playback and probing. The catalog also
+/// describes legacy FTP/MMS sources which must not broaden this set.
+pub fn remote_media_protocol(input: &str) -> Option<MediaProtocol> {
+    let (scheme, _) = input.split_once("://")?;
+    if scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https") {
+        Some(MediaProtocol::Http)
+    } else if scheme.eq_ignore_ascii_case("rtmp") {
+        Some(MediaProtocol::Rtmp)
+    } else if scheme.eq_ignore_ascii_case("rtsp") {
+        Some(MediaProtocol::Rtsp)
+    } else {
+        None
+    }
 }
 
 /// Remove credentials and query values before a media URL reaches logs.

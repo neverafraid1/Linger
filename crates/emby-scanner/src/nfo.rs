@@ -65,8 +65,8 @@ pub fn field_locked(fields: &[String], field: &str) -> bool {
             "tag" => "tags",
             "country" => "productionlocations",
             "actor" | "director" | "credits" | "people" | "actors" => "cast",
-            "tmdbid" | "imdbid" | "tvdbid" | "bangumiid" | "tmdb" | "imdb" | "tvdb" | "bangumi"
-            | "bgmid" | "bgm" | "uniqueid" => "providerids",
+            "uniqueid" => "providerids",
+            tag if managed_tags().any(|provider| provider == tag) => "providerids",
             "set" => "collection",
             "episode" => "indexnumber",
             _ => name,
@@ -240,6 +240,54 @@ impl NfoParseState {
     }
 }
 
+pub(crate) struct ProviderTag {
+    pub key: &'static str,
+    pub tag: &'static str,
+    aliases: &'static [&'static str],
+    unique_ids: &'static [&'static str],
+}
+
+pub(crate) const PROVIDERS: &[ProviderTag] = &[
+    ProviderTag {
+        key: "Tmdb",
+        tag: "tmdbid",
+        aliases: &["tmdb"],
+        unique_ids: &["tmdb", "themoviedb"],
+    },
+    ProviderTag {
+        key: "Imdb",
+        tag: "imdbid",
+        aliases: &["imdb"],
+        unique_ids: &["imdb"],
+    },
+    ProviderTag {
+        key: "Tvdb",
+        tag: "tvdbid",
+        aliases: &["tvdb"],
+        unique_ids: &["tvdb", "thetvdb"],
+    },
+    ProviderTag {
+        key: "Bangumi",
+        tag: "bangumiid",
+        aliases: &["bangumi", "bgmid", "bgm"],
+        unique_ids: &["bangumi", "bgm", "bgm.tv"],
+    },
+];
+
+pub(crate) fn managed_tags() -> impl Iterator<Item = &'static str> {
+    PROVIDERS
+        .iter()
+        .flat_map(|p| std::iter::once(p.tag).chain(p.aliases.iter().copied()))
+}
+
+pub(crate) fn managed_provider(id: &str) -> Option<&'static ProviderTag> {
+    PROVIDERS.iter().find(|p| {
+        p.unique_ids
+            .iter()
+            .any(|name| id.eq_ignore_ascii_case(name))
+    })
+}
+
 impl NfoActor {
     fn apply_text(&mut self, tag: &str, text: String) {
         match tag {
@@ -247,11 +295,11 @@ impl NfoActor {
             "role" => self.role = Some(text),
             "order" => self.order = text.parse().ok(),
             "thumb" => self.thumb = Some(text),
-            "tmdbid" | "imdbid" | "tvdbid" | "bangumiid" => {
-                self.provider_ids
-                    .insert(provider_id_key(tag.trim_end_matches("id")), text);
+            _ => {
+                if let Some(p) = PROVIDERS.iter().find(|p| p.tag == tag) {
+                    self.provider_ids.insert(p.key.into(), text);
+                }
             }
-            _ => {}
         }
     }
 }
@@ -281,7 +329,8 @@ fn xml_attribute(event: &quick_xml::events::BytesStart<'_>, name: &[u8]) -> Opti
 }
 
 fn apply_nfo_text(meta: &mut NfoMetadata, state: &NfoParseState, text: String) {
-    match state.current_tag.as_str() {
+    let tag = state.current_tag.as_str();
+    match tag {
         "lockdata" => meta.lock_data = text == "1" || text.eq_ignore_ascii_case("true"),
         "lockedfields" => {
             for field in text
@@ -329,37 +378,30 @@ fn apply_nfo_text(meta: &mut NfoMetadata, state: &NfoParseState, text: String) {
             let provider = provider_id_key(state.unique_id_type.as_deref().unwrap_or("Unknown"));
             meta.provider_ids.insert(provider, text);
         }
-        "tmdbid" | "tmdb" => {
-            meta.provider_ids.insert("Tmdb".into(), text);
-        }
-        "imdbid" | "imdb" => {
-            meta.provider_ids.insert("Imdb".into(), text);
-        }
-        "tvdbid" | "tvdb" => {
-            meta.provider_ids.insert("Tvdb".into(), text);
-        }
-        "bangumiid" | "bangumi" | "bgmid" | "bgm" => {
-            meta.provider_ids.insert("Bangumi".into(), text);
-        }
         "doubanid" | "douban" => {
             meta.provider_ids.insert("Douban".into(), text);
         }
         "id" if meta.provider_ids.is_empty() => {
             meta.provider_ids.insert("Unknown".into(), text);
         }
-        _ => {}
+        _ => {
+            if let Some(p) = PROVIDERS
+                .iter()
+                .find(|p| p.tag == tag || p.aliases.contains(&tag))
+            {
+                meta.provider_ids.insert(p.key.into(), text);
+            }
+        }
     }
 }
 
 fn provider_id_key(provider: &str) -> String {
-    match provider.to_ascii_lowercase().as_str() {
-        "tmdb" | "themoviedb" => "Tmdb".into(),
-        "imdb" => "Imdb".into(),
-        "tvdb" | "thetvdb" => "Tvdb".into(),
-        "bangumi" | "bgm" | "bgm.tv" => "Bangumi".into(),
-        "douban" => "Douban".into(),
-        _ => provider.to_string(),
+    if provider.eq_ignore_ascii_case("douban") {
+        return "Douban".into();
     }
+    managed_provider(provider)
+        .map_or(provider, |p| p.key)
+        .to_owned()
 }
 
 fn parse_integer(value: &str) -> Option<i32> {

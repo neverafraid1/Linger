@@ -33,12 +33,18 @@ const COVER_JPEG_QUALITY: u8 = 90;
 
 #[derive(Debug, Error)]
 pub enum CoverRenderError {
-    #[error("Invalid cover render input: {0}")]
-    InvalidInput(String),
     #[error("Failed to allocate cover canvas ({width}x{height})")]
     CanvasAllocation { width: u32, height: u32 },
     #[error("Failed to encode rendered cover image: {0}")]
     ImageEncode(String),
+}
+
+pub fn artwork_requirements(template: CoverTemplate, ratio: CoverAspectRatio) -> (usize, bool) {
+    match template {
+        CoverTemplate::DiagonalCollage | CoverTemplate::GridCollage => (9, false),
+        CoverTemplate::LayeredFan => (5, false),
+        CoverTemplate::HeroBackdrop => (4, !ratio.is_portrait()),
+    }
 }
 
 /// Raw source artwork bytes supplied to the cover renderer.

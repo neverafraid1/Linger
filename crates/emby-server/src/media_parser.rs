@@ -175,13 +175,12 @@ pub(crate) fn parse_episode_name_for_path(
         }
         return parsed;
     }
-    ParsedEpisodeName::fallback_with_path(stem, media_path, library_paths)
+    ParsedEpisodeName::fallback_with_context(stem, path_context)
 }
 
 impl ParsedEpisodeName {
-    fn fallback_with_path(stem: &str, media_path: &Path, library_paths: &[PathBuf]) -> Self {
+    fn fallback_with_context(stem: &str, context: Option<EpisodePathContext>) -> Self {
         let coordinates = parse_episode_coordinates(stem);
-        let context = episode_path_context(media_path, library_paths);
         if let Some(context) = context {
             let (explicit_season, explicit_episode) = coordinates
                 .map(|(season, episode)| (Some(season), Some(episode)))
@@ -581,13 +580,6 @@ pub(crate) fn media_target_for_log(target: &str) -> String {
     } else {
         target.to_owned()
     }
-}
-
-pub(crate) fn is_strm_path(path: &str) -> bool {
-    std::path::Path::new(path)
-        .extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|e| e.eq_ignore_ascii_case("strm"))
 }
 
 /// Strip volatile query parameters and fragments (such as expiring 115 / Alist

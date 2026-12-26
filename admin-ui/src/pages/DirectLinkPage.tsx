@@ -49,7 +49,7 @@ function LibraryPicker({ ids, onChange }: { ids: string[]; onChange: (ids: strin
   return (
     <Field label="适用媒体库" hint="可多选，留空表示全部媒体库。">
       {error && (
-        <AlertBanner action={<RefreshButton onClick={load} disabled={loading} spinning={loading} />}>
+        <AlertBanner action={<RefreshButton onClick={() => void load()} disabled={loading} spinning={loading} />}>
           媒体库加载失败，已保留原有选择。
         </AlertBanner>
       )}
@@ -463,7 +463,7 @@ function DirectLinkSettings() {
           toast.error('解析地址已变更，刷新配置失败。请刷新解析记录后确认地址，草稿已保留。')
         }
       } else {
-        toast.error(reason instanceof Error ? reason.message : '保存直链配置失败')
+        toast.exception(reason, '保存直链配置失败')
       }
     } finally {
       setSaving(false)
@@ -480,7 +480,7 @@ function DirectLinkSettings() {
       if (refreshed) toast.success('缓存已清空')
       else toast.error('缓存已清空，但刷新条目数失败')
     } catch (reason) {
-      toast.error(reason instanceof Error ? reason.message : '清空缓存失败')
+      toast.exception(reason, '清空缓存失败')
     } finally {
       setClearing(false)
     }

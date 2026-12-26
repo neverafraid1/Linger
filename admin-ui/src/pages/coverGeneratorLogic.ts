@@ -1,12 +1,9 @@
 import type {
   CoverAspectRatioDto,
-  CoverBatchGenerateRequest,
   CoverBatchGenerateResponse,
-  CoverBatchItemResultDto,
   CoverColorModeDto,
   CoverFontInfoDto,
   CoverFontScaleDto,
-  CoverGenerateRequest,
   CoverGenerateResponse,
   CoverGeneratorConfigResponse,
   CoverImageFormatDto,
@@ -17,14 +14,10 @@ import type {
   CoverTargetKindDto,
   CoverTargetSummaryDto,
   CoverTemplateDto,
-  UpdateCoverGeneratorConfigRequest,
 } from '../api/generated'
 
 export type {
-  CoverBatchGenerateRequest,
   CoverBatchGenerateResponse,
-  CoverFontScaleDto,
-  CoverGenerateRequest,
   CoverGenerateResponse,
   CoverGeneratorConfigResponse,
   CoverTargetConfigDto,
@@ -40,19 +33,7 @@ export type CoverImageFormat = CoverImageFormatDto
 export type CoverTargetKind = CoverTargetKindDto
 export type CoverFontInfo = CoverFontInfoDto
 export type CoverPreviewPayload = CoverPreviewRequest
-export type CoverBatchGenerateResultItem = CoverBatchItemResultDto
 export type CoverTargetConfigPatch = CoverTargetConfigPatchDto
-export type CoverGeneratorConfigUpdateRequest = UpdateCoverGeneratorConfigRequest
-
-export interface CoverGeneratorApiAdapter {
-  getConfig: () => Promise<CoverGeneratorConfigResponse>
-  saveConfig: (patch: CoverGeneratorConfigUpdateRequest) => Promise<CoverGeneratorConfigResponse | void>
-  previewCover: (payload: CoverPreviewPayload, signal?: AbortSignal) => Promise<Blob>
-  generateCover: (payload: CoverGenerateRequest) => Promise<CoverGenerateResponse>
-  generateBatch: (request: CoverBatchGenerateRequest) => Promise<CoverBatchGenerateResponse>
-  uploadFont: (file: File) => Promise<CoverFontInfo>
-  deleteFont: (fontId: string) => Promise<void>
-}
 
 export interface CoverTemplateMeta {
   id: CoverTemplate
@@ -445,16 +426,28 @@ export function buildTargetConfigPatch(
   }
 }
 
-export function updateExcludedTargetKeys(
-  currentKeys: readonly string[],
-  targetKey: string,
-  excluded: boolean,
-): string[] {
-  const next = dedupeIds(currentKeys).filter(key => key !== targetKey)
-  if (excluded && targetKey.trim()) {
-    next.push(targetKey.trim())
+export function coverDefaults(config: CoverGeneratorConfigResponse) {
+  return {
+    DefaultTemplate: config.DefaultTemplate,
+    DefaultFont: config.DefaultFont,
+    DefaultEnglishFont: config.DefaultEnglishFont,
+    DefaultFontScale: config.DefaultFontScale ?? 'standard',
+    DefaultSelectionMode: config.DefaultSelectionMode,
+    DefaultColorMode: config.DefaultColorMode,
+    DefaultBgColor: config.DefaultBgColor || DEFAULT_COVER_BG_COLOR,
+    DefaultOutputFormat: config.DefaultOutputFormat,
+    RespectManualCovers: config.RespectManualCovers,
   }
-  return next
+}
+
+export type CoverTemplateConfig = ReturnType<typeof coverDefaults>
+
+export function coverDefaultsChanged(draft: CoverTemplateConfig, config: CoverGeneratorConfigResponse) {
+  const saved = coverDefaults(config)
+  const color = (value: string) => normalizeHexColor(value) ?? value
+  return (Object.keys(saved) as (keyof CoverTemplateConfig)[]).some(key =>
+    key === 'DefaultBgColor' ? color(draft[key]) !== color(saved[key]) : draft[key] !== saved[key],
+  )
 }
 
 export function countEligibleBatchTargets(

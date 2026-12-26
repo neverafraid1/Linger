@@ -145,37 +145,6 @@ pub async fn list_values_scoped(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub async fn find_visible_value(
-    pool: &PgPool,
-    kind: TaxonomyKind,
-    visible_library_ids: &[i64],
-    video_item_types: &[&str],
-    include_item_types: Option<&[String]>,
-    parent_id: Option<i64>,
-    recursive: bool,
-    requested_name: &str,
-    parental_rating_limit: Option<i32>,
-    policy_tags: Option<&[String]>,
-    policy_inclusive: bool,
-) -> AppResult<Option<(String, DateTime<Utc>)>> {
-    find_visible_value_scoped(
-        pool,
-        kind,
-        visible_library_ids,
-        video_item_types,
-        include_item_types,
-        parent_id,
-        recursive,
-        requested_name,
-        parental_rating_limit,
-        policy_tags,
-        policy_inclusive,
-        None,
-    )
-    .await
-}
-
-#[allow(clippy::too_many_arguments)]
 pub async fn find_visible_value_scoped(
     pool: &PgPool,
     kind: TaxonomyKind,
@@ -377,7 +346,96 @@ pub fn can_use_fast_person_taxonomy(
         && covers_all_video_item_types(video_item_types)
 }
 
-/// Indexed fast path for unfiltered, library-scoped `/Persons` pagination.
+/// Single-pass indexed fast path for unfiltered, library-scoped `/Persons`
+/// pagination that returns canonical [`crate::repo::people::PersonRow`] records
+/// directly without a second `people` query.
+///
+/// Streams `people` in `people_ascii_sort_name_idx` order (forward for `ASC`,
+/// backward for `DESC`), probes `person_credits_identity_library_idx` via an
+/// Index Only Scan, terminates as soon as `OFFSET + LIMIT` distinct names are
+/// produced, and resolves each page entry to its canonical lowest-`identity_key`
+/// visible `people` row via `people_name_ci_idx`.
+pub async fn list_person_rows_page_fast(
+    pool: &PgPool,
+    visible_library_ids: &[i64],
+    descending: bool,
+    start: i64,
+    limit: i64,
+) -> AppResult<Vec<crate::repo::people::PersonRow>> {
+    let start = start.max(0);
+    let limit = limit.max(0);
+    if visible_library_ids.is_empty() || limit == 0 {
+        return Ok(Vec::new());
+    }
+    let order_dir = if descending { "DESC" } else { "ASC" };
+    let person_cols = crate::repo::people::person_select_cols("person");
+    let inner_cols = crate::repo::people::person_select_cols("p3");
+    let sql = trusted_sql!(
+        r#"WITH page AS MATERIALIZED (
+               SELECT DISTINCT ON (
+                   translate(p.name, 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz') COLLATE "C"
+               )
+                   LOWER(p.name) AS lower_name,
+                   translate(p.name, 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz') COLLATE "C" AS sort_key,
+                   p.identity_key AS page_identity_key
+                 FROM people p
+                WHERE BTRIM(p.name) <> ''
+                  AND EXISTS (
+                      SELECT 1
+                        FROM person_credits pc
+                       WHERE pc.identity_key = p.identity_key
+                         AND pc.library_id = ANY($1)
+                  )
+                  AND (
+                      LOWER(p.name) COLLATE "C" = translate(p.name, 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz') COLLATE "C"
+                      OR NOT EXISTS (
+                          SELECT 1
+                            FROM people p2
+                           WHERE LOWER(p2.name) = LOWER(p.name)
+                             AND p2.identity_key <> p.identity_key
+                             AND (
+                                 LOWER(p2.name) COLLATE "C" = translate(p2.name, 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz') COLLATE "C"
+                                 OR p2.identity_key < p.identity_key
+                             )
+                             AND EXISTS (
+                                 SELECT 1
+                                   FROM person_credits pc2
+                                  WHERE pc2.identity_key = p2.identity_key
+                                    AND pc2.library_id = ANY($1)
+                             )
+                      )
+                  )
+                ORDER BY translate(p.name, 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz') COLLATE "C" {order_dir},
+                         p.identity_key {order_dir}
+                OFFSET $2 LIMIT $3
+           )
+           SELECT {person_cols}
+             FROM page
+             CROSS JOIN LATERAL (
+                 SELECT {inner_cols}
+                   FROM people p3
+                  WHERE LOWER(p3.name) = page.lower_name
+                    AND EXISTS (
+                        SELECT 1
+                          FROM person_credits pc3
+                         WHERE pc3.identity_key = p3.identity_key
+                           AND pc3.library_id = ANY($1)
+                    )
+                  ORDER BY p3.identity_key ASC
+                  LIMIT 1
+             ) AS person
+            ORDER BY page.sort_key {order_dir}, page.page_identity_key {order_dir}"#
+    );
+    let rows = sqlx::query_as::<_, crate::repo::people::PersonRow>(sql)
+        .bind(visible_library_ids)
+        .bind(start)
+        .bind(limit)
+        .fetch_all(pool)
+        .await?;
+    Ok(rows)
+}
+
+/// Indexed fast path for unfiltered, library-scoped `/Persons` name pagination.
 /// Streams `people` in `people_ascii_sort_name_idx` order (forward for `ASC`,
 /// backward for `DESC`), probes `person_credits_identity_library_idx` via an
 /// Index Only Scan, and deduplicates case-insensitively while terminating as
@@ -631,31 +689,6 @@ pub async fn list_person_page_scoped(
         query = query.bind(value);
     }
     Ok(query.bind(start).bind(limit).fetch_all(pool).await?)
-}
-
-#[allow(clippy::too_many_arguments)]
-pub async fn list_official_ratings(
-    pool: &PgPool,
-    visible_library_ids: &[i64],
-    include_item_types: Option<&[String]>,
-    parent_id: Option<i64>,
-    recursive: bool,
-    parental_rating_limit: Option<i32>,
-    policy_tags: Option<&[String]>,
-    policy_inclusive: bool,
-) -> AppResult<Vec<String>> {
-    list_official_ratings_scoped(
-        pool,
-        visible_library_ids,
-        include_item_types,
-        parent_id,
-        recursive,
-        parental_rating_limit,
-        policy_tags,
-        policy_inclusive,
-        None,
-    )
-    .await
 }
 
 #[allow(clippy::too_many_arguments)]

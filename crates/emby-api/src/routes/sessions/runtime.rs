@@ -114,12 +114,18 @@ pub(super) fn write_player_state_runtime(
     transition
 }
 
+#[derive(Default)]
+pub(super) struct PlaybackRuntimeUpdate {
+    pub(super) pause_transition: Option<PauseTransition>,
+    pub(super) capabilities_changed: bool,
+}
+
 pub(super) async fn update_playback_runtime_state(
     state: &ApiState,
     session_id: &str,
     report: &PlaybackProgressInfo,
     include_current_item_in_queue: bool,
-) -> AppResult<Option<PauseTransition>> {
+) -> AppResult<PlaybackRuntimeUpdate> {
     // Queue IDs are kept as received (clients already send public IDs and
     // `GET /Sessions/PlayQueue` resolves both public IDs and legacy UUIDs at
     // read time), keeping steady-state progress heartbeats completely DB-free.
@@ -132,10 +138,11 @@ pub(super) async fn update_playback_runtime_state(
         // PositionTicks is persisted by the dedicated batched progress writer.
         // Do not read and rewrite the complete capabilities JSON for a normal
         // time-update heartbeat that carries no other session state.
-        return Ok(None);
+        return Ok(PlaybackRuntimeUpdate::default());
     }
+    let queue_update = queue.is_some() || playlist_item_id.is_some();
     let mut transition = None;
-    update_session_runtime_state(state, session_id, |session_state| {
+    let changed = update_session_runtime_state(state, session_id, |session_state| {
         if let Some(queue) = queue {
             write_play_queue_runtime(session_state, queue);
         }
@@ -148,7 +155,10 @@ pub(super) async fn update_playback_runtime_state(
         transition = write_player_state_runtime(session_state, report);
     })
     .await?;
-    Ok(transition)
+    Ok(PlaybackRuntimeUpdate {
+        pause_transition: transition,
+        capabilities_changed: changed.unwrap_or(queue_update),
+    })
 }
 
 pub(super) fn normalize_control_command_ids(command: &mut Value) {
@@ -418,31 +428,31 @@ pub(super) async fn update_session_runtime_state<F>(
     state: &ApiState,
     session_id: &str,
     update: F,
-) -> AppResult<()>
+) -> AppResult<Option<bool>>
 where
     F: FnOnce(&mut Map<String, Value>),
 {
     let runtime_lock = state.session_runtime_lock(session_id);
     let _runtime_guard = runtime_lock.lock().await;
-    let mut capabilities = match state.cached_session_capabilities(session_id) {
-        Some(capabilities) => capabilities,
+    let (previous, loaded) = match state.cached_session_capabilities(session_id) {
+        Some(capabilities) => (capabilities, false),
         None => {
             let Some(row) = emby_db::repo::sessions::get_by_id(&state.db, session_id).await? else {
-                return Ok(());
+                return Ok(None);
             };
-            let capabilities = row.capabilities;
+            let capabilities = std::sync::Arc::new(row.capabilities);
             state.cache_session_capabilities(session_id, capabilities.clone());
-            capabilities
+            (capabilities, true)
         }
     };
-    let previous = capabilities.clone();
+    let mut capabilities = (*previous).clone();
     update(session_state_object_mut(&mut capabilities));
-    if capabilities == previous {
-        return Ok(());
+    if capabilities == *previous {
+        return Ok(Some(loaded));
     }
     emby_db::repo::sessions::update_capabilities(&state.db, session_id, &capabilities).await?;
-    state.cache_session_capabilities(session_id, capabilities);
-    Ok(())
+    state.cache_session_capabilities(session_id, capabilities.into());
+    Ok(Some(true))
 }
 
 pub(super) async fn update_session_capabilities_value(
@@ -458,17 +468,17 @@ pub(super) async fn update_session_capabilities_value(
             let Some(row) = emby_db::repo::sessions::get_by_id(&state.db, session_id).await? else {
                 return Ok(());
             };
-            row.capabilities
+            std::sync::Arc::new(row.capabilities)
         }
     };
     if let Some(runtime_state) = current_capabilities.get(SESSION_STATE_KEY).cloned() {
         ensure_json_object(&mut capabilities).insert(SESSION_STATE_KEY.into(), runtime_state);
     }
-    if capabilities == current_capabilities {
+    if capabilities == *current_capabilities {
         return Ok(());
     }
     emby_db::repo::sessions::update_capabilities(&state.db, session_id, &capabilities).await?;
-    state.cache_session_capabilities(session_id, capabilities);
+    state.cache_session_capabilities(session_id, capabilities.into());
     state.invalidate_active_sessions_snapshot();
     Ok(())
 }

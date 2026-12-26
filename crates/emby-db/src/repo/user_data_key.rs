@@ -331,12 +331,12 @@ struct LockedVersionEntity {
     index_number: Option<i32>,
 }
 
-async fn resolve_locked_version_entities(
+async fn lock_version_entity_ids(
     tx: &mut Transaction<'_, Postgres>,
     version_ids: &[i64],
-) -> AppResult<HashMap<i64, LockedVersionEntity>> {
+) -> AppResult<(Vec<(i64, i64)>, Vec<i64>)> {
     if version_ids.is_empty() {
-        return Ok(HashMap::new());
+        return Ok((Vec::new(), Vec::new()));
     }
 
     let mut unique_versions = version_ids.to_vec();
@@ -355,14 +355,21 @@ async fn resolve_locked_version_entities(
     .fetch_all(&mut **tx)
     .await?;
 
-    if version_entities.is_empty() {
-        return Ok(HashMap::new());
-    }
-
     let mut entity_ids: Vec<i64> = version_entities.iter().map(|(_, e)| *e).collect();
     entity_ids.sort_unstable();
     entity_ids.dedup();
 
+    Ok((version_entities, entity_ids))
+}
+
+async fn resolve_locked_version_entities(
+    tx: &mut Transaction<'_, Postgres>,
+    version_ids: &[i64],
+) -> AppResult<HashMap<i64, LockedVersionEntity>> {
+    let (version_entities, entity_ids) = lock_version_entity_ids(tx, version_ids).await?;
+    if entity_ids.is_empty() {
+        return Ok(HashMap::new());
+    }
     // Tier 2c: lock live entities in ascending ID order.
     let entity_rows: HashMap<i64, LockedVersionEntity> = sqlx::query_as::<_, LockedVersionEntity>(
         r#"SELECT id, user_data_key, type AS media_type, provider_ids,
@@ -402,10 +409,21 @@ pub async fn resolve_version_data_keys_locked(
     tx: &mut Transaction<'_, Postgres>,
     version_ids: &[i64],
 ) -> AppResult<HashMap<i64, String>> {
-    let locked = resolve_locked_version_entities(tx, version_ids).await?;
-    Ok(locked
+    let (versions, entity_ids) = lock_version_entity_ids(tx, version_ids).await?;
+    if entity_ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let keys: HashMap<_, _> = sqlx::query_as::<_, (i64, String)>(
+        "SELECT id, user_data_key FROM media_entities WHERE id = ANY($1) ORDER BY id FOR SHARE",
+    )
+    .bind(&entity_ids)
+    .fetch_all(&mut **tx)
+    .await?
+    .into_iter()
+    .collect();
+    Ok(versions
         .into_iter()
-        .map(|(version_id, info)| (version_id, info.user_data_key))
+        .filter_map(|(version, entity)| keys.get(&entity).map(|key| (version, key.clone())))
         .collect())
 }
 

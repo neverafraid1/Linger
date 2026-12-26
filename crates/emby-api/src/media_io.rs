@@ -18,8 +18,13 @@ pub use emby_app::temp_file::TempFileGuard;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
+use crate::routes::range::RangePlan;
+pub(crate) use emby_media::strm::is_remote_media_url as is_remote_media_target;
+use emby_media::strm::{StrmRelayHandler, redact_media_url};
+
 use axum::{
-    http::StatusCode,
+    body::Body,
+    http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Response},
 };
 
@@ -174,12 +179,86 @@ pub(crate) fn media_source_from_path_or_url(path: &str) -> emby_media::strm::Med
     }
 }
 
-pub(crate) fn is_remote_media_target(path: &str) -> bool {
-    let path = path.to_ascii_lowercase();
-    path.starts_with("http://")
-        || path.starts_with("https://")
-        || path.starts_with("rtmp://")
-        || path.starts_with("rtsp://")
+pub(crate) async fn serve_local_media(
+    path: &str,
+    file_size: u64,
+    content_type: &str,
+    headers: HeaderMap,
+    disposition: Option<String>,
+) -> Result<Response, (&'static str, std::io::Error)> {
+    use tokio::io::{AsyncReadExt, AsyncSeekExt};
+    use tokio_util::io::ReaderStream;
+
+    let plan = match RangePlan::from_headers(&headers, file_size) {
+        Ok(plan) => plan,
+        Err(error) => return Ok(error.into_response()),
+    };
+    let mut file = tokio::fs::File::open(path).await.map_err(|e| ("open", e))?;
+    if let Some(start) = plan.start {
+        file.seek(std::io::SeekFrom::Start(start))
+            .await
+            .map_err(|e| ("seek", e))?;
+    }
+    let body = Body::from_stream(ReaderStream::with_capacity(
+        file.take(plan.length),
+        MEDIA_STREAM_BUFFER_BYTES,
+    ));
+    let mut response = plan.response(content_type, body);
+    if let Some(value) = disposition {
+        response.headers_mut().insert(
+            header::CONTENT_DISPOSITION,
+            value.parse().map_err(|e| {
+                (
+                    "disposition",
+                    std::io::Error::new(ErrorKind::InvalidInput, e),
+                )
+            })?,
+        );
+    }
+    Ok(response)
+}
+
+pub(crate) async fn relay_remote_media(
+    relay: &StrmRelayHandler,
+    url: &str,
+    fallback_content_type: &str,
+    headers: HeaderMap,
+    disposition: Option<String>,
+) -> Response {
+    let range_header = headers.get(header::RANGE).and_then(|v| v.to_str().ok());
+    match relay.relay(url, range_header).await {
+        Ok(remote) => {
+            let status = StatusCode::from_u16(remote.status).unwrap_or(StatusCode::OK);
+            let content_type = if remote.content_type.trim().is_empty() {
+                fallback_content_type.to_string()
+            } else {
+                remote.content_type
+            };
+            let mut builder = Response::builder()
+                .status(status)
+                .header(header::CONTENT_TYPE, content_type)
+                .header(header::ACCEPT_RANGES, "bytes");
+            if let Some(value) = disposition {
+                builder = builder.header(header::CONTENT_DISPOSITION, value);
+            }
+            if let Some(len) = remote.content_length {
+                builder = builder.header(header::CONTENT_LENGTH, len.to_string());
+            }
+            if let Some(range) = remote.content_range {
+                builder = builder.header(header::CONTENT_RANGE, range);
+            }
+            builder
+                .body(Body::from_stream(remote.stream))
+                .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+        }
+        Err(err) => {
+            tracing::warn!(
+                "Remote STRM direct relay failed for {}: {err}",
+                redact_media_url(url)
+            );
+            (StatusCode::BAD_GATEWAY, "Remote STRM source unavailable").into_response()
+        }
+    }
 }
 
 #[cfg(test)]

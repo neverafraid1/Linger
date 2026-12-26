@@ -7,9 +7,9 @@ use tiny_skia::{GradientStop, Pixmap, PixmapPaint, Transform};
 
 use super::draw::{
     CardPlacement, TextAlign, TextStyle, build_card_shadow, build_rounded_card,
-    draw_blurred_cover_backdrop, draw_text_block, draw_transformed_card, fill_cinematic_backdrop,
+    draw_blurred_cover_backdrop, draw_transformed_card, fill_cinematic_backdrop,
     fill_gradient_rounded_rect, fill_linear_gradient, fill_poster_aura_backdrop_refs,
-    fill_radial_gradient, fill_rounded_rect, measure_text_block, resize_cover_pixmap, rgba,
+    fill_radial_gradient, fill_rounded_rect, prepare_text_block, resize_cover_pixmap, rgba,
     stroke_rounded_rect_gradient,
 };
 use super::fonts::LoadedCoverFonts;
@@ -1367,8 +1367,11 @@ fn draw_left_centered_typography(
         TextAlign::Left,
     );
 
-    let title_m = measure_text_block(ctx.title, &ctx.fonts.title_chain, &title_style);
-    let subtitle_m = measure_text_block(ctx.subtitle, &ctx.fonts.subtitle_chain, &subtitle_style);
+    let title_block = prepare_text_block(ctx.title, &ctx.fonts.title_chain, &title_style);
+    let title_m = title_block.metrics;
+    let subtitle_block =
+        prepare_text_block(ctx.subtitle, &ctx.fonts.subtitle_chain, &subtitle_style);
+    let subtitle_m = subtitle_block.metrics;
 
     let accent_h = 8.0_f32;
     let gap_title_accent = if title_m.line_count > 0 { 28.0 } else { 0.0 };
@@ -1377,14 +1380,7 @@ fn draw_left_centered_typography(
     let mut cursor_y = (spec.center_y - total_h * 0.5).max(72.0);
 
     if title_m.line_count > 0 {
-        draw_text_block(
-            canvas,
-            ctx.title,
-            &ctx.fonts.title_chain,
-            spec.left_x,
-            cursor_y,
-            &title_style,
-        );
+        title_block.draw(canvas, spec.left_x, cursor_y);
         cursor_y += title_m.height + gap_title_accent;
     }
 
@@ -1400,14 +1396,7 @@ fn draw_left_centered_typography(
     cursor_y += accent_h + gap_accent_sub;
 
     if subtitle_m.line_count > 0 {
-        draw_text_block(
-            canvas,
-            ctx.subtitle,
-            &ctx.fonts.subtitle_chain,
-            spec.left_x,
-            cursor_y,
-            &subtitle_style,
-        );
+        subtitle_block.draw(canvas, spec.left_x, cursor_y);
     }
 }
 
@@ -1442,8 +1431,11 @@ fn draw_bottom_typography(
         TextAlign::Left,
     );
 
-    let title_m = measure_text_block(ctx.title, &ctx.fonts.title_chain, &title_style);
-    let subtitle_m = measure_text_block(ctx.subtitle, &ctx.fonts.subtitle_chain, &subtitle_style);
+    let title_block = prepare_text_block(ctx.title, &ctx.fonts.title_chain, &title_style);
+    let title_m = title_block.metrics;
+    let subtitle_block =
+        prepare_text_block(ctx.subtitle, &ctx.fonts.subtitle_chain, &subtitle_style);
+    let subtitle_m = subtitle_block.metrics;
     let accent_h = 8.0_f32;
     let gap_1 = 24.0_f32;
     let gap_2 = if subtitle_m.line_count > 0 { 22.0 } else { 0.0 };
@@ -1462,26 +1454,12 @@ fn draw_bottom_typography(
         );
         cursor_y += accent_h + gap_1;
         if title_m.line_count > 0 {
-            draw_text_block(
-                canvas,
-                ctx.title,
-                &ctx.fonts.title_chain,
-                spec.left_x,
-                cursor_y,
-                &title_style,
-            );
+            title_block.draw(canvas, spec.left_x, cursor_y);
             cursor_y += title_m.height + gap_2;
         }
     } else {
         if title_m.line_count > 0 {
-            draw_text_block(
-                canvas,
-                ctx.title,
-                &ctx.fonts.title_chain,
-                spec.left_x,
-                cursor_y,
-                &title_style,
-            );
+            title_block.draw(canvas, spec.left_x, cursor_y);
             cursor_y += title_m.height + gap_1;
         }
         draw_accent_ornament(
@@ -1497,14 +1475,7 @@ fn draw_bottom_typography(
     }
 
     if subtitle_m.line_count > 0 {
-        draw_text_block(
-            canvas,
-            ctx.subtitle,
-            &ctx.fonts.subtitle_chain,
-            spec.left_x,
-            cursor_y,
-            &subtitle_style,
-        );
+        subtitle_block.draw(canvas, spec.left_x, cursor_y);
     }
 }
 
@@ -1538,8 +1509,11 @@ fn draw_centered_bottom_typography(
         TextAlign::Center,
     );
 
-    let title_m = measure_text_block(ctx.title, &ctx.fonts.title_chain, &title_style);
-    let subtitle_m = measure_text_block(ctx.subtitle, &ctx.fonts.subtitle_chain, &subtitle_style);
+    let title_block = prepare_text_block(ctx.title, &ctx.fonts.title_chain, &title_style);
+    let title_m = title_block.metrics;
+    let subtitle_block =
+        prepare_text_block(ctx.subtitle, &ctx.fonts.subtitle_chain, &subtitle_style);
+    let subtitle_m = subtitle_block.metrics;
     let accent_h = 7.0_f32;
     let gap_1 = 24.0_f32;
     let gap_2 = if subtitle_m.line_count > 0 { 22.0 } else { 0.0 };
@@ -1558,26 +1532,12 @@ fn draw_centered_bottom_typography(
     cursor_y += accent_h + gap_1;
 
     if title_m.line_count > 0 {
-        draw_text_block(
-            canvas,
-            ctx.title,
-            &ctx.fonts.title_chain,
-            spec.center_x,
-            cursor_y,
-            &title_style,
-        );
+        title_block.draw(canvas, spec.center_x, cursor_y);
         cursor_y += title_m.height + gap_2;
     }
 
     if subtitle_m.line_count > 0 {
-        draw_text_block(
-            canvas,
-            ctx.subtitle,
-            &ctx.fonts.subtitle_chain,
-            spec.center_x,
-            cursor_y,
-            &subtitle_style,
-        );
+        subtitle_block.draw(canvas, spec.center_x, cursor_y);
     }
 }
 

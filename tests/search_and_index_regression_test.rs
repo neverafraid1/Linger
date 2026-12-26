@@ -1477,7 +1477,7 @@ async fn test_pg18_core_home_and_credits_explain_plans() {
             $call.await.unwrap();
             let statements: Vec<String> = sqlx::query_scalar(
                 "SELECT statement FROM pg_prepared_statements
-                 WHERE statement LIKE '%media_entities%'
+                 WHERE (statement LIKE '%media_entities%' OR statement LIKE '%person_credits%')
                    AND statement NOT LIKE '%pg_prepared_statements%'",
             )
             .fetch_all(&capture)
@@ -1635,10 +1635,26 @@ async fn test_pg18_core_home_and_credits_explain_plans() {
     assert_eq!(person.get::<i64, _>("total"), 1);
     assert_eq!(person.get::<String, _>("taxonomy_name"), "Actor 1024");
     let names = vec![actor.to_string()];
+    let lower_names = vec![actor.to_lowercase()];
     check_page!(
-        "/Persons visible records",
+        "/Persons visible records (unrestricted fast LATERAL)",
         people::get_by_names_in_libraries(&capture, &names, &visible, VisibilityPolicy::default()),
-        [&names, &visible, None::<i32>, None::<Vec<String>>, false],
+        [&lower_names, &visible],
+        1,
+        credit_index,
+    );
+    check_page!(
+        "/Persons visible records (policy-filtered LATERAL)",
+        people::get_by_names_in_libraries(
+            &capture,
+            &names,
+            &visible,
+            VisibilityPolicy {
+                parental_rating_limit: Some(100),
+                ..VisibilityPolicy::default()
+            },
+        ),
+        [&lower_names, &visible, Some(100_i32), None::<Vec<String>>, false],
         1,
         credit_index,
     );

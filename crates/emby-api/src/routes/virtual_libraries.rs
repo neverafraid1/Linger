@@ -1,8 +1,12 @@
 //! Admin CRUD, preview, templates, and shared query evaluation for dynamic
 //! virtual smart libraries (`/Linlang/VirtualLibraries/*`).
 
+use emby_app::smart_collections::{
+    TICKS_PER_MINUTE, apply_virtual_library_config_to_item_query,
+    evaluate_smart_collection_matched_ids, lock_smart_collection_sync,
+    parse_smart_collection_config, sync_smart_collection_members_locked,
+};
 use std::collections::{HashMap, HashSet};
-use std::sync::OnceLock;
 
 use axum::{
     Json, Router,
@@ -12,53 +16,37 @@ use axum::{
     routing::{get, post, put},
 };
 use emby_core::{
-    concurrency::KeyedAsyncLocks,
     error::{AppError, AppResult},
     state::MediaResourceKind,
     virtual_library::{
-        VirtualHdrFilter, VirtualLibraryConfig, VirtualLibraryMode, VirtualRandomPickEvery,
-        VirtualResolutionFilter, VirtualWatchedFilter, builtin_templates,
+        VirtualLibraryConfig, VirtualLibraryMode, VirtualWatchedFilter, builtin_templates,
+        normalize_external_id_token,
     },
 };
 use emby_db::{
     models::{LibraryRow, SmartCollectionRow},
-    repo::items::{ItemQuery, VirtualLibraryQuery},
+    repo::items::ItemQuery,
 };
 use emby_dto::admin::{
-    SmartCollectionSyncResponse, UpsertVirtualLibraryRequest, VirtualHdrFilterDto,
-    VirtualLibraryConfigDto, VirtualLibraryDto, VirtualLibraryListResponse, VirtualLibraryModeDto,
-    VirtualLibraryPreviewItem, VirtualLibraryPreviewRequest, VirtualLibraryPreviewResponse,
-    VirtualLibraryTemplateDto, VirtualLibraryTemplatesResponse, VirtualOutputModeDto,
-    VirtualRandomPickEveryDto, VirtualResolutionFilterDto, VirtualWatchedFilterDto,
+    SmartCollectionSyncResponse, UpsertVirtualLibraryRequest, VirtualLibraryConfigDto,
+    VirtualLibraryDto, VirtualLibraryListResponse, VirtualLibraryPreviewItem,
+    VirtualLibraryPreviewRequest, VirtualLibraryPreviewResponse, VirtualLibraryTemplateDto,
+    VirtualLibraryTemplatesResponse, VirtualOutputModeDto,
 };
 use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::middleware::auth::AuthenticatedUser;
-use crate::resource_ids::{parse_media_id, parse_optional_parent_id};
+use crate::resource_ids::parse_media_id;
 use crate::routes::access::{UserAccessContext, require_admin};
 use crate::routes::images::library_primary_image_tags;
 use crate::routes::library::emby_date;
 use crate::state::ApiState;
 
-const TICKS_PER_MINUTE: i64 = 600_000_000;
-const UHD_4K_MIN_WIDTH: i32 = 3800;
-const HD_MIN_WIDTH: i32 = 1280;
 const DEFAULT_PREVIEW_LIMIT: i64 = 24;
 const MAX_PREVIEW_LIMIT: i64 = 100;
-const DEFAULT_SMART_COLLECTION_MAX_ITEMS: i64 = 200;
-const MAX_SMART_COLLECTION_MAX_ITEMS: i64 = 500;
+const MAX_EXTERNAL_IDS_INPUT: usize = 250;
 const SMART_COLLECTION_GLOBAL_RULE_ERROR: &str = "智能合集（BoxSet）为全局共享合集，不支持绑定单用户观看状态或猜你喜欢模式；请改用「虚拟媒体库」或将观看状态设为「不限」";
-
-static SMART_COLLECTION_SYNC_LOCKS: OnceLock<KeyedAsyncLocks<i64>> = OnceLock::new();
-
-async fn lock_smart_collection_sync(collection_id: i64) -> tokio::sync::OwnedMutexGuard<()> {
-    SMART_COLLECTION_SYNC_LOCKS
-        .get_or_init(KeyedAsyncLocks::default)
-        .lock_for(collection_id)
-        .lock_owned()
-        .await
-}
 
 pub fn router() -> Router<ApiState> {
     Router::new()
@@ -86,11 +74,7 @@ pub fn router() -> Router<ApiState> {
 
 pub(crate) fn config_to_dto(config: &VirtualLibraryConfig) -> VirtualLibraryConfigDto {
     VirtualLibraryConfigDto {
-        mode: match config.mode {
-            VirtualLibraryMode::Rules => VirtualLibraryModeDto::Rules,
-            VirtualLibraryMode::TasteRecommend => VirtualLibraryModeDto::TasteRecommend,
-            VirtualLibraryMode::ExternalList => VirtualLibraryModeDto::ExternalList,
-        },
+        mode: config.mode,
         source_library_ids: config
             .source_library_ids
             .iter()
@@ -109,32 +93,15 @@ pub(crate) fn config_to_dto(config: &VirtualLibraryConfig) -> VirtualLibraryConf
         production_locations: config.production_locations.clone(),
         studios: config.studios.clone(),
         people: config.people.clone(),
-        resolution: match config.resolution {
-            VirtualResolutionFilter::Any => VirtualResolutionFilterDto::Any,
-            VirtualResolutionFilter::Uhd4k => VirtualResolutionFilterDto::Uhd4k,
-            VirtualResolutionFilter::Hd => VirtualResolutionFilterDto::Hd,
-        },
-        hdr_mode: match config.hdr_mode {
-            VirtualHdrFilter::Any => VirtualHdrFilterDto::Any,
-            VirtualHdrFilter::Hdr => VirtualHdrFilterDto::Hdr,
-            VirtualHdrFilter::DolbyVision => VirtualHdrFilterDto::DolbyVision,
-            VirtualHdrFilter::Hdr10 => VirtualHdrFilterDto::Hdr10,
-        },
+        external_ids: config.external_ids.clone(),
+        resolution: config.resolution,
+        hdr_mode: config.hdr_mode,
         added_within_days: config.added_within_days,
-        watched_filter: match config.watched_filter {
-            VirtualWatchedFilter::Any => VirtualWatchedFilterDto::Any,
-            VirtualWatchedFilter::Unplayed => VirtualWatchedFilterDto::Unplayed,
-            VirtualWatchedFilter::Played => VirtualWatchedFilterDto::Played,
-            VirtualWatchedFilter::Favorite => VirtualWatchedFilterDto::Favorite,
-        },
+        watched_filter: config.watched_filter,
         taste_seed_days: config.taste_seed_days,
         default_sort_by: config.default_sort_by.clone(),
         default_sort_order: config.default_sort_order.clone(),
-        random_pick_every: match config.random_pick_every {
-            VirtualRandomPickEvery::None => VirtualRandomPickEveryDto::None,
-            VirtualRandomPickEvery::Day => VirtualRandomPickEveryDto::Day,
-            VirtualRandomPickEvery::Week => VirtualRandomPickEveryDto::Week,
-        },
+        random_pick_every: config.random_pick_every,
         max_items: config.max_items,
         pinned_item_ids: config
             .pinned_item_ids
@@ -161,9 +128,32 @@ pub(crate) fn parse_positive_ids(values: &[String], field_name: &str) -> Result<
     Ok(ids)
 }
 
+fn validate_external_id_inputs(values: &[String]) -> Result<(), String> {
+    let mut seen = HashSet::new();
+    for raw in values {
+        for piece in raw.split([',', ';', '\n', '\r', '\t', ' ']) {
+            let trimmed = piece.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let Some(canonical) = normalize_external_id_token(trimmed) else {
+                return Err(format!(
+                    "无效的外部 ID '{trimmed}'：请使用 IMDb ID（如 tt0029583）或 TMDB ID（如 tmdb:441705 / 纯数字）"
+                ));
+            };
+            seen.insert(canonical);
+        }
+    }
+    if seen.len() > MAX_EXTERNAL_IDS_INPUT {
+        return Err("指定外部 ID 数量不能超过 250 个".into());
+    }
+    Ok(())
+}
+
 pub(crate) fn dto_to_config(dto: &VirtualLibraryConfigDto) -> Result<VirtualLibraryConfig, String> {
     let source_library_ids = parse_positive_ids(&dto.source_library_ids, "SourceLibraryIds")?;
     let pinned_item_ids = parse_positive_ids(&dto.pinned_item_ids, "PinnedItemIds")?;
+    validate_external_id_inputs(&dto.external_ids)?;
     let external_list_id = dto
         .external_list_id
         .as_deref()
@@ -176,11 +166,7 @@ pub(crate) fn dto_to_config(dto: &VirtualLibraryConfigDto) -> Result<VirtualLibr
         })
         .transpose()?;
     Ok(VirtualLibraryConfig {
-        mode: match dto.mode {
-            VirtualLibraryModeDto::Rules => VirtualLibraryMode::Rules,
-            VirtualLibraryModeDto::TasteRecommend => VirtualLibraryMode::TasteRecommend,
-            VirtualLibraryModeDto::ExternalList => VirtualLibraryMode::ExternalList,
-        },
+        mode: dto.mode,
         source_library_ids,
         genres: dto.genres.clone(),
         exclude_genres: dto.exclude_genres.clone(),
@@ -195,32 +181,15 @@ pub(crate) fn dto_to_config(dto: &VirtualLibraryConfigDto) -> Result<VirtualLibr
         production_locations: dto.production_locations.clone(),
         studios: dto.studios.clone(),
         people: dto.people.clone(),
-        resolution: match dto.resolution {
-            VirtualResolutionFilterDto::Any => VirtualResolutionFilter::Any,
-            VirtualResolutionFilterDto::Uhd4k => VirtualResolutionFilter::Uhd4k,
-            VirtualResolutionFilterDto::Hd => VirtualResolutionFilter::Hd,
-        },
-        hdr_mode: match dto.hdr_mode {
-            VirtualHdrFilterDto::Any => VirtualHdrFilter::Any,
-            VirtualHdrFilterDto::Hdr => VirtualHdrFilter::Hdr,
-            VirtualHdrFilterDto::DolbyVision => VirtualHdrFilter::DolbyVision,
-            VirtualHdrFilterDto::Hdr10 => VirtualHdrFilter::Hdr10,
-        },
+        external_ids: dto.external_ids.clone(),
+        resolution: dto.resolution,
+        hdr_mode: dto.hdr_mode,
         added_within_days: dto.added_within_days,
-        watched_filter: match dto.watched_filter {
-            VirtualWatchedFilterDto::Any => VirtualWatchedFilter::Any,
-            VirtualWatchedFilterDto::Unplayed => VirtualWatchedFilter::Unplayed,
-            VirtualWatchedFilterDto::Played => VirtualWatchedFilter::Played,
-            VirtualWatchedFilterDto::Favorite => VirtualWatchedFilter::Favorite,
-        },
+        watched_filter: dto.watched_filter,
         taste_seed_days: dto.taste_seed_days,
         default_sort_by: dto.default_sort_by.clone(),
         default_sort_order: dto.default_sort_order.clone(),
-        random_pick_every: match dto.random_pick_every {
-            VirtualRandomPickEveryDto::None => VirtualRandomPickEvery::None,
-            VirtualRandomPickEveryDto::Day => VirtualRandomPickEvery::Day,
-            VirtualRandomPickEveryDto::Week => VirtualRandomPickEvery::Week,
-        },
+        random_pick_every: dto.random_pick_every,
         max_items: dto.max_items,
         pinned_item_ids,
         external_list_id,
@@ -242,17 +211,12 @@ fn build_virtual_library_dto(
         collection_type: lib.r#type.clone(),
         output_mode: VirtualOutputModeDto::VirtualLibrary,
         primary_image_tag,
+        overview: None,
         created_at: emby_date(lib.created_at),
         matched_count: None,
         last_synced_at: None,
         config: config_to_dto(&config),
     })
-}
-
-fn parse_smart_collection_config(raw: &Value) -> VirtualLibraryConfig {
-    serde_json::from_value::<VirtualLibraryConfig>(raw.clone())
-        .unwrap_or_default()
-        .normalized()
 }
 
 fn build_smart_collection_dto(
@@ -266,11 +230,40 @@ fn build_smart_collection_dto(
         collection_type: row.collection_type.clone(),
         output_mode: VirtualOutputModeDto::Collection,
         primary_image_tag,
+        overview: row.overview.clone(),
         created_at: emby_date(row.created_at),
         matched_count: Some(row.matched_count),
         last_synced_at: row.last_synced_at.map(emby_date),
         config: config_to_dto(&config),
     }
+}
+
+pub(crate) fn resolve_overview_update(raw: Option<&str>) -> (Option<&str>, bool) {
+    match raw {
+        Some(ov) => {
+            let trimmed = ov.trim();
+            if trimmed.is_empty() {
+                (None, true)
+            } else {
+                (Some(trimmed), true)
+            }
+        }
+        None => (None, false),
+    }
+}
+
+pub(crate) fn parse_optional_adopt_collection_id(raw: Option<&str>) -> AppResult<Option<i64>> {
+    let Some(trimmed) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    let id = trimmed
+        .parse::<i64>()
+        .ok()
+        .filter(|&id| id > 0)
+        .ok_or_else(|| {
+            AppError::ValidationError(format!("无效的合集 ID '{trimmed}'：必须为正整数"))
+        })?;
+    Ok(Some(id))
 }
 
 async fn collection_primary_image_tags(
@@ -380,122 +373,6 @@ async fn load_existing_rule_target(
     )))
 }
 
-fn physical_library_matches_collection_type(lib_type: &str, collection_type: &str) -> bool {
-    let normalized_lib = lib_type.trim().to_ascii_lowercase();
-    if matches!(normalized_lib.as_str(), "music" | "playlists" | "boxsets") {
-        return false;
-    }
-    match collection_type.trim().to_ascii_lowercase().as_str() {
-        "movies" => normalized_lib != "tvshows",
-        "tvshows" => normalized_lib != "movies",
-        _ => true,
-    }
-}
-
-async fn resolve_smart_collection_physical_library_ids(
-    state: &emby_core::state::AppState,
-    collection_type: &str,
-    config: &VirtualLibraryConfig,
-) -> AppResult<Vec<i64>> {
-    let all_libs = emby_db::repo::libraries::get_all(&state.db).await?;
-    let mut effective: Vec<i64> = if config.source_library_ids.is_empty() {
-        all_libs
-            .into_iter()
-            .filter(|lib| {
-                !lib.is_virtual()
-                    && physical_library_matches_collection_type(&lib.r#type, collection_type)
-            })
-            .map(|lib| lib.id)
-            .collect()
-    } else {
-        let physical_set: HashSet<i64> = all_libs
-            .into_iter()
-            .filter(|lib| !lib.is_virtual())
-            .map(|lib| lib.id)
-            .collect();
-        config
-            .source_library_ids
-            .iter()
-            .copied()
-            .filter(|id| physical_set.contains(id))
-            .collect()
-    };
-    effective.sort_unstable();
-    effective.dedup();
-    Ok(effective)
-}
-
-async fn sync_smart_collection_members_locked(
-    state: &emby_core::state::AppState,
-    collection_id: i64,
-    collection_type: &str,
-    config: &VirtualLibraryConfig,
-    _guard: &tokio::sync::OwnedMutexGuard<()>,
-) -> AppResult<i32> {
-    let effective_source_ids =
-        resolve_smart_collection_physical_library_ids(state, collection_type, config).await?;
-    let ordered_version_ids: Vec<i64> = if effective_source_ids.is_empty() {
-        Vec::new()
-    } else {
-        let effective_max_items = config
-            .max_items
-            .unwrap_or(DEFAULT_SMART_COLLECTION_MAX_ITEMS)
-            .clamp(1, MAX_SMART_COLLECTION_MAX_ITEMS);
-        let mut eval_config = config.clone();
-        eval_config.mode = VirtualLibraryMode::Rules;
-        eval_config.watched_filter = VirtualWatchedFilter::Any;
-        eval_config.source_library_ids = effective_source_ids.clone();
-        eval_config.max_items = Some(effective_max_items);
-
-        let unrestricted_access = UserAccessContext {
-            is_admin: true,
-            can_download: true,
-            visible_library_ids: effective_source_ids,
-            parental_rating_limit: None,
-            tag_visibility_policy: None,
-        };
-        let mut query = ItemQuery {
-            user_id: None,
-            start_index: 0,
-            limit: Some(effective_max_items),
-            collapse_media_versions: true,
-            skip_total_count: true,
-            ..Default::default()
-        };
-        apply_virtual_library_config_to_item_query(
-            state,
-            collection_id,
-            collection_type,
-            &eval_config,
-            &unrestricted_access,
-            None,
-            &mut query,
-            false,
-            false,
-        )
-        .await?;
-        let result = emby_db::repo::items::query_items(&state.db, &query).await?;
-        result.items.into_iter().map(|row| row.id).collect()
-    };
-
-    let synced = emby_db::repo::collections::replace_items_ordered(
-        &state.db,
-        collection_id,
-        &ordered_version_ids,
-    )
-    .await?;
-    let matched_count = i32::try_from(synced).unwrap_or(i32::MAX);
-    emby_db::repo::smart_collections::update_sync_stats(
-        &state.db,
-        collection_id,
-        matched_count,
-        chrono::Utc::now(),
-    )
-    .await?;
-    state.invalidate_media_read_cache().await;
-    Ok(matched_count)
-}
-
 async fn create_virtual_library_target(
     state: &ApiState,
     name: &str,
@@ -521,22 +398,95 @@ async fn create_virtual_library_target(
     })
 }
 
+async fn reload_created_smart_collection_dto(
+    state: &ApiState,
+    collection_id: i64,
+) -> AppResult<VirtualLibraryDto> {
+    let created = emby_db::repo::smart_collections::get_by_collection_id(&state.db, collection_id)
+        .await?
+        .ok_or_else(|| {
+            AppError::InternalError("Created smart collection could not be reloaded".into())
+        })?;
+    let primary_tag = collection_primary_image_tags(state, &[collection_id])
+        .await?
+        .remove(&collection_id);
+    Ok(build_smart_collection_dto(&created, primary_tag))
+}
+
+async fn adopt_existing_smart_collection_target(
+    state: &ApiState,
+    adopt_id: i64,
+    name: &str,
+    collection_type: &str,
+    config: &VirtualLibraryConfig,
+    config_json: &Value,
+    overview: Option<&str>,
+) -> AppResult<VirtualLibraryDto> {
+    let _sync_guard = lock_smart_collection_sync(adopt_id).await;
+    let ordered_version_ids =
+        evaluate_smart_collection_matched_ids(&state.inner, adopt_id, collection_type, config)
+            .await?;
+    let (overview_val, update_overview) = resolve_overview_update(overview);
+    emby_db::repo::smart_collections::create_adopted_atomic(
+        &state.db,
+        adopt_id,
+        name,
+        overview_val,
+        update_overview,
+        collection_type,
+        config_json,
+        &ordered_version_ids,
+    )
+    .await?;
+    state.cache_media_resource_kind(adopt_id, MediaResourceKind::Collection);
+    state.invalidate_media_read_cache().await;
+
+    reload_created_smart_collection_dto(state, adopt_id).await
+}
+
 async fn create_smart_collection_target(
     state: &ApiState,
     name: &str,
     collection_type: &str,
     config: &VirtualLibraryConfig,
+    overview: Option<&str>,
+    adopt_collection_id: Option<i64>,
 ) -> AppResult<VirtualLibraryDto> {
     let config_json = serde_json::to_value(config).map_err(|error| {
         AppError::InternalError(format!(
             "Failed to serialize smart collection config: {error}"
         ))
     })?;
+    if let Some(adopt_id) = adopt_collection_id {
+        return adopt_existing_smart_collection_target(
+            state,
+            adopt_id,
+            name,
+            collection_type,
+            config,
+            &config_json,
+            overview,
+        )
+        .await;
+    }
+
     let collection_id = emby_db::repo::collections::insert(&state.db, name, None, true).await?;
     state.cache_media_resource_kind(collection_id, MediaResourceKind::Collection);
     let sync_guard = lock_smart_collection_sync(collection_id).await;
 
     let init_result: AppResult<()> = async {
+        if let Some(ov) = overview.map(str::trim).filter(|s| !s.is_empty()) {
+            emby_db::repo::collections::update_manual_metadata(
+                &state.db,
+                collection_id,
+                None,
+                Some(ov),
+                true,
+                None,
+                None,
+            )
+            .await?;
+        }
         emby_db::repo::smart_collections::upsert(
             &state.db,
             collection_id,
@@ -565,15 +515,7 @@ async fn create_smart_collection_target(
         return Err(error);
     }
 
-    let created = emby_db::repo::smart_collections::get_by_collection_id(&state.db, collection_id)
-        .await?
-        .ok_or_else(|| {
-            AppError::InternalError("Created smart collection could not be reloaded".into())
-        })?;
-    let primary_tag = collection_primary_image_tags(state, &[collection_id])
-        .await?
-        .remove(&collection_id);
-    Ok(build_smart_collection_dto(&created, primary_tag))
+    reload_created_smart_collection_dto(state, collection_id).await
 }
 
 async fn delete_virtual_library_target(state: &ApiState, library_id: i64) -> AppResult<()> {
@@ -645,6 +587,7 @@ async fn update_smart_collection_in_place(
     name: &str,
     collection_type: &str,
     config: &VirtualLibraryConfig,
+    overview: Option<&str>,
 ) -> AppResult<VirtualLibraryDto> {
     let sync_guard = lock_smart_collection_sync(collection_id).await;
     let existing = emby_db::repo::smart_collections::get_by_collection_id(&state.db, collection_id)
@@ -655,12 +598,13 @@ async fn update_smart_collection_in_place(
             "Failed to serialize smart collection config: {error}"
         ))
     })?;
+    let (overview_val, update_overview) = resolve_overview_update(overview);
     emby_db::repo::collections::update_manual_metadata(
         &state.db,
         collection_id,
         Some(name),
-        None,
-        false,
+        overview_val,
+        update_overview,
         None,
         Some(true),
     )
@@ -690,43 +634,6 @@ async fn update_smart_collection_in_place(
         .await?
         .remove(&collection_id);
     Ok(build_smart_collection_dto(&reloaded, primary_tag))
-}
-
-/// Re-evaluate and synchronize all rule-based smart collections (`BoxSet`s),
-/// returning the number of successfully synchronized collections.
-pub async fn refresh_all_smart_collections(state: &emby_core::state::AppState) -> AppResult<usize> {
-    let rows = emby_db::repo::smart_collections::list_all(&state.db).await?;
-    let mut refreshed = 0usize;
-    for row in rows {
-        let sync_guard = lock_smart_collection_sync(row.collection_id).await;
-        let Some(current) =
-            emby_db::repo::smart_collections::get_by_collection_id(&state.db, row.collection_id)
-                .await?
-        else {
-            continue;
-        };
-        let config = parse_smart_collection_config(&current.config);
-        match sync_smart_collection_members_locked(
-            state,
-            current.collection_id,
-            &current.collection_type,
-            &config,
-            &sync_guard,
-        )
-        .await
-        {
-            Ok(_) => refreshed += 1,
-            Err(error) => {
-                tracing::warn!(
-                    collection_id = current.collection_id,
-                    name = %current.name,
-                    %error,
-                    "Failed to refresh smart collection"
-                );
-            }
-        }
-    }
-    Ok(refreshed)
 }
 
 async fn list_virtual_libraries(
@@ -762,26 +669,59 @@ async fn list_virtual_libraries(
     Ok(Json(VirtualLibraryListResponse { items }))
 }
 
+fn resolve_create_output_mode(
+    requested: Option<VirtualOutputModeDto>,
+    adopt_collection_id: Option<&str>,
+) -> VirtualOutputModeDto {
+    requested.unwrap_or_else(|| {
+        if adopt_collection_id.is_some_and(|raw| !raw.trim().is_empty()) {
+            VirtualOutputModeDto::Collection
+        } else {
+            VirtualOutputModeDto::VirtualLibrary
+        }
+    })
+}
+
+fn resolve_update_output_mode(
+    requested: Option<VirtualOutputModeDto>,
+    existing: &ExistingRuleTarget,
+) -> VirtualOutputModeDto {
+    requested.unwrap_or(match existing {
+        ExistingRuleTarget::VirtualLibrary(_) => VirtualOutputModeDto::VirtualLibrary,
+        ExistingRuleTarget::SmartCollection(_) => VirtualOutputModeDto::Collection,
+    })
+}
+
 async fn create_virtual_library(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
     Json(body): Json<UpsertVirtualLibraryRequest>,
 ) -> AppResult<impl IntoResponse> {
     require_admin(&auth)?;
+    let output_mode =
+        resolve_create_output_mode(body.output_mode, body.adopt_collection_id.as_deref());
     let (name, collection_type, config) =
         validate_upsert_fields(&body.name, &body.collection_type, &body.config)?;
-    validate_output_mode_config(body.output_mode, &config)?;
+    validate_output_mode_config(output_mode, &config)?;
     validate_source_libraries(&state, &config.source_library_ids).await?;
 
-    match body.output_mode {
+    match output_mode {
         VirtualOutputModeDto::VirtualLibrary => {
             let dto =
                 create_virtual_library_target(&state, &name, &collection_type, &config).await?;
             Ok((StatusCode::OK, Json(dto)))
         }
         VirtualOutputModeDto::Collection => {
-            let dto =
-                create_smart_collection_target(&state, &name, &collection_type, &config).await?;
+            let adopt_id = parse_optional_adopt_collection_id(body.adopt_collection_id.as_deref())?;
+            let dto = create_smart_collection_target(
+                &state,
+                &name,
+                &collection_type,
+                &config,
+                body.overview.as_deref(),
+                adopt_id,
+            )
+            .await?;
             Ok((StatusCode::CREATED, Json(dto)))
         }
     }
@@ -795,6 +735,7 @@ async fn update_virtual_library(
 ) -> AppResult<Json<VirtualLibraryDto>> {
     require_admin(&auth)?;
     let existing = load_existing_rule_target(&state, &id_str).await?;
+    let output_mode = resolve_update_output_mode(body.output_mode, &existing);
     let (name, collection_type, config) =
         validate_upsert_fields(&body.name, &body.collection_type, &body.config)?;
     if let ExistingRuleTarget::VirtualLibrary(ref lib) = existing
@@ -806,10 +747,10 @@ async fn update_virtual_library(
             "外部榜单驱动的虚拟媒体库请通过 /Linlang/ExternalLists 接口管理".into(),
         ));
     }
-    validate_output_mode_config(body.output_mode, &config)?;
+    validate_output_mode_config(output_mode, &config)?;
     validate_source_libraries(&state, &config.source_library_ids).await?;
 
-    let dto = match (existing, body.output_mode) {
+    let dto = match (existing, output_mode) {
         (ExistingRuleTarget::VirtualLibrary(lib), VirtualOutputModeDto::VirtualLibrary) => {
             update_virtual_library_in_place(&state, &lib, &id_str, &name, &collection_type, &config)
                 .await?
@@ -822,12 +763,21 @@ async fn update_virtual_library(
                 &name,
                 &collection_type,
                 &config,
+                body.overview.as_deref(),
             )
             .await?
         }
         (ExistingRuleTarget::VirtualLibrary(lib), VirtualOutputModeDto::Collection) => {
-            let created =
-                create_smart_collection_target(&state, &name, &collection_type, &config).await?;
+            let adopt_id = parse_optional_adopt_collection_id(body.adopt_collection_id.as_deref())?;
+            let created = create_smart_collection_target(
+                &state,
+                &name,
+                &collection_type,
+                &config,
+                body.overview.as_deref(),
+                adopt_id,
+            )
+            .await?;
             delete_virtual_library_target(&state, lib.id).await?;
             created
         }
@@ -1017,85 +967,11 @@ async fn preview_virtual_library(
 
 // ── Shared Virtual Library Query Evaluation Helpers ───────────────────────────
 
-fn virtual_library_allowed_types(collection_type: &str) -> Vec<String> {
-    match collection_type.trim().to_ascii_lowercase().as_str() {
-        "movies" => vec!["Movie".into()],
-        "tvshows" => vec!["Series".into()],
-        _ => vec!["Movie".into(), "Series".into()],
-    }
-}
-
 fn virtual_library_allowed_lowercase_types(collection_type: &str) -> Vec<String> {
-    match collection_type.trim().to_ascii_lowercase().as_str() {
-        "movies" => vec!["movie".into()],
-        "tvshows" => vec!["series".into()],
-        _ => vec!["movie".into(), "series".into()],
-    }
-}
-
-async fn effective_physical_source_library_ids(
-    state: &emby_core::state::AppState,
-    config: &VirtualLibraryConfig,
-    access: &UserAccessContext,
-) -> AppResult<Vec<i64>> {
-    let visible_set: HashSet<i64> = access.visible_library_ids.iter().copied().collect();
-    if visible_set.is_empty() {
-        return Ok(Vec::new());
-    }
-    let all_libs = emby_db::repo::libraries::get_all(&state.db).await?;
-    let visible_physical: HashSet<i64> = all_libs
+    emby_app::smart_collections::virtual_library_allowed_types(collection_type)
         .into_iter()
-        .filter(|lib| !lib.is_virtual() && visible_set.contains(&lib.id))
-        .map(|lib| lib.id)
-        .collect();
-    let mut effective: Vec<i64> = if config.source_library_ids.is_empty() {
-        visible_physical.into_iter().collect()
-    } else {
-        config
-            .source_library_ids
-            .iter()
-            .copied()
-            .filter(|id| visible_physical.contains(id))
-            .collect()
-    };
-    effective.sort_unstable();
-    effective.dedup();
-    Ok(effective)
-}
-
-fn apply_allowed_types_to_query(query: &mut ItemQuery, collection_type: &str) -> bool {
-    let allowed_types = virtual_library_allowed_types(collection_type);
-    let existing: Vec<String> = if let Some(types) = query.item_types.take() {
-        types
-    } else if let Some(single) = query.item_type.take() {
-        vec![single]
-    } else {
-        Vec::new()
-    };
-    let final_types: Vec<String> = if existing.is_empty() {
-        allowed_types
-    } else {
-        existing
-            .into_iter()
-            .filter(|requested| {
-                allowed_types
-                    .iter()
-                    .any(|allowed| allowed.eq_ignore_ascii_case(requested))
-            })
-            .collect()
-    };
-    if final_types.is_empty() {
-        query.force_empty = true;
-        return false;
-    }
-    if final_types.len() == 1 {
-        query.item_type = final_types.into_iter().next();
-        query.item_types = None;
-    } else {
-        query.item_type = None;
-        query.item_types = Some(final_types);
-    }
-    true
+        .map(|item_type| item_type.to_ascii_lowercase())
+        .collect()
 }
 
 pub(crate) async fn apply_virtual_library_to_item_query(
@@ -1119,173 +995,6 @@ pub(crate) async fn apply_virtual_library_to_item_query(
         true,
     )
     .await
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn apply_virtual_library_config_to_item_query(
-    state: &emby_core::state::AppState,
-    library_id: i64,
-    collection_type: &str,
-    config: &VirtualLibraryConfig,
-    access: &UserAccessContext,
-    viewer_user_id: Option<Uuid>,
-    query: &mut ItemQuery,
-    has_explicit_client_sort: bool,
-    check_virtual_library_acl: bool,
-) -> AppResult<()> {
-    if check_virtual_library_acl && !access.visible_library_ids.contains(&library_id) {
-        query.force_empty = true;
-        query.library_id = None;
-        query.library_ids = Some(Vec::new());
-        return Ok(());
-    }
-
-    let effective_source_ids = effective_physical_source_library_ids(state, config, access).await?;
-    query.library_id = None;
-    query.library_ids = Some(effective_source_ids.clone());
-    query.collapse_media_versions = true;
-
-    if effective_source_ids.is_empty() || !apply_allowed_types_to_query(query, collection_type) {
-        query.force_empty = true;
-        return Ok(());
-    }
-
-    let effective_user_id = viewer_user_id.or(query.user_id);
-    let (rule_is_played, rule_is_favorite) = match config.watched_filter {
-        VirtualWatchedFilter::Any => (None, None),
-        VirtualWatchedFilter::Unplayed => {
-            query.user_id = effective_user_id;
-            (Some(false), None)
-        }
-        VirtualWatchedFilter::Played => {
-            query.user_id = effective_user_id;
-            (Some(true), None)
-        }
-        VirtualWatchedFilter::Favorite => {
-            query.user_id = effective_user_id;
-            (None, Some(true))
-        }
-    };
-
-    // Count-only queries (`limit == Some(0)`) never need taste-profile scoring
-    // because taste scoring only affects ranking, not pool cardinality.
-    let skip_taste_load = query.limit == Some(0);
-    let taste_profile = if !skip_taste_load && config.mode == VirtualLibraryMode::TasteRecommend {
-        if let Some(uid) = effective_user_id {
-            query.user_id = Some(uid);
-            Some(
-                emby_db::repo::items::load_user_taste_profile(
-                    &state.db,
-                    uid,
-                    config.taste_seed_days,
-                    &effective_source_ids,
-                )
-                .await?,
-            )
-        } else {
-            None
-        }
-    } else {
-        None
-    };
-
-    let now = chrono::Utc::now();
-    let virtual_rule = VirtualLibraryQuery {
-        rule_min_community_rating: config.min_community_rating,
-        rule_max_community_rating: config.max_community_rating,
-        min_production_year: config.min_year,
-        max_production_year: config.max_year,
-        min_runtime_ticks: config
-            .min_runtime_minutes
-            .map(|m| i64::from(m).saturating_mul(TICKS_PER_MINUTE)),
-        max_runtime_ticks: config
-            .max_runtime_minutes
-            .map(|m| i64::from(m).saturating_mul(TICKS_PER_MINUTE)),
-        required_genres_any: (!config.genres.is_empty()).then(|| config.genres.clone()),
-        exclude_genres: (!config.exclude_genres.is_empty()).then(|| config.exclude_genres.clone()),
-        required_studios_any: (!config.studios.is_empty()).then(|| config.studios.clone()),
-        people: config.people.clone(),
-        required_tags_all: (!config.tags.is_empty()).then(|| config.tags.clone()),
-        exclude_tags: (!config.exclude_tags.is_empty()).then(|| config.exclude_tags.clone()),
-        production_locations: (!config.production_locations.is_empty())
-            .then(|| config.production_locations.clone()),
-        added_after: config
-            .added_within_days
-            .map(|days| now - chrono::Duration::days(i64::from(days))),
-        min_video_width: match config.resolution {
-            VirtualResolutionFilter::Uhd4k => Some(UHD_4K_MIN_WIDTH),
-            VirtualResolutionFilter::Hd => Some(HD_MIN_WIDTH),
-            VirtualResolutionFilter::Any => None,
-        },
-        hdr_mode: match config.hdr_mode {
-            VirtualHdrFilter::Any => None,
-            VirtualHdrFilter::Hdr => Some("hdr".into()),
-            VirtualHdrFilter::DolbyVision => Some("dolby_vision".into()),
-            VirtualHdrFilter::Hdr10 => Some("hdr10".into()),
-        },
-        rule_is_played,
-        rule_is_favorite,
-        pinned_item_ids: config.pinned_item_ids.clone(),
-        deterministic_random_seed: config.random_seed_bucket(library_id, now),
-        max_pool_items: config.max_items,
-        taste_profile,
-        has_explicit_client_sort,
-    };
-
-    if !has_explicit_client_sort {
-        query.sort_by = Some(config.default_sort_by.clone());
-        query.sort_order = Some(config.default_sort_order.clone());
-    }
-    query.virtual_rule = Some(virtual_rule);
-    Ok(())
-}
-
-pub(crate) async fn load_virtual_library_by_parent_id(
-    state: &ApiState,
-    raw_parent_id: &str,
-) -> AppResult<Option<(LibraryRow, VirtualLibraryConfig)>> {
-    let Some(parsed) = parse_optional_parent_id(Some(raw_parent_id))? else {
-        return Ok(None);
-    };
-    let cached_kind = state
-        .inner
-        .media_resource_kinds
-        .get(&parsed)
-        .map(|kind| *kind);
-    if matches!(
-        cached_kind,
-        Some(
-            MediaResourceKind::MediaVersion
-                | MediaResourceKind::Collection
-                | MediaResourceKind::Playlist
-                | MediaResourceKind::Person
-                | MediaResourceKind::Genre
-        )
-    ) {
-        return Ok(None);
-    }
-    let Some(library) = emby_db::repo::libraries::get_by_id(&state.db, parsed).await? else {
-        return Ok(None);
-    };
-    state
-        .inner
-        .cache_media_resource_kind(parsed, MediaResourceKind::Library);
-    Ok(library
-        .virtual_library_config()
-        .map(|config| (library, config)))
-}
-
-pub(crate) async fn is_virtual_library_parent_str(
-    state: &ApiState,
-    raw_parent_id: Option<&str>,
-) -> AppResult<bool> {
-    let Some(raw) = raw_parent_id else {
-        return Ok(false);
-    };
-    match load_virtual_library_by_parent_id(state, raw).await {
-        Ok(Some(_)) => Ok(true),
-        Ok(None) | Err(_) => Ok(false),
-    }
 }
 
 pub(crate) struct ResolvedVirtualLibraryScope {
@@ -1315,6 +1024,25 @@ pub(crate) async fn resolve_virtual_library_matched_scope(
     let Some(config) = library.virtual_library_config() else {
         return Ok(None);
     };
+    matched_scope_for_library(
+        state,
+        &library,
+        &config,
+        access,
+        viewer_user_id,
+        requested_include_types,
+    )
+    .await
+}
+
+pub(crate) async fn matched_scope_for_library(
+    state: &ApiState,
+    library: &LibraryRow,
+    config: &VirtualLibraryConfig,
+    access: &UserAccessContext,
+    viewer_user_id: Uuid,
+    requested_include_types: Option<Vec<String>>,
+) -> AppResult<Option<ResolvedVirtualLibraryScope>> {
     if !access.visible_library_ids.contains(&library.id) {
         return Ok(Some(ResolvedVirtualLibraryScope {
             effective_library_ids: Vec::new(),
@@ -1345,12 +1073,7 @@ pub(crate) async fn resolve_virtual_library_matched_scope(
                 Some(&merged_types),
             )
             .await?;
-        let mut matched_entity_ids = Vec::with_capacity(pairs.len());
-        let mut matched_version_ids = Vec::with_capacity(pairs.len());
-        for (entity_id, version_id) in pairs {
-            matched_entity_ids.push(entity_id);
-            matched_version_ids.push(version_id);
-        }
+        let (matched_entity_ids, matched_version_ids) = pairs.into_iter().unzip();
         return Ok(Some(ResolvedVirtualLibraryScope {
             effective_library_ids,
             allowed_lowercase_types: merged_types,
@@ -1381,8 +1104,8 @@ pub(crate) async fn resolve_virtual_library_matched_scope(
     }
     apply_virtual_library_to_item_query(
         state,
-        &library,
-        &config,
+        library,
+        config,
         access,
         Some(viewer_user_id),
         &mut query,
@@ -1392,12 +1115,7 @@ pub(crate) async fn resolve_virtual_library_matched_scope(
     query.limit = None;
     let effective_library_ids = query.library_ids.clone().unwrap_or_default();
     let pairs = emby_db::repo::items::query_matching_targets(&state.db, &query).await?;
-    let mut matched_entity_ids = Vec::with_capacity(pairs.len());
-    let mut matched_version_ids = Vec::with_capacity(pairs.len());
-    for (entity_id, version_id) in pairs {
-        matched_entity_ids.push(entity_id);
-        matched_version_ids.push(version_id);
-    }
+    let (matched_entity_ids, matched_version_ids) = pairs.into_iter().unzip();
     Ok(Some(ResolvedVirtualLibraryScope {
         effective_library_ids,
         allowed_lowercase_types: merged_types,
@@ -1429,6 +1147,10 @@ pub(crate) fn intersect_lowercase_types(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use emby_dto::admin::{
+        VirtualHdrFilterDto, VirtualLibraryModeDto, VirtualRandomPickEveryDto,
+        VirtualResolutionFilterDto, VirtualWatchedFilterDto,
+    };
 
     #[test]
     fn dto_round_trip_and_id_validation_work() -> Result<(), String> {
@@ -1528,28 +1250,135 @@ mod tests {
     }
 
     #[test]
-    fn physical_library_type_matching_respects_collection_type() {
-        assert!(physical_library_matches_collection_type("movies", "movies"));
-        assert!(physical_library_matches_collection_type("mixed", "movies"));
-        assert!(!physical_library_matches_collection_type(
-            "tvshows", "movies"
-        ));
-        assert!(!physical_library_matches_collection_type("music", "movies"));
+    fn external_ids_round_trip_canonicalize_and_reject_malformed_tokens() -> Result<(), String> {
+        let dto = VirtualLibraryConfigDto {
+            external_ids: vec![
+                "tt0029583".into(),
+                "IMDB:TT0111161, 441705; tmdb:278".into(),
+                "tvdb:199360".into(),
+                "   ".into(),
+            ],
+            ..Default::default()
+        };
+        let core = dto_to_config(&dto)?;
+        assert_eq!(
+            core.external_ids,
+            vec![
+                "imdb:tt0029583",
+                "imdb:tt0111161",
+                "tmdb:441705",
+                "tmdb:278",
+                "tvdb:199360",
+            ]
+        );
+        let back = config_to_dto(&core);
+        assert_eq!(back.external_ids, core.external_ids);
 
-        assert!(physical_library_matches_collection_type(
-            "tvshows", "tvshows"
-        ));
-        assert!(physical_library_matches_collection_type("mixed", "tvshows"));
-        assert!(!physical_library_matches_collection_type(
-            "movies", "tvshows"
-        ));
+        for bad in ["not-an-id", "imdb:xyz", "tmdb:0", "tvdb:abc", "foo:123"] {
+            let invalid = VirtualLibraryConfigDto {
+                external_ids: vec!["tt0029583".into(), bad.into()],
+                ..Default::default()
+            };
+            let err = dto_to_config(&invalid).expect_err("malformed external id must fail");
+            assert!(
+                err.contains("无效的外部 ID"),
+                "unexpected validation message for {bad}: {err}"
+            );
+        }
 
-        assert!(physical_library_matches_collection_type("movies", "mixed"));
-        assert!(physical_library_matches_collection_type("tvshows", "mixed"));
-        assert!(physical_library_matches_collection_type("mixed", "mixed"));
-        assert!(!physical_library_matches_collection_type(
-            "playlists",
-            "mixed"
-        ));
+        // Exactly 250 unique normalized IDs (even with duplicates) succeeds; 251 fails.
+        let mut exactly_250: Vec<String> = (1..=250).map(|n| format!("tmdb:{n}")).collect();
+        exactly_250.push("1".into()); // duplicate of tmdb:1
+        let ok_250 = VirtualLibraryConfigDto {
+            external_ids: exactly_250,
+            ..Default::default()
+        };
+        assert_eq!(dto_to_config(&ok_250)?.external_ids.len(), 250);
+
+        let over_250 = VirtualLibraryConfigDto {
+            external_ids: (1..=251).map(|n| format!("tmdb:{n}")).collect(),
+            ..Default::default()
+        };
+        let cap_err = dto_to_config(&over_250).expect_err("251 unique external ids must fail");
+        assert_eq!(cap_err, "指定外部 ID 数量不能超过 250 个");
+        Ok(())
+    }
+
+    #[test]
+    fn output_mode_defaults_preserve_existing_target_on_update_and_infer_adoption_on_create() {
+        assert_eq!(
+            resolve_create_output_mode(None, None),
+            VirtualOutputModeDto::VirtualLibrary
+        );
+        assert_eq!(
+            resolve_create_output_mode(None, Some("   ")),
+            VirtualOutputModeDto::VirtualLibrary
+        );
+        assert_eq!(
+            resolve_create_output_mode(None, Some("42")),
+            VirtualOutputModeDto::Collection
+        );
+        assert_eq!(
+            resolve_create_output_mode(Some(VirtualOutputModeDto::VirtualLibrary), Some("42")),
+            VirtualOutputModeDto::VirtualLibrary
+        );
+
+        let now = chrono::Utc::now();
+        let sc_target = ExistingRuleTarget::SmartCollection(SmartCollectionRow {
+            collection_id: 42,
+            name: "合集".into(),
+            overview: None,
+            collection_type: "movies".into(),
+            config: json!({}),
+            matched_count: 0,
+            last_synced_at: None,
+            created_at: now,
+            updated_at: now,
+        });
+        assert_eq!(
+            resolve_update_output_mode(None, &sc_target),
+            VirtualOutputModeDto::Collection
+        );
+        assert_eq!(
+            resolve_update_output_mode(Some(VirtualOutputModeDto::VirtualLibrary), &sc_target),
+            VirtualOutputModeDto::VirtualLibrary
+        );
+
+        let vl_target = ExistingRuleTarget::VirtualLibrary(LibraryRow {
+            id: 10,
+            name: "虚拟库".into(),
+            r#type: "movies".into(),
+            paths: json!([]),
+            options: json!({}),
+            created_at: now,
+            last_scan_at: None,
+        });
+        assert_eq!(
+            resolve_update_output_mode(None, &vl_target),
+            VirtualOutputModeDto::VirtualLibrary
+        );
+    }
+
+    #[test]
+    fn overview_and_adopt_collection_id_helpers_handle_edge_cases() {
+        assert_eq!(resolve_overview_update(None), (None, false));
+        assert_eq!(resolve_overview_update(Some("   ")), (None, true));
+        assert_eq!(
+            resolve_overview_update(Some("  经典科幻合集  ")),
+            (Some("经典科幻合集"), true)
+        );
+
+        assert_eq!(parse_optional_adopt_collection_id(None).unwrap(), None);
+        assert_eq!(
+            parse_optional_adopt_collection_id(Some("  ")).unwrap(),
+            None
+        );
+        assert_eq!(
+            parse_optional_adopt_collection_id(Some(" 42 ")).unwrap(),
+            Some(42)
+        );
+        assert!(parse_optional_adopt_collection_id(Some("0")).is_err());
+        assert!(parse_optional_adopt_collection_id(Some("-5")).is_err());
+        assert!(parse_optional_adopt_collection_id(Some("abc")).is_err());
     }
 }

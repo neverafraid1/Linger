@@ -309,13 +309,6 @@ pub(crate) fn tv_display_names(series_name: &str, season_name: &str) -> serde_js
     })
 }
 
-pub(crate) fn scrape_options_for_item(
-    lib_opts: &serde_json::Value,
-    item_type: &str,
-) -> emby_metadata::scraper::ScrapeOptions {
-    emby_metadata::scraper::ScrapeOptions::from_library_options(lib_opts, item_type)
-}
-
 fn media_type_for_item_type(item_type: &str) -> emby_metadata::provider::MediaType {
     match item_type {
         "Series" => emby_metadata::provider::MediaType::Series,
@@ -407,7 +400,8 @@ pub(crate) fn item_needs_image_scrape_with_backdrops(
     // (e.g. customizing only Backdrop limits) follow the exact same rule as
     // `scrape_item_full`: unlisted image types retain their Emby defaults, and
     // only an explicit `Primary` entry with `Limit: 0` disables poster scraping.
-    let scrape_opts = scrape_options_for_item(lib_opts, item_type);
+    let scrape_opts =
+        emby_metadata::scraper::ScrapeOptions::from_library_options(lib_opts, item_type);
     if scrape_opts.image_limit("Primary") == 0 {
         return false;
     }

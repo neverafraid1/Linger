@@ -19,13 +19,13 @@ async fn user_policy(state: &AppState, user_id: Uuid) -> AppResult<Value> {
         return Ok(policy);
     }
     let epoch = state.auth_cache_epoch();
-    let user = emby_db::repo::users::get_by_id(&state.db, user_id)
+    let policy = emby_db::repo::users::get_policy(&state.db, user_id)
         .await?
         .ok_or_else(|| AppError::NotFound(format!("User {user_id} not found")))?;
     state
-        .cache_user_policy_if_current(user_id, user.policy.clone(), epoch)
+        .cache_user_policy_if_current(user_id, policy.clone(), epoch)
         .await;
-    Ok(user.policy)
+    Ok(policy)
 }
 
 #[derive(Clone, Debug)]
@@ -55,31 +55,41 @@ impl UserAccessContext {
     }
 
     pub async fn load_for_app_state(state: &AppState, user_id: Uuid) -> AppResult<Self> {
-        if user_id.is_nil() {
-            return Ok(Self {
+        Self::load_with_permissions(state, user_id)
+            .await
+            .map(|(ctx, _)| ctx)
+    }
+
+    async fn load_with_permissions(
+        state: &AppState,
+        user_id: Uuid,
+    ) -> AppResult<(Self, MediaPermissions)> {
+        let visible_epoch = state.visible_library_ids_epoch();
+        let permissions = MediaPermissions::load(state, user_id).await?;
+        let Some(policy) = permissions.0.as_ref() else {
+            let ctx = Self {
                 is_admin: false,
                 can_download: true,
                 visible_library_ids: visible_library_ids(state, user_id).await?,
                 parental_rating_limit: None,
                 tag_visibility_policy: None,
-            });
-        }
-        let policy = user_policy(state, user_id).await?;
+            };
+            return Ok((ctx, permissions));
+        };
         let is_admin = policy
             .get("IsAdministrator")
             .and_then(Value::as_bool)
             .unwrap_or(false);
-        let can_download = policy_flag_enabled(&policy, "EnableContentDownloading");
-        let visible_library_ids = visible_library_ids_with_policy(state, user_id, &policy).await?;
-        let parental_rating_limit = policy_parental_rating_limit(&policy);
-        let tag_visibility_policy = extract_tag_visibility_policy(&policy);
-        Ok(Self {
+        let visible_library_ids =
+            visible_library_ids_with_policy_at_epoch(state, user_id, policy, visible_epoch).await?;
+        let ctx = Self {
             is_admin,
-            can_download,
+            can_download: permissions.allows("EnableContentDownloading"),
             visible_library_ids,
-            parental_rating_limit,
-            tag_visibility_policy,
-        })
+            parental_rating_limit: policy_parental_rating_limit(policy),
+            tag_visibility_policy: extract_tag_visibility_policy(policy),
+        };
+        Ok((ctx, permissions))
     }
 
     pub fn apply_to_item_query(&self, query: &mut emby_db::repo::items::ItemQuery) {
@@ -235,8 +245,8 @@ pub async fn visible_library_ids(state: &AppState, user_id: Uuid) -> AppResult<V
         return Ok(library_ids);
     }
 
+    let epoch = state.visible_library_ids_epoch();
     if user_id.is_nil() {
-        let epoch = state.visible_library_ids_epoch();
         let ids = emby_db::repo::libraries::list_ids(&state.db).await?;
         state
             .cache_visible_library_ids_if_current(user_id, ids.clone(), epoch)
@@ -245,20 +255,39 @@ pub async fn visible_library_ids(state: &AppState, user_id: Uuid) -> AppResult<V
     }
 
     let policy = user_policy(state, user_id).await?;
-    visible_library_ids_with_policy(state, user_id, &policy).await
+    visible_library_ids_with_policy_at_epoch(state, user_id, &policy, epoch).await
 }
 
-async fn visible_library_ids_with_policy(
+async fn visible_library_ids_with_policy_at_epoch(
     state: &AppState,
     user_id: Uuid,
     policy: &Value,
+    expected_epoch: u64,
 ) -> AppResult<Vec<i64>> {
     if let Some(library_ids) = state.cached_visible_library_ids(user_id).await {
         return Ok(library_ids);
     }
 
-    let epoch = state.visible_library_ids_epoch();
-    let mut ids = emby_db::repo::libraries::list_ids(&state.db).await?;
+    let rows = emby_db::repo::libraries::list_ids_and_types(&state.db).await?;
+    Ok(
+        resolve_and_cache_visible_library_ids_at_epoch(
+            state,
+            user_id,
+            policy,
+            rows,
+            expected_epoch,
+        )
+        .await,
+    )
+}
+
+async fn resolve_and_cache_visible_library_ids_at_epoch(
+    state: &AppState,
+    user_id: Uuid,
+    policy: &Value,
+    rows: Vec<(i64, bool)>,
+    expected_epoch: u64,
+) -> Vec<i64> {
     let is_admin = policy
         .get("IsAdministrator")
         .and_then(Value::as_bool)
@@ -267,14 +296,20 @@ async fn visible_library_ids_with_policy(
         .get("EnableAllFolders")
         .and_then(Value::as_bool)
         .unwrap_or(true);
-    if !is_admin && !enable_all {
+    let ids: Vec<i64> = if !is_admin && !enable_all {
         let enabled: HashSet<i64> = policy_ids(policy, "EnabledFolders").into_iter().collect();
-        ids.retain(|id| enabled.contains(id));
-    }
+        rows.into_iter()
+            .filter_map(|(id, is_system_boxsets)| {
+                (enabled.contains(&id) || is_system_boxsets).then_some(id)
+            })
+            .collect()
+    } else {
+        rows.into_iter().map(|(id, _)| id).collect()
+    };
     state
-        .cache_visible_library_ids_if_current(user_id, ids.clone(), epoch)
+        .cache_visible_library_ids_if_current(user_id, ids.clone(), expected_epoch)
         .await;
-    Ok(ids)
+    ids
 }
 
 pub async fn can_access_library(
@@ -302,6 +337,61 @@ fn policy_parental_rating_limit(policy: &Value) -> Option<i32> {
         .and_then(|value| i32::try_from(value).ok())
 }
 
+/// Read a single capability without constructing a complete effective policy.
+/// Stored nulls inherit defaults. Unknown and unsupported flags stay disabled.
+pub fn policy_flag_enabled(policy: &Value, flag: &str) -> bool {
+    static DEFAULTS: std::sync::OnceLock<Value> = std::sync::OnceLock::new();
+    if matches!(flag, "EnableLiveTvManagement" | "EnableLiveTvAccess") {
+        return false;
+    }
+    let defaults = DEFAULTS.get_or_init(crate::user_helpers::default_user_policy);
+    let Some(default) = defaults.get(flag).and_then(Value::as_bool) else {
+        return false;
+    };
+    match policy.get(flag) {
+        None | Some(Value::Null) => default,
+        Some(value) => value.as_bool().unwrap_or(false),
+    }
+}
+
+/// An unbound API key has no user policy. Callers requiring a real user
+/// (such as content deletion) must check that separately.
+pub struct MediaPermissions(Option<Value>);
+
+impl MediaPermissions {
+    pub async fn load(state: &AppState, user_id: Uuid) -> AppResult<Self> {
+        if user_id.is_nil() {
+            return Ok(Self(None));
+        }
+        Ok(Self(Some(user_policy(state, user_id).await?)))
+    }
+
+    pub fn allows(&self, flag: &str) -> bool {
+        self.0
+            .as_ref()
+            .is_none_or(|policy| policy_flag_enabled(policy, flag))
+    }
+
+    pub async fn denied_user_name(
+        &self,
+        state: &AppState,
+        user_id: Uuid,
+        flag: &str,
+    ) -> AppResult<Option<String>> {
+        if self.allows(flag) {
+            return Ok(None);
+        }
+        let name = emby_db::repo::users::get_name_by_id(&state.db, user_id)
+            .await?
+            .ok_or_else(|| AppError::NotFound(format!("User {user_id} not found")))?;
+        Ok(Some(name))
+    }
+}
+
+pub async fn policy_allows(state: &AppState, user_id: Uuid, flag: &str) -> AppResult<bool> {
+    Ok(MediaPermissions::load(state, user_id).await?.allows(flag))
+}
+
 /// Returns the user name when a policy capability denies the operation. This
 /// lets endpoints whose Emby contract uses a text/plain feature error preserve
 /// that response shape instead of emitting the generic API error envelope.
@@ -310,28 +400,10 @@ pub async fn policy_denied_user_name(
     user_id: Uuid,
     flag: &str,
 ) -> AppResult<Option<String>> {
-    if user_id.is_nil() {
-        return Ok(None);
-    }
-    let policy = user_policy(state, user_id).await?;
-    if policy_flag_enabled(&policy, flag) {
-        Ok(None)
-    } else {
-        // Keep the user name live: it appears in Emby's denied-operation
-        // response and can change independently of policy invalidation.
-        let user = emby_db::repo::users::get_by_id(&state.db, user_id)
-            .await?
-            .ok_or_else(|| AppError::NotFound(format!("User {user_id} not found")))?;
-        Ok(Some(user.name))
-    }
-}
-
-fn policy_flag_enabled(policy: &Value, flag: &str) -> bool {
-    let effective = crate::user_helpers::effective_user_policy(policy);
-    effective
-        .get(flag)
-        .and_then(Value::as_bool)
-        .unwrap_or(false)
+    MediaPermissions::load(state, user_id)
+        .await?
+        .denied_user_name(state, user_id, flag)
+        .await
 }
 
 async fn inherited_series_official_rating(
@@ -357,7 +429,15 @@ pub async fn require_item_row_access(
     item: &emby_db::models::MediaItemRow,
 ) -> AppResult<()> {
     let ctx = UserAccessContext::for_user(state, user_id).await?;
-    let inherited = inherited_series_official_rating(state, item, &ctx).await?;
+    require_item_row_access_with_context(state, &ctx, item).await
+}
+
+pub async fn require_item_row_access_with_context(
+    state: &AppState,
+    ctx: &UserAccessContext,
+    item: &emby_db::models::MediaItemRow,
+) -> AppResult<()> {
+    let inherited = inherited_series_official_rating(state, item, ctx).await?;
     let effective_rating = item.official_rating.as_deref().or(inherited.as_deref());
     if !ctx.can_view_item_fields(item.library_id, effective_rating, &item.tags) {
         return Err(AppError::NotFound(format!("Item {} not found", item.id)));
@@ -370,7 +450,17 @@ pub async fn require_item_access(
     user_id: Uuid,
     item_id: i64,
 ) -> AppResult<emby_db::models::MediaItemRow> {
-    item_if_accessible(state, user_id, item_id)
+    require_item_with_permissions(state, user_id, item_id)
+        .await
+        .map(|(row, _)| row)
+}
+
+pub async fn require_item_with_permissions(
+    state: &AppState,
+    user_id: Uuid,
+    item_id: i64,
+) -> AppResult<(emby_db::models::MediaItemRow, MediaPermissions)> {
+    accessible_item_with_permissions(state, user_id, item_id)
         .await?
         .ok_or_else(|| AppError::NotFound(format!("Item {item_id} not found")))
 }
@@ -384,18 +474,22 @@ pub async fn item_if_accessible(
     user_id: Uuid,
     item_id: i64,
 ) -> AppResult<Option<emby_db::models::MediaItemRow>> {
+    Ok(accessible_item_with_permissions(state, user_id, item_id)
+        .await?
+        .map(|(row, _)| row))
+}
+
+async fn accessible_item_with_permissions(
+    state: &AppState,
+    user_id: Uuid,
+    item_id: i64,
+) -> AppResult<Option<(emby_db::models::MediaItemRow, MediaPermissions)>> {
     let Some(item) = emby_db::repo::items::get_by_id(&state.db, item_id).await? else {
         return Ok(None);
     };
-    let ctx = UserAccessContext::for_user(state, user_id).await?;
-    let inherited = inherited_series_official_rating(state, &item, &ctx).await?;
-    let effective_rating = item.official_rating.as_deref().or(inherited.as_deref());
-    if !ctx.can_view_item_fields(item.library_id, effective_rating, &item.tags) {
-        // Return not found rather than disclosing the existence of a blocked
-        // item to a client that guessed its id.
-        return Err(AppError::NotFound(format!("Item {item_id} not found")));
-    }
-    Ok(Some(item))
+    let (access, permissions) = UserAccessContext::load_with_permissions(state, user_id).await?;
+    require_item_row_access_with_context(state, &access, &item).await?;
+    Ok(Some((item, permissions)))
 }
 
 /// Validates a batch of items with one media lookup and one visibility lookup.
@@ -460,10 +554,24 @@ pub async fn require_item_media_source_access(
     item_id: i64,
     media_source_id: Option<&str>,
 ) -> AppResult<emby_db::models::MediaItemRow> {
-    let item = require_item_access(state, user_id, item_id).await?;
+    require_media_source_with_permissions(state, user_id, item_id, media_source_id)
+        .await
+        .map(|(row, _)| row)
+}
+
+pub async fn require_media_source_with_permissions(
+    state: &AppState,
+    user_id: Uuid,
+    item_id: i64,
+    media_source_id: Option<&str>,
+) -> AppResult<(emby_db::models::MediaItemRow, MediaPermissions)> {
+    let (item, permissions) = require_item_with_permissions(state, user_id, item_id).await?;
     let Some(media_source_id) = media_source_id.filter(|value| !value.trim().is_empty()) else {
-        return Ok(item);
+        return Ok((item, permissions));
     };
+    if media_source_id == format!("mediasource_{}", item.id) {
+        return Ok((item, permissions));
+    }
     let source_item = emby_db::repo::items::get_by_entity_media_source_id(
         &state.db,
         item.entity_id,
@@ -477,7 +585,7 @@ pub async fn require_item_media_source_access(
             source_item.id
         )));
     }
-    Ok(source_item)
+    Ok((source_item, permissions))
 }
 
 #[cfg(test)]
@@ -487,8 +595,11 @@ mod tests {
 
     #[test]
     fn missing_policy_flag_uses_effective_user_policy_defaults() {
-        // Permissive Emby defaults remain enabled when omitted.
-        assert!(policy_flag_enabled(&json!({}), "EnableContentDownloading"));
+        // Permissive defaults remain enabled when omitted.
+        assert!(policy_flag_enabled(&json!({}), "EnableMediaPlayback"));
+
+        // Content downloading defaults to false for regular users unless explicitly enabled.
+        assert!(!policy_flag_enabled(&json!({}), "EnableContentDownloading"));
         assert!(policy_flag_enabled(
             &json!({"EnableContentDownloading": true}),
             "EnableContentDownloading"
@@ -507,6 +618,34 @@ mod tests {
         ));
         assert!(!policy_flag_enabled(&json!({}), "EnableSubtitleManagement"));
         assert!(!policy_flag_enabled(&json!({}), "UnknownFutureCapability"));
+    }
+
+    #[test]
+    fn media_permissions_match_effective_policy_for_stored_overrides() {
+        let policy = json!({
+            "EnableMediaPlayback": null,
+            "EnableVideoPlaybackTranscoding": "true",
+            "EnableLiveTvAccess": true,
+            "UnknownFutureCapability": true,
+        });
+        let effective = crate::user_helpers::effective_user_policy(&policy);
+        let permissions = MediaPermissions(Some(policy));
+        for flag in [
+            "EnableMediaPlayback",
+            "EnableVideoPlaybackTranscoding",
+            "EnableLiveTvAccess",
+            "UnknownFutureCapability",
+        ] {
+            assert_eq!(
+                permissions.allows(flag),
+                effective
+                    .get(flag)
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+                "{flag}",
+            );
+        }
+        assert!(MediaPermissions(None).allows("EnableContentDownloading"));
     }
 
     #[test]
@@ -628,5 +767,81 @@ mod tests {
         .unwrap();
         assert_eq!(extracted.tags, vec!["nsfw", "兒童不宜", "sci-fi"]);
         assert!(!extracted.inclusive);
+    }
+
+    #[tokio::test]
+    async fn pre_policy_epoch_prevents_caching_stale_visible_library_ids_after_revocation() {
+        let config = emby_core::config::AppConfig {
+            database_url: "postgres://localhost/unused".into(),
+            database_max_connections: 1,
+            redis_url: None,
+            redis_key_prefix: "test".into(),
+            server_host: "127.0.0.1".into(),
+            server_port: 0,
+            ffmpeg_path: "ffmpeg".into(),
+            ffprobe_path: "ffprobe".into(),
+            transcode_dir: std::env::temp_dir(),
+            cache_dir: std::env::temp_dir(),
+            config_dir: std::env::temp_dir(),
+            data_dir: std::env::temp_dir(),
+            server_id: "visible-libraries-epoch-test".into(),
+            web_dir: None,
+        };
+        let pool = emby_db::PgPool::connect_lazy(&config.database_url).unwrap();
+        let (tx, _rx) = tokio::sync::mpsc::channel(1);
+        let (state, _, _) = AppState::new(pool, config, tx, None);
+
+        let user_id = Uuid::new_v4();
+        state
+            .cache_user_policy(
+                user_id,
+                json!({
+                    "IsAdministrator": false,
+                    "EnableAllFolders": true
+                }),
+            )
+            .await;
+
+        // Reader captures epoch BEFORE reading `user_policy`, then an admin
+        // revokes library access before visible_library_ids finishes caching.
+        let epoch_before_policy = state.visible_library_ids_epoch();
+        let stale_policy = user_policy(&state, user_id).await.unwrap();
+        state.invalidate_user_authorization_cache(user_id).await;
+
+        let computed = resolve_and_cache_visible_library_ids_at_epoch(
+            &state,
+            user_id,
+            &stale_policy,
+            vec![(10, false), (20, false)],
+            epoch_before_policy,
+        )
+        .await;
+        assert_eq!(computed, vec![10, 20]);
+        assert_eq!(
+            state.cached_visible_library_ids(user_id).await,
+            None,
+            "stale policy read before invalidation must not poison visible_library_ids cache"
+        );
+
+        // Once the epoch is current and stable, the restricted policy caches cleanly.
+        let current_epoch = state.visible_library_ids_epoch();
+        let fresh_policy = json!({
+            "IsAdministrator": false,
+            "EnableAllFolders": false,
+            "EnabledFolders": ["10"]
+        });
+        let fresh_ids = resolve_and_cache_visible_library_ids_at_epoch(
+            &state,
+            user_id,
+            &fresh_policy,
+            vec![(10, false), (20, false), (30, true)],
+            current_epoch,
+        )
+        .await;
+        assert_eq!(fresh_ids, vec![10, 30]);
+        assert_eq!(
+            state.cached_visible_library_ids(user_id).await,
+            Some(vec![10, 30])
+        );
     }
 }

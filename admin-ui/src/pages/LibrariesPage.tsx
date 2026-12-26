@@ -8,7 +8,6 @@ import {
   Folder,
   FolderCog,
   FolderOpen,
-  ImagePlus,
   MoreHorizontal,
   Pencil,
   Plus,
@@ -30,7 +29,8 @@ import {
   DEFAULT_TYPE_OPTIONS,
   type LibraryOptions,
 } from '../types/library'
-import CoverGeneratorModal, { BatchCoverGeneratorModal } from '../components/CoverGeneratorModal'
+import { useManualCovers } from '../components/useManualCovers'
+import CoverDialogs, { type CoverDialogState } from '../components/CoverDialogs'
 import LibraryOptionsEditor from '../components/LibraryOptionsEditor'
 import SafeImage from '../components/SafeImage'
 import { useFeedback } from '../components/Feedback'
@@ -49,7 +49,7 @@ import { AlertBanner, Badge, Card, EmptyState, LoadingState, PageHeader, Section
 import {
   deleteCachedView,
   getCachedView,
-  invalidateLibraryRelatedCaches as invalidateLibraryCaches,
+  invalidateLibraryRelatedCaches,
   setCachedView,
 } from '../lib/viewCache'
 import { cn } from '../lib/utils'
@@ -703,6 +703,10 @@ function libraryOptionsDraft(library: Library): LibraryOptions {
   }
 }
 
+function isPhysicalMediaLibrary(lib: Library): boolean {
+  return !lib.IsVirtual && lib.CollectionType?.toLowerCase() !== 'boxsets'
+}
+
 export default function LibrariesPage() {
   const { toast, confirm, confirmDelete, prompt } = useFeedback()
   const cachedLibraries = getCachedView<Library[]>(LIBRARIES_CACHE_KEY)
@@ -715,19 +719,13 @@ export default function LibrariesPage() {
   const [scanningLibraryId, setScanningLibraryId] = useState<string | null>(null)
   const navigate = useNavigate()
   const [showCreate, setShowCreate] = useState(false)
-  const [coverModalTarget, setCoverModalTarget] = useState<{ key: string; name?: string } | null>(null)
-  const [showBatchCovers, setShowBatchCovers] = useState(false)
+  const [coverDialog, setCoverDialog] = useState<CoverDialogState>(null)
   const [editor, setEditor] = useState<LibraryEditor | null>(null)
-  const physicalLibraries = useMemo(() => libraries.filter(lib => !lib.IsVirtual), [libraries])
+  const physicalLibraries = useMemo(() => libraries.filter(isPhysicalMediaLibrary), [libraries])
   const hasVirtualLibraries = useMemo(() => libraries.some(lib => Boolean(lib.IsVirtual)), [libraries])
   const selectedLibrary = physicalLibraries.find(lib => lib.Id === editor?.id)
   const [savingOptions, setSavingOptions] = useState(false)
   const [error, setError] = useState('')
-  const coverInputs = useRef<Record<string, HTMLInputElement | null>>({})
-
-  const invalidateLibraryRelatedCaches = useCallback(() => {
-    invalidateLibraryCaches()
-  }, [])
 
   const loadLibraries = useCallback(async () => {
     const seq = ++librariesSeqRef.current
@@ -739,7 +737,7 @@ export default function LibrariesPage() {
       setLibraries(Items)
       setCachedView(LIBRARIES_CACHE_KEY, Items)
       setHasLoaded(true)
-      setEditor(current => current && Items.some(lib => !lib.IsVirtual && lib.Id === current.id) ? current : null)
+      setEditor(current => current && Items.some(lib => isPhysicalMediaLibrary(lib) && lib.Id === current.id) ? current : null)
     } catch (err) {
       if (seq === librariesSeqRef.current) {
         setError(err instanceof Error ? err.message : '媒体库加载失败')
@@ -786,7 +784,7 @@ export default function LibrariesPage() {
         if (surfaceError) setError(err instanceof Error ? err.message : '导入任务状态加载失败')
       }
     },
-    [invalidateLibraryRelatedCaches, loadLibraries],
+    [loadLibraries],
   )
 
   const poller = useMemo(() => createSingleFlightPoller(readImportJobs), [readImportJobs])
@@ -828,7 +826,7 @@ export default function LibrariesPage() {
       }
       if (done || !isKnown) loadImportJobs()
     })
-  }, [invalidateLibraryRelatedCaches, loadImportJobs, loadLibraries])
+  }, [loadImportJobs, loadLibraries])
 
   useEffect(() => {
     poller.setPolling(hasActiveLibraryImport)
@@ -840,7 +838,7 @@ export default function LibrariesPage() {
       await api.refreshLibrary()
       toast.info('全库扫描已触发')
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : '扫描失败')
+      toast.exception(err, '扫描失败')
     } finally {
       setScanning(false)
     }
@@ -860,7 +858,7 @@ export default function LibrariesPage() {
       deleteCachedView(IMPORT_JOBS_CACHE_KEY)
       loadImportJobs()
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : '移除失败')
+      toast.exception(err, '移除失败')
     }
   }
 
@@ -875,7 +873,7 @@ export default function LibrariesPage() {
       await api.refreshLibrary(undefined, lib.Id)
       toast.info(`已开始扫描「${lib.Name}」`)
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : '扫描失败')
+      toast.exception(err, '扫描失败')
     } finally {
       setScanningLibraryId(null)
     }
@@ -910,7 +908,7 @@ export default function LibrariesPage() {
       toast.success('已重命名')
       loadLibraries()
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : '重命名失败')
+      toast.exception(err, '重命名失败')
     }
   }
 
@@ -927,39 +925,19 @@ export default function LibrariesPage() {
       setEditor(null)
       toast.success('媒体库设置已保存')
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : '保存失败')
+      toast.exception(err, '保存失败')
     } finally {
       setSavingOptions(false)
     }
   }
 
-  async function handleUploadCover(lib: Library, file: File) {
-    try {
-      await api.uploadItemImage(lib.Id, 'Primary', file)
-      invalidateLibraryRelatedCaches()
-      toast.success('封面已更新')
-      loadLibraries()
-    } catch (err) {
-      toast.error(err instanceof Error ? err.message : '上传封面失败')
-    }
+  function refreshCovers() {
+    invalidateLibraryRelatedCaches()
+    deleteCachedView(LIBRARIES_CACHE_KEY)
+    void loadLibraries()
   }
 
-  async function handleDeleteCover(lib: Library) {
-    const ok = await confirm({
-      title: `删除「${lib.Name}」封面`,
-      confirmLabel: '删除',
-      danger: true,
-    })
-    if (!ok) return
-    try {
-      await api.deleteItemImage(lib.Id, 'Primary')
-      invalidateLibraryRelatedCaches()
-      toast.success('封面已删除')
-      loadLibraries()
-    } catch (err) {
-      toast.error(err instanceof Error ? err.message : '删除封面失败')
-    }
-  }
+  const manualCovers = useManualCovers(refreshCovers)
 
   const typeLabel = (t: string) => COLLECTION_TYPES.find(c => c.value === t)?.label || t
 
@@ -978,7 +956,7 @@ export default function LibrariesPage() {
               <RefreshCw className={cn('h-4 w-4', scanning && 'animate-spin')} />
               扫描全部
             </Button>
-            <Button variant="secondary" onClick={() => setShowBatchCovers(true)}>
+            <Button variant="secondary" onClick={() => setCoverDialog({ mode: 'batch' })}>
               <WandSparkles className="h-4 w-4" />
               批量生成封面
             </Button>
@@ -1079,17 +1057,6 @@ export default function LibrariesPage() {
                 </div>
 
                 <div className="flex items-center gap-1.5 flex-wrap sm:justify-end shrink-0">
-                  <input
-                    ref={el => { coverInputs.current[lib.Id] = el }}
-                    type="file"
-                    accept="image/*"
-                    hidden
-                    onChange={e => {
-                      const file = e.target.files?.[0]
-                      if (file) void handleUploadCover(lib, file)
-                      e.currentTarget.value = ''
-                    }}
-                  />
                   <Button
                     variant="secondary"
                     size="sm"
@@ -1125,7 +1092,7 @@ export default function LibrariesPage() {
                   <Button
                     variant="secondary"
                     size="sm"
-                    onClick={() => setCoverModalTarget({ key: `library:${lib.Id}`, name: lib.Name })}
+                    onClick={() => setCoverDialog({ mode: 'single', key: `library:${lib.Id}`, name: lib.Name })}
                   >
                     <WandSparkles className="h-3.5 w-3.5" />
                     生成封面
@@ -1141,16 +1108,7 @@ export default function LibrariesPage() {
                         <Pencil className="h-3.5 w-3.5 text-ink-muted" />
                         重命名
                       </DropdownMenuItem>
-                      <DropdownMenuItem onSelect={() => coverInputs.current[lib.Id]?.click()}>
-                        <ImagePlus className="h-3.5 w-3.5 text-ink-muted" />
-                        上传封面
-                      </DropdownMenuItem>
-                      {lib.PrimaryImageTag && (
-                        <DropdownMenuItem onSelect={() => void handleDeleteCover(lib)}>
-                          <Trash2 className="h-3.5 w-3.5 text-ink-muted" />
-                          删除封面
-                        </DropdownMenuItem>
-                      )}
+                      {manualCovers.menuItems(lib)}
                       <DropdownMenuSeparator />
                       <DropdownMenuItem danger onSelect={() => void handleDelete(lib)}>
                         <Trash2 className="h-3.5 w-3.5" />
@@ -1199,36 +1157,8 @@ export default function LibrariesPage() {
         />
       )}
 
-      {coverModalTarget && (
-        <CoverGeneratorModal
-          key={coverModalTarget.key}
-          targetKey={coverModalTarget.key}
-          targetName={coverModalTarget.name}
-          apiAdapter={api.coverGenerator}
-          onClose={() => setCoverModalTarget(null)}
-          onApplied={() => {
-            invalidateLibraryRelatedCaches()
-            deleteCachedView(LIBRARIES_CACHE_KEY)
-            void loadLibraries()
-          }}
-        />
-      )}
-
-      {showBatchCovers && (
-        <BatchCoverGeneratorModal
-          apiAdapter={api.coverGenerator}
-          onClose={() => setShowBatchCovers(false)}
-          onCompleted={() => {
-            invalidateLibraryRelatedCaches()
-            deleteCachedView(LIBRARIES_CACHE_KEY)
-            void loadLibraries()
-          }}
-          onCustomizeTarget={targetKey => {
-            setShowBatchCovers(false)
-            setCoverModalTarget({ key: targetKey })
-          }}
-        />
-      )}
+      {manualCovers.fileInput}
+      <CoverDialogs dialog={coverDialog} onChange={setCoverDialog} onGenerated={refreshCovers} />
     </div>
   )
 }

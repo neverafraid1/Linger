@@ -506,12 +506,17 @@ impl BangumiProvider {
         &self,
         series_subject_id: &str,
         season_num: i32,
-    ) -> AppResult<Option<String>> {
+    ) -> AppResult<String> {
+        let missing = || {
+            AppError::NotFound(format!(
+                "Bangumi sequel not found for subject {series_subject_id} season {season_num}"
+            ))
+        };
         if !(0..=MAX_SEQUEL_SEASON).contains(&season_num) {
-            return Ok(None);
+            return Err(missing());
         }
         if season_num <= 1 {
-            return Ok(Some(series_subject_id.to_string()));
+            return Ok(series_subject_id.to_string());
         }
 
         let mut current = series_subject_id.to_string();
@@ -519,12 +524,12 @@ impl BangumiProvider {
         for _ in 1..season_num {
             let relations = self.fetch_related_subjects(&current).await?;
             let Some(next_id) = pick_sequel(&relations, &visited) else {
-                return Ok(None);
+                return Err(missing());
             };
             visited.insert(next_id.clone());
             current = next_id;
         }
-        Ok(Some(current))
+        Ok(current)
     }
 
     async fn subject_metadata(&self, external_id: &str) -> AppResult<MetadataResult> {
@@ -556,12 +561,7 @@ impl BangumiProvider {
         let (series_id, season_num) = parse_season_external_id(external_id)?;
         let target_id = self
             .resolve_season_subject_id(series_id, season_num)
-            .await?
-            .ok_or_else(|| {
-                AppError::NotFound(format!(
-                    "Bangumi sequel not found for subject {series_id} season {season_num}"
-                ))
-            })?;
+            .await?;
         let subject: BangumiSubject = self
             .get_cached(&format!("/v0/subjects/{target_id}"))
             .await?;
@@ -585,12 +585,7 @@ impl BangumiProvider {
         let (series_id, season_num, episode_num) = parse_episode_external_id(external_id)?;
         let subject_id = self
             .resolve_season_subject_id(series_id, season_num)
-            .await?
-            .ok_or_else(|| {
-                AppError::NotFound(format!(
-                    "Bangumi sequel not found for subject {series_id} season {season_num}"
-                ))
-            })?;
+            .await?;
         let ep_type = if season_num == 0 { 1 } else { 0 };
         let episodes = self.fetch_subject_episodes(&subject_id, ep_type).await?;
         let ep = find_matching_episode(&episodes, episode_num).ok_or_else(|| {
@@ -678,11 +673,6 @@ impl MetadataProvider for BangumiProvider {
                     let (series_id, season_num) = parse_season_external_id(external_id)?;
                     self.resolve_season_subject_id(series_id, season_num)
                         .await?
-                        .ok_or_else(|| {
-                            AppError::NotFound(format!(
-                                "Bangumi sequel not found for subject {series_id} season {season_num}"
-                            ))
-                        })?
                 } else {
                     validate_numeric_external_id(external_id, "Bangumi")?.to_string()
                 }

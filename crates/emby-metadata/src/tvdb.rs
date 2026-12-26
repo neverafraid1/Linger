@@ -17,7 +17,7 @@ use tokio::sync::RwLock;
 use crate::provider::{
     EpisodeCatalogEntry, MediaType, MetadataProvider, MetadataResult, MetadataSearchQuery,
     MetadataSearchResult, PersonInfo, ProviderHttp, ProviderResponse, RemoteImageResult,
-    provider_year, score_search_result, validate_numeric_external_id,
+    provider_year, validate_numeric_external_id,
 };
 
 const TVDB_BASE: &str = "https://api4.thetvdb.com/v4";
@@ -779,11 +779,7 @@ impl MetadataProvider for TvdbProvider {
                 })
             })
             .collect();
-        results.sort_by(|left, right| {
-            score_search_result(query, right)
-                .cmp(&score_search_result(query, left))
-                .then_with(|| left.name.cmp(&right.name))
-        });
+        crate::provider::sort_search_results(query, &mut results);
         Ok(results)
     }
 

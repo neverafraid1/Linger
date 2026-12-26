@@ -226,6 +226,8 @@ test('setPolling transitions and visibility changes during in-flight reads never
     await wait(20)
     assert.equal(calls, 3)
     assert.equal(inFlight, 1)
+    // A trailing automatic refresh queued before hiding must wait for visibility.
+    poller.refresh()
     emitVisibility('hidden')
     pending.shift()!()
     await wait(25)

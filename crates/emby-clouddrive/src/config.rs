@@ -95,7 +95,11 @@ impl CloudDriveConfig {
     }
 
     pub fn normalized_url(&self) -> Result<String, String> {
-        let trimmed = self.cloud_drive_url.trim().trim_end_matches('/');
+        Self::normalize_endpoint(&self.cloud_drive_url)
+    }
+
+    pub(crate) fn normalize_endpoint(url: &str) -> Result<String, String> {
+        let trimmed = url.trim().trim_end_matches('/');
         if trimmed.is_empty() {
             return Err("CloudDrive2 URL is not configured.".into());
         }

@@ -3,8 +3,10 @@ import assert from 'node:assert/strict'
 import type { ExternalList } from '../src/api.js'
 import {
   applyExternalListPreset,
+  applyExternalListSourceInput,
   AUTO_REFRESH_OPTIONS,
   createExternalListDraft,
+  detectExternalListProvider,
   externalListOutputModeLabel,
   externalListProviderLabel,
   externalListStatusBadge,
@@ -13,7 +15,10 @@ import {
   formatAutoRefreshLabel,
   formatExternalListProgress,
   formatExternalListSource,
+  inferTraktChartCollectionType,
   normalizeMdbListSourceUrl,
+  normalizeTraktListSourceUrl,
+  parseTraktListSource,
   validateExternalListDraft,
 } from '../src/pages/externalListLogic.js'
 
@@ -65,6 +70,7 @@ test('fallback presets cover IMDb Top 250, MCU, and DC and validate cleanly', ()
 test('provider, output mode, and auto refresh labels format accurately', () => {
   assert.equal(externalListProviderLabel('mdblist'), 'MDBList')
   assert.equal(externalListProviderLabel('tmdb_list'), 'TMDB 片单')
+  assert.equal(externalListProviderLabel('trakt_list'), 'Trakt')
   assert.equal(externalListOutputModeLabel('virtual_library'), '虚拟媒体库')
   assert.equal(externalListOutputModeLabel('collection'), '智能合集')
 
@@ -126,6 +132,26 @@ test('formatExternalListProgress and formatExternalListSource render user-friend
   assert.equal(
     formatExternalListSource(makeList({ Provider: 'tmdb_list', SourceUrl: '', SourceListId: '8254123' })),
     'TMDB #8254123',
+  )
+  assert.equal(
+    formatExternalListSource(
+      makeList({
+        Provider: 'trakt_list',
+        SourceUrl: 'https://trakt.tv/movies/trending',
+        SourceListId: 'movies/trending',
+      }),
+    ),
+    'https://trakt.tv/movies/trending',
+  )
+  assert.equal(
+    formatExternalListSource(
+      makeList({
+        Provider: 'trakt_list',
+        SourceUrl: '',
+        SourceListId: 'users/alex/lists/top-sci-fi',
+      }),
+    ),
+    'https://trakt.tv/users/alex/lists/top-sci-fi',
   )
 })
 
@@ -222,4 +248,177 @@ test('validateExternalListDraft validates name, source, maxItems, pinned IDs, an
   assert.equal(validateExternalListDraft({ ...base, maxItems: '501' }).ok, false)
   assert.equal(validateExternalListDraft({ ...base, maxItems: '12.5' }).ok, false)
   assert.equal(validateExternalListDraft({ ...base, autoRefreshHours: -1 }).ok, false)
+})
+
+test('trakt_list URL normalization, auto-detection, overview, and adoptCollectionId validate cleanly', () => {
+  assert.deepEqual(
+    parseTraktListSource('https://app.trakt.tv/users/giladg/lists/latest-4k-releases/items?sort=rank'),
+    {
+      sourceUrl: 'https://trakt.tv/users/giladg/lists/latest-4k-releases',
+      sourceListId: 'users/giladg/lists/latest-4k-releases',
+    },
+  )
+  assert.equal(
+    normalizeTraktListSourceUrl('trakt.tv/movies/trending/'),
+    'https://trakt.tv/movies/trending',
+  )
+  assert.equal(
+    normalizeTraktListSourceUrl('shows/anticipated'),
+    'https://trakt.tv/shows/anticipated',
+  )
+  assert.equal(
+    normalizeTraktListSourceUrl('https://trakt.tv/lists/98765'),
+    'https://trakt.tv/lists/98765',
+  )
+  assert.equal(normalizeTraktListSourceUrl('98765'), 'https://trakt.tv/lists/98765')
+  assert.equal(normalizeTraktListSourceUrl('https://trakt.tv/movies/unknown-chart'), null)
+  assert.equal(normalizeTraktListSourceUrl('https://trakt.tv/users/../lists/foo'), null)
+  assert.equal(normalizeTraktListSourceUrl('https://example.com/movies/trending'), null)
+  assert.equal(normalizeTraktListSourceUrl('javascript:alert(1)'), null)
+
+  // Provider URL auto-detection switches provider and updates the matching field
+  assert.equal(detectExternalListProvider('https://trakt.tv/movies/trending'), 'trakt_list')
+  assert.equal(detectExternalListProvider('https://www.themoviedb.org/list/8254123'), 'tmdb_list')
+  assert.equal(detectExternalListProvider('https://mdblist.com/lists/a/b'), 'mdblist')
+
+  const initialDraft = createExternalListDraft()
+  const switchedToTrakt = applyExternalListSourceInput(
+    initialDraft,
+    'https://trakt.tv/users/alex/lists/sci-fi',
+  )
+  assert.equal(switchedToTrakt.provider, 'trakt_list')
+  assert.equal(switchedToTrakt.sourceUrl, 'https://trakt.tv/users/alex/lists/sci-fi')
+
+  const switchedToTmdb = applyExternalListSourceInput(
+    switchedToTrakt,
+    'https://www.themoviedb.org/list/8254123',
+  )
+  assert.equal(switchedToTmdb.provider, 'tmdb_list')
+  assert.equal(switchedToTmdb.sourceListId, 'https://www.themoviedb.org/list/8254123')
+
+  // Adopt target locks outputMode to collection, pre-fills name & overview, and passes AdoptCollectionId
+  const adoptedDraft = createExternalListDraft(null, {
+    id: 'col-42',
+    name: '热门科幻片单',
+    overview: '已有静态合集简介',
+  })
+  assert.equal(adoptedDraft.outputMode, 'collection')
+  assert.equal(adoptedDraft.name, '热门科幻片单')
+  assert.equal(adoptedDraft.overview, '已有静态合集简介')
+  assert.equal(adoptedDraft.adoptCollectionId, 'col-42')
+
+  const validatedAdopt = validateExternalListDraft({
+    ...adoptedDraft,
+    provider: 'trakt_list',
+    sourceUrl: 'https://trakt.tv/movies/trending',
+    overview: '  更新后的合集简介  ',
+  })
+  assert.equal(validatedAdopt.ok, true)
+  if (validatedAdopt.ok) {
+    assert.equal(validatedAdopt.payload.Provider, 'trakt_list')
+    assert.equal(validatedAdopt.payload.SourceUrl, 'https://trakt.tv/movies/trending')
+    assert.equal(validatedAdopt.payload.SourceListId, 'movies/trending')
+    assert.equal(validatedAdopt.payload.OutputMode, 'collection')
+    assert.equal(validatedAdopt.payload.AdoptCollectionId, 'col-42')
+    assert.equal(validatedAdopt.payload.Overview, '更新后的合集简介')
+    assert.equal('AdoptCollectionId' in validatedAdopt.updatePayload, false)
+    assert.equal(validatedAdopt.updatePayload.Overview, '更新后的合集简介')
+  }
+})
+
+test('inferTraktChartCollectionType auto-switches collectionType and rejects mismatched Trakt charts', () => {
+  assert.equal(inferTraktChartCollectionType('https://trakt.tv/shows/trending'), 'tvshows')
+  assert.equal(inferTraktChartCollectionType('https://www.trakt.tv/shows/popular/'), 'tvshows')
+  assert.equal(inferTraktChartCollectionType('https://app.trakt.tv/shows/anticipated?page=1'), 'tvshows')
+  assert.equal(inferTraktChartCollectionType('trakt.tv/shows/boxoffice'), 'tvshows')
+  assert.equal(inferTraktChartCollectionType('shows/trending'), 'tvshows')
+  assert.equal(inferTraktChartCollectionType('shows/popular'), 'tvshows')
+  assert.equal(inferTraktChartCollectionType('shows/anticipated'), 'tvshows')
+
+  assert.equal(inferTraktChartCollectionType('https://trakt.tv/movies/trending'), 'movies')
+  assert.equal(inferTraktChartCollectionType('trakt.tv/movies/popular'), 'movies')
+  assert.equal(inferTraktChartCollectionType('movies/trending'), 'movies')
+  assert.equal(inferTraktChartCollectionType('movies/popular'), 'movies')
+  assert.equal(inferTraktChartCollectionType('movies/anticipated'), 'movies')
+
+  assert.equal(inferTraktChartCollectionType('https://trakt.tv/users/alex/lists/sci-fi'), null)
+  assert.equal(inferTraktChartCollectionType('users/alex/lists/shows'), null)
+  assert.equal(inferTraktChartCollectionType('https://trakt.tv/lists/98765'), null)
+  assert.equal(inferTraktChartCollectionType('https://example.com/shows/trending'), null)
+  assert.equal(inferTraktChartCollectionType('shows/not-a-chart'), null)
+
+  // Pasting an official Trakt TV chart URL into a new draft (defaulting to 'movies') auto-switches both provider & collectionType
+  const baseDraft = createExternalListDraft()
+  assert.equal(baseDraft.collectionType, 'movies')
+
+  const afterShowsChart = applyExternalListSourceInput(baseDraft, 'https://trakt.tv/shows/trending')
+  assert.equal(afterShowsChart.provider, 'trakt_list')
+  assert.equal(afterShowsChart.collectionType, 'tvshows')
+
+  // Pasting a user list preserves the current collectionType
+  const afterUserList = applyExternalListSourceInput(
+    afterShowsChart,
+    'https://trakt.tv/users/alex/lists/sci-fi',
+  )
+  assert.equal(afterUserList.provider, 'trakt_list')
+  assert.equal(afterUserList.collectionType, 'tvshows')
+
+  // Pasting an official Trakt movie chart switches collectionType back to 'movies'
+  const afterMoviesChart = applyExternalListSourceInput(
+    afterUserList,
+    'https://trakt.tv/movies/popular',
+  )
+  assert.equal(afterMoviesChart.provider, 'trakt_list')
+  assert.equal(afterMoviesChart.collectionType, 'movies')
+
+  // Preset application also auto-infers Trakt chart collectionType
+  const presetApplied = applyExternalListPreset(baseDraft, {
+    Id: 'trakt_trending_shows',
+    Name: 'Trakt 热门剧集',
+    Description: 'Trakt 实时热门剧集榜单',
+    Provider: 'trakt_list',
+    SourceUrl: 'https://trakt.tv/shows/trending',
+    SourceListId: 'shows/trending',
+    CollectionType: 'movies',
+    ShowMissingItems: true,
+  })
+  assert.equal(presetApplied.collectionType, 'tvshows')
+
+  // Validation rejects mismatched Trakt official chart & collectionType, while allowing exact match or 'mixed'
+  const mismatchedShows = validateExternalListDraft({
+    ...afterShowsChart,
+    name: 'Trakt 热门剧集',
+    collectionType: 'movies',
+  })
+  assert.equal(mismatchedShows.ok, false)
+  if (!mismatchedShows.ok) {
+    assert.ok(mismatchedShows.error.includes('剧集'))
+  }
+
+  const mismatchedMovies = validateExternalListDraft({
+    ...afterMoviesChart,
+    name: 'Trakt 热门电影',
+    collectionType: 'tvshows',
+  })
+  assert.equal(mismatchedMovies.ok, false)
+  if (!mismatchedMovies.ok) {
+    assert.ok(mismatchedMovies.error.includes('电影'))
+  }
+
+  assert.equal(
+    validateExternalListDraft({
+      ...afterShowsChart,
+      name: 'Trakt 热门剧集',
+      collectionType: 'tvshows',
+    }).ok,
+    true,
+  )
+  assert.equal(
+    validateExternalListDraft({
+      ...afterShowsChart,
+      name: 'Trakt 热门剧集（混合）',
+      collectionType: 'mixed',
+    }).ok,
+    true,
+  )
 })

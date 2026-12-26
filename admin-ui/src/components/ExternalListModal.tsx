@@ -1,15 +1,5 @@
 import { useEffect, useState, type FormEvent } from 'react'
-import {
-  Check,
-  Database,
-  Film,
-  Globe,
-  Layers,
-  Link2,
-  LoaderCircle,
-  Tv,
-  WandSparkles,
-} from 'lucide-react'
+import { Database, Globe, Layers, Link2, LoaderCircle, Sparkles, WandSparkles } from 'lucide-react'
 import {
   api,
   type ExternalList,
@@ -21,38 +11,32 @@ import {
 import { cn } from '../lib/utils'
 import {
   applyExternalListPreset,
+  applyExternalListSourceInput,
   AUTO_REFRESH_OPTIONS,
   createExternalListDraft,
   externalListOutputModeLabel,
   FALLBACK_EXTERNAL_LIST_PRESETS,
+  inferTraktChartCollectionType,
   validateExternalListDraft,
+  type ExternalListAdoptTarget,
   type ExternalListFormDraft,
 } from '../pages/externalListLogic'
-import type { VirtualCollectionType } from '../pages/virtualLibraryLogic'
 import { useFeedback } from './Feedback'
 import { Button } from './ui/button'
 import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from './ui/dialog'
-import { Field, Input } from './ui/input'
+import { Field, Input, Textarea } from './ui/input'
 import { AlertBanner, Badge } from './ui/primitives'
 import { Select } from './ui/select'
 import { SwitchRow } from './ui/switch'
+import { CollectionTypeChoice, SourceLibraryPicker } from '../pages/smart-curation/CurationFields'
 
 interface ExternalListModalProps {
   list?: ExternalList
+  adoptTarget?: ExternalListAdoptTarget
   physicalLibraries: Library[]
   onClose: () => void
   onSaved: () => void
 }
-
-const COLLECTION_OPTIONS: Array<{
-  value: VirtualCollectionType
-  label: string
-  icon: typeof Film
-}> = [
-  { value: 'movies', label: '电影', icon: Film },
-  { value: 'tvshows', label: '电视剧', icon: Tv },
-  { value: 'mixed', label: '电影与剧集', icon: Layers },
-]
 
 const REFRESH_SELECT_OPTIONS = AUTO_REFRESH_OPTIONS.map(option => ({
   value: String(option.value),
@@ -61,14 +45,19 @@ const REFRESH_SELECT_OPTIONS = AUTO_REFRESH_OPTIONS.map(option => ({
 
 export default function ExternalListModal({
   list,
+  adoptTarget,
   physicalLibraries,
   onClose,
   onSaved,
 }: ExternalListModalProps) {
   const { toast } = useFeedback()
   const isEditing = Boolean(list)
+  const isAdopting = !isEditing && Boolean(adoptTarget)
+  const outputModeLocked = isEditing || isAdopting
 
-  const [draft, setDraft] = useState<ExternalListFormDraft>(() => createExternalListDraft(list))
+  const [draft, setDraft] = useState<ExternalListFormDraft>(() =>
+    createExternalListDraft(list, adoptTarget),
+  )
   const [presets, setPresets] = useState<ExternalListPreset[]>(FALLBACK_EXTERNAL_LIST_PRESETS)
   const [activePresetId, setActivePresetId] = useState<string | null>(null)
   const [saving, setSaving] = useState(false)
@@ -95,22 +84,15 @@ export default function ExternalListModal({
     setDraft(current => ({ ...current, ...patch }))
   }
 
+  function handleSourceInputChange(raw: string) {
+    setError('')
+    setDraft(current => applyExternalListSourceInput(current, raw))
+  }
+
   function handleSelectPreset(preset: ExternalListPreset) {
     setActivePresetId(preset.Id)
     setError('')
     setDraft(current => applyExternalListPreset(current, preset))
-  }
-
-  function toggleSourceLibrary(libraryId: string) {
-    setDraft(current => {
-      const exists = current.sourceLibraryIds.includes(libraryId)
-      return {
-        ...current,
-        sourceLibraryIds: exists
-          ? current.sourceLibraryIds.filter(id => id !== libraryId)
-          : [...current.sourceLibraryIds, libraryId],
-      }
-    })
   }
 
   async function handleSubmit(event: FormEvent) {
@@ -130,11 +112,27 @@ export default function ExternalListModal({
       } else {
         const created = await api.createExternalList(validated.payload)
         if (created.LastError?.trim()) {
-          toast.info(`外部榜单已创建，但首次同步失败：${created.LastError}`)
+          toast.info(
+            isAdopting
+              ? `已接管合集，但首次同步失败：${created.LastError}`
+              : `外部榜单已创建，但首次同步失败：${created.LastError}`,
+          )
         } else if (created.TotalEntries > 0) {
-          toast.success(`外部榜单已创建，已入库 ${created.MatchedEntries} / ${created.TotalEntries} 条`)
+          toast.success(
+            isAdopting
+              ? `已接管合集并同步 ${created.MatchedEntries} / ${created.TotalEntries} 条`
+              : `外部榜单已创建，已入库 ${created.MatchedEntries} / ${created.TotalEntries} 条`,
+          )
         } else {
-          toast.success(validated.payload.SyncNow ? '外部榜单已创建并完成同步' : '外部榜单已创建')
+          toast.success(
+            isAdopting
+              ? validated.payload.SyncNow
+                ? '已接管合集并完成外部榜单同步'
+                : '已接管合集并绑定外部榜单'
+              : validated.payload.SyncNow
+                ? '外部榜单已创建并完成同步'
+                : '外部榜单已创建',
+          )
         }
       }
       onSaved()
@@ -163,6 +161,12 @@ export default function ExternalListModal({
       title: 'TMDB 公开片单',
       description: '粘贴片单 ID 或链接，复用已配置的 TMDB Key',
       icon: Database,
+    },
+    {
+      value: 'trakt_list',
+      title: 'Trakt 榜单',
+      description: '支持公开片单与热门榜，复用已配置的 Client ID',
+      icon: Sparkles,
     },
   ]
 
@@ -194,7 +198,11 @@ export default function ExternalListModal({
             <DialogTitle className="flex items-center gap-2">
               <Globe className="h-4 w-4 text-accent shrink-0" />
               <span className="truncate">
-                {list ? `编辑外部榜单 · ${list.Name}` : '新建外部榜单'}
+                {list
+                  ? `编辑外部榜单 · ${list.Name}`
+                  : adoptTarget
+                    ? `绑定外部榜单 · ${adoptTarget.name}`
+                    : '新建外部榜单'}
               </span>
             </DialogTitle>
           </DialogHeader>
@@ -203,6 +211,12 @@ export default function ExternalListModal({
         <form onSubmit={handleSubmit} className="flex-1 min-h-0 flex flex-col overflow-hidden">
           <div className="flex-1 min-h-0 overflow-y-auto px-6 py-5 space-y-5">
             {error && <AlertBanner tone="error">{error}</AlertBanner>}
+
+            {adoptTarget && !isEditing && (
+              <AlertBanner tone="info">
+                {`正在原地接管已有合集「${adoptTarget.name}」(#${adoptTarget.id})，保存后将保留原合集 ID 与已有封面并自动按外部榜单同步成员`}
+              </AlertBanner>
+            )}
 
             {!isEditing && (
               <div className="rounded-xl border border-line bg-canvas/40 p-4 space-y-3">
@@ -252,8 +266,19 @@ export default function ExternalListModal({
                 />
               </Field>
 
+              {draft.outputMode === 'collection' && (
+                <Field label="合集简介（可选）">
+                  <Textarea
+                    value={draft.overview}
+                    onChange={e => updateDraft({ overview: e.target.value })}
+                    placeholder="显示在客户端合集详情页的简介说明"
+                    disabled={saving}
+                  />
+                </Field>
+              )}
+
               <Field label="数据源">
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
                   {providerCards.map(item => {
                     const Icon = item.icon
                     const active = draft.provider === item.value
@@ -262,7 +287,17 @@ export default function ExternalListModal({
                         key={item.value}
                         type="button"
                         disabled={saving}
-                        onClick={() => updateDraft({ provider: item.value })}
+                        onClick={() => {
+                          setError('')
+                          const inferred =
+                            item.value === 'trakt_list'
+                              ? inferTraktChartCollectionType(draft.sourceUrl || draft.sourceListId)
+                              : null
+                          updateDraft({
+                            provider: item.value,
+                            ...(inferred ? { collectionType: inferred } : {}),
+                          })
+                        }}
                         className={cn(
                           'flex items-start gap-3 rounded-xl border p-3.5 text-left transition-colors',
                           active
@@ -291,12 +326,26 @@ export default function ExternalListModal({
               {draft.provider === 'mdblist' ? (
                 <Field
                   label="榜单地址 / 标识"
-                  hint="支持公开 JSON 链接（如 https://mdblist.com/lists/user/slug/json）、榜单页面链接或 user/slug 简写，免 API Key"
+                  hint="支持公开 JSON 链接（如 https://mdblist.com/lists/user/slug/json）、榜单页面链接或 user/slug 简写，免 API Key；粘贴 TMDB / Trakt 链接可自动切换数据源"
                 >
                   <Input
                     value={draft.sourceUrl}
-                    onChange={e => updateDraft({ sourceUrl: e.target.value })}
+                    onChange={e => handleSourceInputChange(e.target.value)}
                     placeholder="https://mdblist.com/lists/linaspurinis/top-250-movies/json 或 user/slug"
+                    className="font-mono text-xs"
+                    disabled={saving}
+                    required
+                  />
+                </Field>
+              ) : draft.provider === 'tmdb_list' ? (
+                <Field
+                  label="TMDB 片单 ID / 链接"
+                  hint="粘贴公开 TMDB 片单数字 ID 或页面链接，自动复用服务器已配置的 TMDB API Key"
+                >
+                  <Input
+                    value={draft.sourceListId}
+                    onChange={e => handleSourceInputChange(e.target.value)}
+                    placeholder="例如：8254123 或 https://www.themoviedb.org/list/8254123"
                     className="font-mono text-xs"
                     disabled={saving}
                     required
@@ -304,13 +353,13 @@ export default function ExternalListModal({
                 </Field>
               ) : (
                 <Field
-                  label="TMDB 片单 ID / 链接"
-                  hint="粘贴公开 TMDB 片单数字 ID 或页面链接，自动复用服务器已配置的 TMDB API Key"
+                  label="Trakt 榜单链接"
+                  hint="支持公开片单与官方热门榜单（复用「观影同步」中已配置的 Trakt Client ID）"
                 >
                   <Input
-                    value={draft.sourceListId}
-                    onChange={e => updateDraft({ sourceListId: e.target.value })}
-                    placeholder="例如：8254123 或 https://www.themoviedb.org/list/8254123"
+                    value={draft.sourceUrl}
+                    onChange={e => handleSourceInputChange(e.target.value)}
+                    placeholder="https://trakt.tv/users/用户名/lists/片单名 或 https://trakt.tv/movies/trending"
                     className="font-mono text-xs"
                     disabled={saving}
                     required
@@ -323,10 +372,14 @@ export default function ExternalListModal({
               <div className="text-[13px] font-semibold text-ink">展示形式与匹配范围</div>
 
               <Field label="输出形式">
-                {isEditing ? (
+                {outputModeLocked ? (
                   <div className="flex items-center gap-2.5 pt-0.5">
                     <Badge tone="accent">{externalListOutputModeLabel(draft.outputMode)}</Badge>
-                    <span className="text-xs text-ink-faint">输出形式在创建后固定，如需切换请新建榜单</span>
+                    <span className="text-xs text-ink-faint">
+                      {isAdopting
+                        ? '原地接管已有合集时固定为智能合集（BoxSet）'
+                        : '输出形式在创建后固定，如需切换请新建榜单'}
+                    </span>
                   </div>
                 ) : (
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
@@ -375,31 +428,11 @@ export default function ExternalListModal({
                 />
               </div>
 
-              <Field label="内容类型">
-                <div className="grid grid-cols-3 gap-2">
-                  {COLLECTION_OPTIONS.map(option => {
-                    const Icon = option.icon
-                    const active = draft.collectionType === option.value
-                    return (
-                      <button
-                        key={option.value}
-                        type="button"
-                        disabled={saving}
-                        onClick={() => updateDraft({ collectionType: option.value })}
-                        className={cn(
-                          'flex h-9 items-center justify-center gap-1.5 rounded-lg border px-2 text-xs font-medium transition-colors',
-                          active
-                            ? 'border-accent bg-accent-soft text-accent font-semibold'
-                            : 'border-line bg-surface text-ink-muted hover:border-line-strong hover:text-ink',
-                        )}
-                      >
-                        <Icon className="h-3.5 w-3.5 shrink-0" />
-                        <span className="truncate">{option.label}</span>
-                      </button>
-                    )
-                  })}
-                </div>
-              </Field>
+              <CollectionTypeChoice
+                value={draft.collectionType}
+                disabled={saving}
+                onChange={collectionType => updateDraft({ collectionType })}
+              />
 
               <Field
                 label="限定来源物理媒体库"
@@ -409,46 +442,13 @@ export default function ExternalListModal({
                     : `已限定 ${draft.sourceLibraryIds.length} 个物理媒体库参与匹配`
                 }
               >
-                {physicalLibraries.length === 0 ? (
-                  <div className="text-xs text-ink-faint">暂无物理媒体库</div>
-                ) : (
-                  <div className="flex flex-wrap gap-2">
-                    <button
-                      type="button"
-                      disabled={saving}
-                      onClick={() => updateDraft({ sourceLibraryIds: [] })}
-                      className={cn(
-                        'inline-flex h-8 items-center gap-1.5 rounded-full border px-3 text-xs font-medium transition-colors',
-                        draft.sourceLibraryIds.length === 0
-                          ? 'border-accent bg-accent-soft text-accent font-semibold'
-                          : 'border-line bg-surface text-ink-muted hover:border-line-strong hover:text-ink',
-                      )}
-                    >
-                      {draft.sourceLibraryIds.length === 0 && <Check className="h-3 w-3" />}
-                      全部有权限的物理媒体库
-                    </button>
-                    {physicalLibraries.map(item => {
-                      const selected = draft.sourceLibraryIds.includes(item.Id)
-                      return (
-                        <button
-                          key={item.Id}
-                          type="button"
-                          disabled={saving}
-                          onClick={() => toggleSourceLibrary(item.Id)}
-                          className={cn(
-                            'inline-flex h-8 items-center gap-1.5 rounded-full border px-3 text-xs font-medium transition-colors',
-                            selected
-                              ? 'border-accent bg-accent-soft text-accent font-semibold'
-                              : 'border-line bg-surface text-ink-muted hover:border-line-strong hover:text-ink',
-                          )}
-                        >
-                          {selected && <Check className="h-3 w-3" />}
-                          <span>{item.Name}</span>
-                        </button>
-                      )
-                    })}
-                  </div>
-                )}
+                <SourceLibraryPicker
+                  libraries={physicalLibraries}
+                  allLabel="全部有权限的物理媒体库"
+                  value={draft.sourceLibraryIds}
+                  disabled={saving}
+                  onChange={sourceLibraryIds => updateDraft({ sourceLibraryIds })}
+                />
               </Field>
             </div>
 

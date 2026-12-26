@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import type { PlaybackStatsSettings } from '../src/api.js'
+import { api, type PlaybackStatsSettings } from '../src/api.js'
 import {
   aggregatePlaybackMethods,
   expiredCleanupCutoff,
@@ -94,4 +94,30 @@ test('aggregatePlaybackMethods merges multiple Transcode* methods under a single
     { Label: '直接播放', Count: 10 },
     { Label: '直接串流', Count: 4 },
   ])
+})
+
+test('playback queries keep zero values, omit empty filters and use generated field names', async () => {
+  const storage = Object.getOwnPropertyDescriptor(globalThis, 'localStorage')
+  const originalFetch = globalThis.fetch
+  const urls: string[] = []
+  try {
+    Object.defineProperty(globalThis, 'localStorage', {
+      configurable: true,
+      value: { getItem: () => 'test' },
+    })
+    globalThis.fetch = async url => {
+      urls.push(String(url))
+      return new Response('{}')
+    }
+    await api.getPlaybackStatsSummary({ Days: 7, UserId: '', TzOffsetMinutes: 0 })
+    await api.getPlaybackStatsHistory({ Search: 'a b', StartIndex: 0, Limit: null, Device: undefined })
+    assert.deepEqual(urls, [
+      '/Linlang/PlaybackStats/Summary?Days=7&TzOffsetMinutes=0',
+      '/Linlang/PlaybackStats/History?Search=a+b&StartIndex=0',
+    ])
+  } finally {
+    globalThis.fetch = originalFetch
+    if (storage) Object.defineProperty(globalThis, 'localStorage', storage)
+    else Reflect.deleteProperty(globalThis, 'localStorage')
+  }
 })

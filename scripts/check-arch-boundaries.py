@@ -12,6 +12,11 @@ import tomllib
 from itertools import pairwise
 from pathlib import Path
 
+try:
+    from rust_lex import arguments, attributes, delimiter_pairs, skip_test_item, test_only, tokens
+except ModuleNotFoundError:  # Loaded from the repository root by unittest.
+    from scripts.rust_lex import arguments, attributes, delimiter_pairs, skip_test_item, test_only, tokens
+
 ROOT = Path(__file__).resolve().parents[1]
 # Post-extraction baseline in crates/emby-api/src/routes/ (down from 12 to 7).
 MAX_API_ROUTE_COMPLEXITY_EXEMPTIONS = 7
@@ -165,108 +170,13 @@ def manifest_violations(root: Path):
                 yield path, line, rule, f"{crate} must not depend on {package}{alias}"
 
 
-# Keep tokenization in sync with check-runtime-guards.py. Literals are opaque
-# tokens so braces, comment delimiters and attributes in them have no effect.
-COMMENT_DELIMITER = re.compile(r"/\*|\*/")
-TOKEN = re.compile(
-    r"""//[^\n]* | /\*
-    | (?P<literal>
-        [bc]?r(?P<hashes>\#*)".*?"(?P=hashes)
-        | [bc]?"(?:[^"\\]|\\.)*"
-        | b?'(?:[^'\\\n]|\\(?:x\w{2}|u\{[\da-fA-F_]+\}|.))'
-      )
-    | (?:r\#)?\w+ | :: | \S
-    """,
-    re.VERBOSE | re.DOTALL,
-)
-
-
-def comment_end(source: str, start: int) -> int:
-    """Rust block comments can nest, even inside doc comments."""
-    depth = 1
-    for delimiter in COMMENT_DELIMITER.finditer(source, start):
-        depth += 1 if delimiter[0] == "/*" else -1
-        if not depth:
-            return delimiter.end()
-    return len(source)
-
-
 def lex(source: str) -> tuple[list[str], list[int]]:
     words, lines = [], []
-    pos, line = 0, 1
-    while match := TOKEN.search(source, pos):
-        line += source.count("\n", pos, match.start())
-        word = match[0]
-        pos = match.end()
-        if word == "/*":
-            pos = comment_end(source, pos)
-        elif not word.startswith("//"):
-            # Keep the opaque literal for resolving #[path = "..."] modules.
-            words.append(word if match["literal"] else word.removeprefix("r#"))
+    for word, line, _, _ in tokens(source):
+        if not word.startswith("//"):
+            words.append(word)
             lines.append(line)
-        line += source.count("\n", match.start(), pos)
     return words, lines
-
-
-def delimiter_pairs(words: list[str]) -> dict[int, int]:
-    stack, pairs = [], {}
-    for i, word in enumerate(words):
-        if word in ("(", "[", "{"):
-            stack.append(i)
-        elif word in (")", "]", "}") and stack:
-            pairs[stack.pop()] = i
-    return pairs
-
-
-def arguments(attr: list[str]):
-    """Split an attribute or cfg predicate at top-level commas."""
-    depth, start = 0, 2
-    for i in range(start, len(attr)):
-        if depth == 0 and attr[i] in (",", ")"):
-            if start < i:
-                yield attr[start:i]
-            start = i + 1
-        elif attr[i] == "(":
-            depth += 1
-        elif attr[i] == ")":
-            depth -= 1
-
-
-def test_only(expr: list[str]) -> bool:
-    """Skip only predicates that require test, never not(test) or any(test, unix)."""
-    if expr[:2] in (["cfg", "("], ["all", "("]):
-        return any(map(test_only, arguments(expr)))
-    if expr[:2] == ["any", "("]:
-        return all(map(test_only, arguments(expr)))
-    return expr == ["test"]
-
-
-def attributes(
-    words: list[str], pairs: dict[int, int], i: int
-) -> tuple[int, list[tuple[int, bool, list[str]]]]:
-    """Read all attributes together so cfg(test) applies regardless of order."""
-    attrs = []
-    while words[i:i + 1] == ["#"]:
-        inner = words[i + 1:i + 2] == ["!"]
-        if attrs and attrs[0][1] != inner:
-            break  # Inner attributes and the next item's attributes have different scopes.
-        bracket = i + 1 + inner
-        if words[bracket:bracket + 1] != ["["] or bracket not in pairs:
-            break
-        end = pairs[bracket]
-        attrs.append((i, inner, words[bracket + 1:end]))
-        i = end + 1
-    return i, attrs
-
-
-def skip_test_item(words: list[str], pairs: dict[int, int], i: int, inner: bool) -> int:
-    if inner:  # #![cfg(test)] covers the rest of the enclosing scope.
-        while i < len(words) and words[i] != "}":
-            i = pairs.get(i, i) + 1
-        return i
-    while i < len(words) and words[i] not in ("{", ";", "}"):
-        i = pairs.get(i, i) + 1
-    return pairs.get(i, i) + 1
 
 
 def complexity_exemptions(attr: list[str]) -> int:

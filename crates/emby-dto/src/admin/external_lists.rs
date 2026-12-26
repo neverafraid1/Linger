@@ -10,6 +10,7 @@ pub enum ExternalListProviderDto {
     #[default]
     Mdblist,
     TmdbList,
+    TraktList,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -33,6 +34,9 @@ pub struct ExternalListDto {
     pub output_mode: ExternalListOutputModeDto,
     pub target_library_id: Option<String>,
     pub target_collection_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts-bindings", ts(optional = nullable))]
+    pub overview: Option<String>,
     pub show_missing_items: bool,
     pub collection_type: String,
     pub source_library_ids: Vec<String>,
@@ -64,6 +68,12 @@ pub struct CreateExternalListRequest {
     pub source_url: String,
     pub source_list_id: String,
     pub output_mode: ExternalListOutputModeDto,
+    #[serde(default)]
+    #[cfg_attr(feature = "ts-bindings", ts(optional = nullable))]
+    pub overview: Option<String>,
+    #[serde(default, deserialize_with = "super::deserialize_opt_media_id_str")]
+    #[cfg_attr(feature = "ts-bindings", ts(optional = nullable))]
+    pub adopt_collection_id: Option<String>,
     pub show_missing_items: bool,
     pub collection_type: String,
     #[serde(default, deserialize_with = "super::deserialize_media_id_vec")]
@@ -84,6 +94,8 @@ impl Default for CreateExternalListRequest {
             source_url: String::new(),
             source_list_id: String::new(),
             output_mode: ExternalListOutputModeDto::VirtualLibrary,
+            overview: None,
+            adopt_collection_id: None,
             show_missing_items: false,
             collection_type: "mixed".into(),
             source_library_ids: Vec::new(),
@@ -104,6 +116,9 @@ pub struct UpdateExternalListRequest {
     pub provider: ExternalListProviderDto,
     pub source_url: String,
     pub source_list_id: String,
+    #[serde(default)]
+    #[cfg_attr(feature = "ts-bindings", ts(optional = nullable))]
+    pub overview: Option<String>,
     pub show_missing_items: bool,
     pub collection_type: String,
     #[serde(default, deserialize_with = "super::deserialize_media_id_vec")]
@@ -122,6 +137,7 @@ impl Default for UpdateExternalListRequest {
             provider: ExternalListProviderDto::Mdblist,
             source_url: String::new(),
             source_list_id: String::new(),
+            overview: None,
             show_missing_items: false,
             collection_type: "mixed".into(),
             source_library_ids: Vec::new(),

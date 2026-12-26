@@ -10,11 +10,8 @@ use emby_core::error::{AppError, AppResult};
 use tracing::{debug, info, warn};
 use uuid::Uuid;
 
-use crate::bif::{
-    can_attempt_vulkan_tonemap, ffprobe_json_has_hdr_video, mark_vulkan_tonemap_disabled,
-    software_zscale_tonemap_filter, vulkan_libplacebo_tonemap_filter,
-};
 use crate::process::media_command;
+use crate::thumbnail::{self, ffprobe_json_has_hdr_video};
 
 const FFPROBE_TIMEOUT: Duration = Duration::from_secs(60);
 const CHAPTER_FRAME_TIMEOUT: Duration = Duration::from_secs(90);
@@ -33,13 +30,6 @@ pub struct ChapterInfo {
     pub image_path: Option<PathBuf>,
     /// Image tag (hash of the image file)
     pub image_tag: Option<String>,
-}
-
-/// Extract chapter information from a media file using ffprobe.
-pub async fn probe_chapters(ffprobe_path: &Path, media_path: &Path) -> AppResult<Vec<ChapterInfo>> {
-    probe_chapters_and_hdr(ffprobe_path, media_path)
-        .await
-        .map(|(chapters, _)| chapters)
 }
 
 async fn probe_chapters_and_hdr(
@@ -146,9 +136,7 @@ async fn run_chapter_ffmpeg_once(
         "-filter_threads",
         "1",
     ]);
-    if use_vulkan {
-        command.args(["-init_hw_device", "vulkan=vk", "-filter_hw_device", "vk"]);
-    }
+    thumbnail::configure_vulkan(&mut command, use_vulkan);
     command
         .args(["-ss", seek_time, "-i"])
         .arg(media_path)
@@ -193,126 +181,47 @@ async fn extract_single_chapter_frame(
     ));
     let plain_filter = format!("scale={CHAPTER_THUMBNAIL_WIDTH}:-1");
 
-    let succeeded = if !is_hdr {
-        match run_chapter_ffmpeg_once(
-            ffmpeg_path,
-            media_path,
-            &seek_time,
-            &plain_filter,
-            false,
-            &tmp_path,
-        )
-        .await
-        {
-            Ok(status) if status.success() && staged_frame_is_nonempty(&tmp_path).await => true,
-            Ok(status) => {
-                warn!("Chapter {chapter_index}: ffmpeg exited with {status}");
-                false
+    let succeeded = thumbnail::extract(
+        is_hdr,
+        CHAPTER_THUMBNAIL_WIDTH,
+        None,
+        plain_filter,
+        |filter, vulkan, last| {
+            let seek_time = seek_time.clone();
+            let tmp_path = tmp_path.clone();
+            async move {
+                match run_chapter_ffmpeg_once(
+                    ffmpeg_path,
+                    media_path,
+                    &seek_time,
+                    &filter,
+                    vulkan,
+                    &tmp_path,
+                )
+                .await
+                {
+                    Ok(status) if status.success() && staged_frame_is_nonempty(&tmp_path).await => {
+                        return Ok(true);
+                    }
+                    Ok(status) if last => {
+                        warn!("Chapter {chapter_index}: ffmpeg exited with {status}")
+                    }
+                    Err(err) if last => warn!("Chapter {chapter_index}: {err}"),
+                    _ => {}
+                }
+                let _ = tokio::fs::remove_file(&tmp_path).await;
+                Ok(false)
             }
-            Err(err) => {
-                warn!("Chapter {chapter_index}: {err}");
-                false
-            }
-        }
-    } else {
-        extract_hdr_chapter_frame(
-            ffmpeg_path,
-            media_path,
-            chapter_index,
-            &seek_time,
-            &plain_filter,
-            &tmp_path,
-        )
-        .await
-    };
-
-    if succeeded {
-        if tokio::fs::rename(&tmp_path, img_path).await.is_ok() {
-            debug!("Chapter {chapter_index}: extracted image at {start_time_secs}s");
-            return true;
-        }
-        let _ = tokio::fs::remove_file(&tmp_path).await;
-        false
-    } else {
-        let _ = tokio::fs::remove_file(&tmp_path).await;
-        false
-    }
-}
-
-async fn extract_hdr_chapter_frame(
-    ffmpeg_path: &Path,
-    media_path: &Path,
-    chapter_index: usize,
-    seek_time: &str,
-    plain_filter: &str,
-    tmp_path: &Path,
-) -> bool {
-    let mut vulkan_failed = false;
-    if can_attempt_vulkan_tonemap().await {
-        let vk_filter = vulkan_libplacebo_tonemap_filter(CHAPTER_THUMBNAIL_WIDTH, None);
-        if let Ok(status) = run_chapter_ffmpeg_once(
-            ffmpeg_path,
-            media_path,
-            seek_time,
-            &vk_filter,
-            true,
-            tmp_path,
-        )
-        .await
-            && status.success()
-            && staged_frame_is_nonempty(tmp_path).await
-        {
-            return true;
-        }
-        vulkan_failed = true;
-        let _ = tokio::fs::remove_file(tmp_path).await;
-    }
-
-    let sw_filter = software_zscale_tonemap_filter(CHAPTER_THUMBNAIL_WIDTH, None);
-    if let Ok(status) = run_chapter_ffmpeg_once(
-        ffmpeg_path,
-        media_path,
-        seek_time,
-        &sw_filter,
-        false,
-        tmp_path,
+        },
     )
     .await
-        && status.success()
-        && staged_frame_is_nonempty(tmp_path).await
-    {
-        if vulkan_failed {
-            mark_vulkan_tonemap_disabled();
-        }
+    .unwrap_or(false);
+    if succeeded && tokio::fs::rename(&tmp_path, img_path).await.is_ok() {
+        debug!("Chapter {chapter_index}: extracted image at {start_time_secs}s");
         return true;
     }
-    let _ = tokio::fs::remove_file(tmp_path).await;
-
-    match run_chapter_ffmpeg_once(
-        ffmpeg_path,
-        media_path,
-        seek_time,
-        plain_filter,
-        false,
-        tmp_path,
-    )
-    .await
-    {
-        Ok(status) if status.success() && staged_frame_is_nonempty(tmp_path).await => {
-            if vulkan_failed {
-                mark_vulkan_tonemap_disabled();
-            }
-            true
-        }
-        Ok(status) => {
-            warn!("Chapter {chapter_index}: ffmpeg exited with {status}");
-            false
-        }
-        Err(err) => {
-            warn!("Chapter {chapter_index}: {err}");
-            false
-        }
-    }
+    let _ = tokio::fs::remove_file(&tmp_path).await;
+    false
 }
 
 /// Extract thumbnail images for all chapters.

@@ -1,4 +1,4 @@
-import { useEffect, useState, useCallback } from 'react'
+import { useState } from 'react'
 import { MonitorSmartphone, Pause, Play, Send, SlidersHorizontal, Square, Volume2, VolumeX } from 'lucide-react'
 import { api, type Session } from '../api'
 import { useFeedback } from '../components/Feedback'
@@ -7,7 +7,7 @@ import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from '
 import { Field, Input, Textarea } from '../components/ui/input'
 import { AlertBanner, Badge, Card, EmptyState, LoadingState, PageHeader } from '../components/ui/primitives'
 import { formatDuration, formatRelativeTime } from '../lib/format'
-import { getCachedView, setCachedView } from '../lib/viewCache'
+import { useCachedList } from '../lib/useCachedList'
 import { cn } from '../lib/utils'
 
 const SESSIONS_CACHE_KEY = 'page:sessions'
@@ -33,7 +33,7 @@ function SessionControlModal({
       toast.success('指令已发送')
       onDone()
     } catch (error) {
-      toast.error(error instanceof Error ? error.message : '发送失败')
+      toast.exception(error, '发送失败')
     } finally {
       setSending('')
     }
@@ -121,27 +121,10 @@ function SessionControlModal({
 }
 
 export default function SessionsPage() {
-  const cached = getCachedView<Session[]>(SESSIONS_CACHE_KEY)
-  const [sessions, setSessions] = useState<Session[]>(() => cached || [])
-  const [loading, setLoading] = useState(!cached)
-  const [hasLoaded, setHasLoaded] = useState(Boolean(cached))
-  const [error, setError] = useState('')
+  const { items: sessions, loading, hasLoaded, error, load } = useCachedList(SESSIONS_CACHE_KEY, {
+    fetchList: api.getSessions,
+  })
   const [controlledSession, setControlledSession] = useState<Session | null>(null)
-
-  const loadSessions = useCallback(() => {
-    setLoading(true)
-    setError('')
-    api.getSessions()
-      .then(list => {
-        setSessions(list)
-        setCachedView(SESSIONS_CACHE_KEY, list)
-        setHasLoaded(true)
-      })
-      .catch(e => setError(e instanceof Error ? e.message : '加载失败'))
-      .finally(() => setLoading(false))
-  }, [])
-
-  useEffect(() => { loadSessions() }, [loadSessions])
 
   return (
     <div>
@@ -149,7 +132,7 @@ export default function SessionsPage() {
         title="活跃会话"
         count={sessions.length}
         actions={
-          <RefreshButton onClick={loadSessions} spinning={loading} disabled={loading} />
+          <RefreshButton onClick={() => void load()} spinning={loading} disabled={loading} />
         }
       />
 
@@ -236,7 +219,7 @@ export default function SessionsPage() {
         <SessionControlModal
           session={controlledSession}
           onClose={() => setControlledSession(null)}
-          onDone={loadSessions}
+          onDone={load}
         />
       )}
     </div>

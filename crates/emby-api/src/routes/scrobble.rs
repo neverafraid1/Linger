@@ -181,20 +181,7 @@ async fn poll_device_code(
         .poll_device_flow(&state.inner, user_id, provider)
         .await
         .map_err(|err| err.into_api_error())?;
-    let status = match result.status.as_str() {
-        "pending" => ScrobbleDevicePollStatus::Pending,
-        "authorized" => ScrobbleDevicePollStatus::Authorized,
-        "expired" => ScrobbleDevicePollStatus::Expired,
-        "denied" => ScrobbleDevicePollStatus::Denied,
-        "not_found" => ScrobbleDevicePollStatus::NotFound,
-        "error" => ScrobbleDevicePollStatus::Error,
-        _ => {
-            return Err(AppError::InternalError(
-                "Unknown scrobble device poll status".into(),
-            ));
-        }
-    };
-    if status == ScrobbleDevicePollStatus::Authorized {
+    if result.status == ScrobbleDevicePollStatus::Authorized {
         if let Err(err) = state.scrobble.reload(&state.inner).await {
             tracing::warn!(%err, "Failed to reload scrobble cache after authorization");
         }
@@ -206,12 +193,7 @@ async fn poll_device_code(
             .scrobble
             .push_log(user_id, provider, "oauth.connect", true, detail);
     }
-    Ok(Json(ScrobbleDevicePollResult {
-        status,
-        interval: result.interval,
-        remote_username: result.remote_username,
-        error: result.error,
-    }))
+    Ok(Json(result))
 }
 
 async fn disconnect_account(

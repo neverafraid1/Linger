@@ -355,19 +355,19 @@ fn metadata_writer_errors_keep_reference_emby_text_and_statuses() {
 #[test]
 fn empty_local_metadata_order_keeps_emby_nfo_default_enabled() {
     let defaults = json!({ "DisabledLocalMetadataReaders": [] });
-    assert!(scrape_options_from_library_options(&defaults, "Movie").read_local_metadata);
+    assert!(ScrapeOptions::from_library_options(&defaults, "Movie").read_local_metadata);
 
     let explicitly_disabled = json!({
         "DisabledLocalMetadataReaders": ["Nfo"],
         "LocalMetadataReaderOrder": []
     });
     assert!(
-        !scrape_options_from_library_options(&explicitly_disabled, "Movie").read_local_metadata
+        !ScrapeOptions::from_library_options(&explicitly_disabled, "Movie").read_local_metadata
     );
 
     let different_reader_only = json!({ "LocalMetadataReaderOrder": ["Other"] });
     assert!(
-        !scrape_options_from_library_options(&different_reader_only, "Movie").read_local_metadata
+        !ScrapeOptions::from_library_options(&different_reader_only, "Movie").read_local_metadata
     );
 }
 
@@ -382,7 +382,7 @@ fn explicit_empty_fetchers_remain_disabled_for_manual_metadata_actions() {
             "ImageFetcherOrder": []
         }]
     });
-    let scrape_options = scrape_options_from_library_options(&options, "Movie");
+    let scrape_options = ScrapeOptions::from_library_options(&options, "Movie");
 
     assert!(scrape_options.metadata_fetchers_configured);
     assert!(scrape_options.metadata_fetcher_order.is_empty());
@@ -398,11 +398,15 @@ fn explicit_empty_fetchers_remain_disabled_for_manual_metadata_actions() {
 }
 
 #[test]
-fn configured_source_priority_follows_library_metadata_order() {
-    let configured = vec!["TheTVDB".into(), "TheMovieDb".into()];
-    assert_eq!(configured_source_priority("TheTvDb", &configured, 3), 2);
-    assert_eq!(configured_source_priority("TheMovieDb", &configured, 2), 3);
-    assert_eq!(configured_source_priority("FanArt", &configured, 4), 4);
+fn configured_source_order_recognizes_provider_aliases() {
+    let order = remote_image_provider_order(&["The TVDB".into(), "TheMovieDb".into()], false);
+    assert_eq!(
+        order
+            .iter()
+            .map(|provider| provider.name())
+            .collect::<Vec<_>>(),
+        ["TheTVDB", "TheMovieDb"]
+    );
 }
 
 #[test]
@@ -683,7 +687,7 @@ fn bangumi_manual_identification_and_scrape_options() {
             "ImageFetcherOrder": ["TheMovieDb"]
         }]
     });
-    let mut series_opts = scrape_options_from_library_options(&lib_opts, "Series");
+    let mut series_opts = ScrapeOptions::from_library_options(&lib_opts, "Series");
     include_bangumi_in_scrape_options(&mut series_opts, "Series");
     assert_eq!(
         series_opts.metadata_fetcher_order,
@@ -691,7 +695,7 @@ fn bangumi_manual_identification_and_scrape_options() {
     );
     assert_eq!(series_opts.image_fetcher_order, ["Bangumi", "TheMovieDb"]);
 
-    let mut episode_opts = scrape_options_from_library_options(&lib_opts, "Episode");
+    let mut episode_opts = ScrapeOptions::from_library_options(&lib_opts, "Episode");
     include_bangumi_in_scrape_options(&mut episode_opts, "Episode");
     assert_eq!(
         episode_opts.metadata_fetcher_order,

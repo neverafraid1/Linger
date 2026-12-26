@@ -5,13 +5,12 @@ use std::time::{Duration, Instant};
 use chrono::Utc;
 use emby_core::{concurrency::lock_unpoisoned, redaction::redact_log_text};
 use emby_dto::admin::{DirectLinkConfigView, DirectLinkLogEntry, DirectLinkTestResult};
-use reqwest::header::HeaderValue;
 use reqwest::{Client, Response, StatusCode};
 use serde::Deserialize;
 use serde_json::json;
 
 use super::cache::{Cache, clamped_ttl};
-use super::config::{checked_headers, http_url};
+use super::config::http_url;
 use super::{
     CONFIG_UNAVAILABLE, DirectLinkConfig, DirectLinkContext, DirectLinkLoadFailure,
     DirectLinkRequestType, DirectLinkResolution, Redirect, ResolvedDirectLink, ResolverResult,
@@ -304,28 +303,8 @@ fn decode(config: &DirectLinkConfig, body: &[u8]) -> ResolverResult {
         return Ok(None);
     }
     let parsed = http_url(&url).map_err(|_| "Invalid redirect URL")?;
-    let url = if url.is_ascii() && HeaderValue::from_str(&url).is_ok() {
-        url
-    } else {
-        // Non-ASCII URLs (e.g. unescaped CJK filenames) break HTTP Location
-        // header interoperability; keep ASCII URLs verbatim and percent-encode
-        // only when needed to produce a valid ASCII Location header.
-        let encoded = parsed.as_str().to_owned();
-        if encoded.len() > MAX_URL_BYTES {
-            return Err("Redirect URL exceeds 8192 bytes".into());
-        }
-        if !encoded.is_ascii() || HeaderValue::from_str(&encoded).is_err() {
-            return Err("Invalid redirect URL".into());
-        }
-        encoded
-    };
-    let headers = response.headers.unwrap_or_default();
-    checked_headers(&headers, true)?;
     Ok(Some(Arc::new(Redirect {
-        link: ResolvedDirectLink {
-            url,
-            headers: headers.into_iter().collect(),
-        },
+        link: ResolvedDirectLink::from_url(&url, &parsed, &response.headers.unwrap_or_default())?,
         target_host: parsed.origin().ascii_serialization(),
         ttl_seconds: clamped_ttl(config, response.ttl_seconds),
     })))
@@ -488,10 +467,10 @@ mod tests {
         let mut mock = MockResolver::start(200, &body.to_string(), 0).await;
         let service = DirectLinkService::new();
         service.apply_config(mock.config());
-        let expected = DirectLinkResolution::Redirect(ResolvedDirectLink {
-            url: SIGNED_URL.into(),
-            headers: vec![("X-Test".into(), "ok".into())],
-        });
+        let expected = DirectLinkResolution::Redirect(
+            ResolvedDirectLink::new(SIGNED_URL, &HashMap::from([("X-Test".into(), "ok".into())]))
+                .unwrap(),
+        );
         assert_eq!(service.resolve(context()).await, expected);
         let seek = DirectLinkContext {
             range: Some("bytes=100-".into()),
@@ -612,7 +591,7 @@ mod tests {
         .unwrap();
         for result in results {
             assert!(
-                matches!(result, DirectLinkResolution::Redirect(link) if link.url == SIGNED_URL)
+                matches!(result, DirectLinkResolution::Redirect(link) if link.location.to_str().unwrap() == SIGNED_URL)
             );
         }
         assert_eq!(mock.requests.len(), 1);
@@ -729,6 +708,13 @@ mod tests {
     #[tokio::test]
     async fn invalid_bodies_status_redirects_and_timeouts_short_cache_only_on_fallback() {
         check_policies(200, "{malformed secret", 0, false).await;
+        check_policies(
+            200,
+            r#"{"url":"https://cdn.example/video","headers":{"Location":"override"}}"#,
+            0,
+            false,
+        )
+        .await;
         check_policies(200, r#"["https://example.com",600,false,{}]"#, 0, false).await;
         check_policies(200, &format!("{{}}{}", " ".repeat(65_535)), 0, false).await;
         check_policies(0, "", 0, false).await;
@@ -904,16 +890,20 @@ mod tests {
         let DirectLinkResolution::Redirect(link) = resolution else {
             panic!("expected redirect, got {resolution:?}");
         };
-        assert!(link.url.is_ascii() && HeaderValue::from_str(&link.url).is_ok());
+        assert!(link.location.is_sensitive());
         assert!(
-            link.url
+            link.location
+                .to_str()
+                .unwrap()
                 .starts_with("https://cdn.example.com/%E7%94%B5%E5%BD%B1/")
         );
         assert!(
-            link.url
+            link.location
+                .to_str()
+                .unwrap()
                 .contains("filename=%E6%B5%81%E6%B5%AA%E5%9C%B0%E7%90%832.mkv")
         );
-        assert!(link.url.contains("sign=secret"));
+        assert!(link.location.to_str().unwrap().contains("sign=secret"));
         assert!(!format!("{:?}", service.logs()).contains("secret"));
 
         // Already-valid ASCII presigned URLs stay byte-for-byte verbatim.
@@ -924,7 +914,7 @@ mod tests {
         let DirectLinkResolution::Redirect(ascii_link) = service.resolve(context()).await else {
             panic!("expected ASCII redirect");
         };
-        assert_eq!(ascii_link.url, ascii_signed);
+        assert_eq!(ascii_link.location.to_str().unwrap(), ascii_signed);
 
         // Non-ASCII URLs that expand past MAX_URL_BYTES after percent-encoding fail cleanly.
         let oversized_cjk = format!("https://cdn.example.com/{}", "中".repeat(1000));

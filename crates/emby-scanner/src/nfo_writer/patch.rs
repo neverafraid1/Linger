@@ -4,20 +4,7 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 
 use quick_xml::{Reader, events::Event};
 
-use crate::nfo::{NfoActor, field_locked, parse_str};
-
-const MANAGED_PROVIDER_TAGS: [&str; 10] = [
-    "tmdbid",
-    "tmdb",
-    "imdbid",
-    "imdb",
-    "tvdbid",
-    "tvdb",
-    "bangumiid",
-    "bangumi",
-    "bgmid",
-    "bgm",
-];
+use crate::nfo::{NfoActor, PROVIDERS, field_locked, managed_provider, managed_tags, parse_str};
 
 struct Child<'a> {
     name: String,
@@ -140,15 +127,14 @@ fn managed_provider_identity_changed(
     existing_ids: &HashMap<String, String>,
     generated_ids: &HashMap<String, String>,
 ) -> bool {
-    const PROVIDERS: [&str; 4] = ["Tmdb", "Imdb", "Tvdb", "Bangumi"];
     let has_generated = PROVIDERS
         .iter()
-        .any(|key| generated_ids.get(*key).is_some_and(|v| !v.is_empty()));
+        .any(|p| generated_ids.get(p.key).is_some_and(|v| !v.is_empty()));
     if !has_generated {
         return false;
     }
     PROVIDERS.iter().any(
-        |key| match (existing_ids.get(*key), generated_ids.get(*key)) {
+        |p| match (existing_ids.get(p.key), generated_ids.get(p.key)) {
             (Some(old), Some(new)) => !old.eq_ignore_ascii_case(new),
             (Some(_), None) => true,
             _ => false,
@@ -167,17 +153,7 @@ fn is_managed_uniqueid_element(xml: &str) -> bool {
                     .find(|attr| attr.key.as_ref().eq_ignore_ascii_case(b"type"))
                     .is_some_and(|attr| {
                         let provider = String::from_utf8_lossy(attr.value.as_ref());
-                        matches!(
-                            provider.trim().to_ascii_lowercase().as_str(),
-                            "tmdb"
-                                | "themoviedb"
-                                | "imdb"
-                                | "tvdb"
-                                | "thetvdb"
-                                | "bangumi"
-                                | "bgm"
-                                | "bgm.tv"
-                        )
+                        managed_provider(provider.trim()).is_some()
                     });
             }
             Ok(Event::Comment(_)) => continue,
@@ -210,11 +186,9 @@ fn patch(
 
     let replace_provider_ids = !actor
         && !field_locked(locks, "providerids")
-        && MANAGED_PROVIDER_TAGS
-            .iter()
-            .any(|tag| fields.contains_key(*tag));
+        && managed_tags().any(|tag| fields.contains_key(tag));
     if replace_provider_ids {
-        for tag in MANAGED_PROVIDER_TAGS {
+        for tag in managed_tags() {
             fields.entry(tag.to_owned()).or_default();
         }
     }
@@ -238,11 +212,7 @@ fn patch(
         {
             remove_element(&mut out, item.xml, after);
         } else if item.name == "set"
-            || (actor
-                && matches!(
-                    item.name.as_str(),
-                    "thumb" | "tmdbid" | "imdbid" | "tvdbid" | "bangumiid"
-                ))
+            || (actor && (item.name == "thumb" || PROVIDERS.iter().any(|p| p.tag == item.name)))
         {
             fields.remove(&item.name);
             out.push_str(item.xml);

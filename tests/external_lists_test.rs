@@ -2306,3 +2306,196 @@ async fn external_list_discovery_endpoints_sorting_filters_series_played_and_vli
     let _ = emby_db::repo::users::delete(&pool, admin_id).await;
     mock_handle.abort();
 }
+
+#[tokio::test]
+#[ignore = "需要 PostgreSQL（运行时加 --include-ignored）"]
+async fn external_list_trakt_provider_and_adopt_existing_collection() {
+    let app = TestApp::spawn().await;
+    let pool = test_pool().await;
+    let suffix = &Uuid::new_v4().simple().to_string()[..8];
+
+    let (admin_id, admin_token, _) = app
+        .create_and_login_user(&pool, &format!("el_trakt_adm_{suffix}"), true)
+        .await;
+    let movie_lib = insert_test_library(&pool, &format!("ElTraktLib_{suffix}"), "movies").await;
+
+    let tmdb_1 = unique_tmdb_id();
+    let tmdb_2 = unique_tmdb_id();
+    let m1_id = insert_movie_with_tmdb(
+        &pool,
+        movie_lib,
+        &format!("TraktSciFi_1_{suffix}"),
+        &tmdb_1.to_string(),
+        None,
+        2023,
+        suffix,
+    )
+    .await;
+    let m2_id = insert_movie_with_tmdb(
+        &pool,
+        movie_lib,
+        &format!("TraktSciFi_2_{suffix}"),
+        &tmdb_2.to_string(),
+        None,
+        2024,
+        suffix,
+    )
+    .await;
+
+    // Pre-existing imported static collection to adopt in-place
+    let pre_col_id = emby_db::repo::collections::insert_with_items(
+        &pool,
+        &format!("漫威静态导入_{suffix}"),
+        None,
+        &[m1_id],
+        false,
+    )
+    .await
+    .unwrap();
+
+    let trakt_items = json!([
+        {
+            "rank": 1,
+            "type": "movie",
+            "movie": {
+                "title": "SciFi Two",
+                "year": 2024,
+                "rating": 8.7,
+                "overview": "Second movie ranked first on Trakt.",
+                "ids": { "trakt": 1002, "tmdb": tmdb_2, "imdb": "tt7654321" }
+            }
+        },
+        {
+            "rank": 2,
+            "type": "movie",
+            "movie": {
+                "title": "SciFi One",
+                "year": 2023,
+                "rating": 8.3,
+                "overview": "First movie ranked second on Trakt.",
+                "ids": { "trakt": 1001, "tmdb": tmdb_1, "imdb": "tt1234567" }
+            }
+        }
+    ]);
+    let mock_router = Router::new().route(
+        "/users/alex/lists/top-scifi/items",
+        get({
+            let body = trakt_items.clone();
+            move || {
+                let body = body.clone();
+                async move { Json(body) }
+            }
+        }),
+    );
+    let (mock_origin, mock_handle) = spawn_mock_router(mock_router).await;
+    emby_db::repo::settings::set(&pool, "trakt_api_base", &mock_origin)
+        .await
+        .unwrap();
+    emby_db::repo::settings::set(&pool, "trakt_client_id", "test-trakt-client-id")
+        .await
+        .unwrap();
+
+    // Presets must expose trakt_list entries
+    let presets: Value = app
+        .get_auth("/Linlang/ExternalLists/Presets", &admin_token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        presets["Items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p["Provider"].as_str() == Some("trakt_list")),
+        "ExternalLists/Presets must expose trakt_list presets"
+    );
+
+    let create_resp = app
+        .post_auth("/Linlang/ExternalLists", &admin_token)
+        .json(&json!({
+            "Name": format!("Trakt接管合集_{suffix}"),
+            "Provider": "trakt_list",
+            "SourceUrl": "https://trakt.tv/users/alex/lists/top-scifi?sort=rank,asc",
+            "OutputMode": "collection",
+            "AdoptCollectionId": pre_col_id.to_string(),
+            "Overview": "由 Trakt 公开榜单原地接管的合集",
+            "CollectionType": "movies",
+            "SourceLibraryIds": [movie_lib.to_string()],
+            "ShowMissingItems": true,
+            "SyncNow": false
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(create_resp.status(), 200);
+    let created: Value = create_resp.json().await.unwrap();
+    let list_id = created["Id"].as_str().unwrap().to_owned();
+    assert_eq!(created["Provider"], "trakt_list");
+    assert_eq!(created["TargetCollectionId"], pre_col_id.to_string());
+    assert_eq!(created["Overview"], "由 Trakt 公开榜单原地接管的合集");
+    assert!(created["LastSyncedAt"].is_null());
+    let delete = app
+        .delete_auth(&format!("/Items/{pre_col_id}"), &admin_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(delete.status(), 409);
+
+    // The list owns the collection immediately, but has no upstream snapshot yet.
+    let children_url = format!("/Users/{admin_id}/Items?ParentId={pre_col_id}");
+    let pending = app
+        .get_auth(&children_url, &admin_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(pending.status(), 200);
+    let pending: Value = pending.json().await.unwrap();
+    assert_eq!(pending["TotalRecordCount"], 1);
+    assert_eq!(pending["Items"][0]["Id"], m1_id.to_string());
+
+    let sync = app
+        .post_auth(
+            &format!("/Linlang/ExternalLists/{list_id}/Sync"),
+            &admin_token,
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(sync.status(), 200);
+    let synced: Value = sync.json().await.unwrap();
+    assert_eq!(synced["TotalEntries"], 2);
+    assert_eq!(synced["MatchedEntries"], 2);
+
+    let col_children: Value = app
+        .get_auth(&children_url, &admin_token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let child_ids: Vec<&str> = col_children["Items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|it| it["Id"].as_str().unwrap())
+        .collect();
+    assert_eq!(child_ids, vec![m2_id.to_string(), m1_id.to_string()]);
+
+    // Cleanup
+    let _ = emby_db::repo::settings::set(&pool, "trakt_api_base", "").await;
+    let _ = emby_db::repo::settings::set(&pool, "trakt_client_id", "").await;
+    let _ = app
+        .delete_auth(
+            &format!("/Linlang/ExternalLists/{list_id}?DeleteTarget=true"),
+            &admin_token,
+        )
+        .send()
+        .await;
+    let _ = emby_db::repo::libraries::delete(&pool, movie_lib).await;
+    let _ = emby_db::repo::users::delete(&pool, admin_id).await;
+    mock_handle.abort();
+}

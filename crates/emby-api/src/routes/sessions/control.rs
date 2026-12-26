@@ -461,7 +461,7 @@ pub(super) async fn update_capabilities(
         return Ok(StatusCode::NO_CONTENT);
     }
     emby_db::repo::sessions::update_capabilities(&state.db, &session_id, &caps).await?;
-    state.cache_session_capabilities(&session_id, caps);
+    state.cache_session_capabilities(&session_id, caps.into());
     state.invalidate_active_sessions_snapshot();
     Ok(StatusCode::NO_CONTENT)
 }
@@ -727,7 +727,7 @@ pub(super) async fn add_session_user(
     let user_id_string = user.id.simple().to_string();
     let user_name = user.name.clone();
     let user_internal_id = stable_numeric_id(&user_id_string);
-    update_session_runtime_state(&state, &id, |session_state| {
+    let _ = update_session_runtime_state(&state, &id, |session_state| {
         let mut users = session_state
             .get(ADDITIONAL_USERS_STATE_KEY)
             .and_then(Value::as_array)
@@ -757,7 +757,7 @@ pub(super) async fn remove_session_user(
     require_session_control(&state, &auth, &id).await?;
     let user_id =
         Uuid::parse_str(&user_id).map_err(|_| AppError::NotFound("User not found".into()))?;
-    update_session_runtime_state(&state, &id, |session_state| {
+    let _ = update_session_runtime_state(&state, &id, |session_state| {
         let mut users = session_state
             .get(ADDITIONAL_USERS_STATE_KEY)
             .and_then(Value::as_array)

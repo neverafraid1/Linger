@@ -6,7 +6,7 @@ use axum::{
     Json, Router,
     body::Body,
     extract::{ConnectInfo, Extension, State},
-    http::{HeaderMap, HeaderValue, StatusCode, header},
+    http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Response},
     routing::{get, post},
 };
@@ -322,7 +322,7 @@ async fn resolve_in_scope(
     match username {
         Ok(Some(name)) => {
             ctx.username = name;
-            resolution_response(state.direct_link.resolve(ctx).await, allow_fallback)
+            resolution_response(state.direct_link.resolve(ctx).await)
         }
         Ok(None) => Some(missing_user().into_response()),
         Err(_) => preparation_error(state, ctx, allow_fallback, CONTEXT_UNAVAILABLE),
@@ -336,18 +336,12 @@ fn preparation_error(
     message: &'static str,
 ) -> Option<Response> {
     let resolution = state.direct_link.record_error(ctx, allow_fallback, message);
-    resolution_response(resolution, allow_fallback)
+    resolution_response(resolution)
 }
 
-fn resolution_response(resolution: DirectLinkResolution, allow_fallback: bool) -> Option<Response> {
+fn resolution_response(resolution: DirectLinkResolution) -> Option<Response> {
     let (status, message) = match resolution {
-        DirectLinkResolution::Redirect(resolved) => {
-            let response = redirect_response(resolved);
-            if response.is_some() || allow_fallback {
-                return response;
-            }
-            (502, "Invalid direct-link response headers".into())
-        }
+        DirectLinkResolution::Redirect(resolved) => return Some(redirect_response(resolved)),
         DirectLinkResolution::Rejected { status, message } => (status, message),
         DirectLinkResolution::Disabled
         | DirectLinkResolution::Skipped
@@ -363,30 +357,21 @@ fn resolution_response(resolution: DirectLinkResolution, allow_fallback: bool) -
     )
 }
 
-fn redirect_response(resolved: ResolvedDirectLink) -> Option<Response> {
-    let mut location = HeaderValue::from_str(&resolved.url).ok()?;
-    location.set_sensitive(true);
-    let mut response = Response::builder()
-        .status(StatusCode::FOUND)
-        .header(header::LOCATION, location)
-        .header(header::CACHE_CONTROL, "private, no-store")
-        .header(header::REFERRER_POLICY, "no-referrer")
-        .body(Body::empty())
-        .ok()?;
-    for (name, value) in resolved.headers {
-        let name = header::HeaderName::from_bytes(name.as_bytes()).ok()?;
-        let mut value = HeaderValue::from_str(&value).ok()?;
-        value.set_sensitive(true);
-        if response
-            .headers_mut()
-            .try_insert(name, value)
-            .ok()?
-            .is_some()
-        {
-            return None;
-        }
-    }
-    Some(response)
+fn redirect_response(resolved: ResolvedDirectLink) -> Response {
+    let (location, mut headers) = resolved.into_headers();
+    headers.insert(header::LOCATION, location);
+    headers.insert(
+        header::CACHE_CONTROL,
+        header::HeaderValue::from_static("private, no-store"),
+    );
+    headers.insert(
+        header::REFERRER_POLICY,
+        header::HeaderValue::from_static("no-referrer"),
+    );
+    let mut response = Response::new(Body::empty());
+    *response.status_mut() = StatusCode::FOUND;
+    *response.headers_mut() = headers;
+    response
 }
 
 async fn get_logs(
@@ -423,20 +408,21 @@ mod tests {
     use uuid::Uuid;
 
     #[test]
-    fn invalid_redirect_headers_respect_fallback_policy() -> Result<(), Box<dyn std::error::Error>>
-    {
+    fn invalid_redirect_headers_are_rejected_before_response_construction()
+    -> Result<(), Box<dyn std::error::Error>> {
         for (url, name, value) in [
             ("https://cdn.example/file\r\n", "X-Test", "ok"),
             ("https://cdn.example/file", "bad name", "ok"),
             ("https://cdn.example/file", "X-Test", "bad\nvalue"),
             ("https://cdn.example/file", "Location", "override"),
         ] {
-            let resolution = DirectLinkResolution::Redirect(ResolvedDirectLink {
-                url: url.into(),
-                headers: vec![(name.into(), value.into())],
-            });
-            assert!(resolution_response(resolution.clone(), true).is_none());
-            let blocked = resolution_response(resolution, false).ok_or("expected rejection")?;
+            let headers = HashMap::from([(name.into(), value.into())]);
+            let error = ResolvedDirectLink::new(url, &headers).unwrap_err();
+            let resolution = DirectLinkResolution::Rejected {
+                status: 502,
+                message: error,
+            };
+            let blocked = resolution_response(resolution).ok_or("expected rejection")?;
             assert_eq!(blocked.status(), StatusCode::BAD_GATEWAY);
             assert_eq!(blocked.headers()[header::CONTENT_TYPE], "text/plain");
             assert!(!blocked.headers().contains_key(header::LOCATION));

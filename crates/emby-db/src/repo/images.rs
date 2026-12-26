@@ -8,6 +8,31 @@ use serde_json::json;
 use sqlx::{PgPool, Postgres, Row, Transaction, postgres::PgRow};
 use uuid::Uuid;
 
+pub async fn unreferenced_paths<'e>(
+    executor: impl sqlx::Executor<'e, Database = Postgres>,
+    paths: &[String],
+) -> sqlx::Result<Vec<String>> {
+    sqlx::query_scalar(
+        r#"SELECT DISTINCT candidate.path
+           FROM UNNEST($1::text[]) AS candidate(path)
+           WHERE NULLIF(candidate.path, '') IS NOT NULL
+             AND NOT EXISTS (SELECT 1 FROM images image WHERE image.path = candidate.path)
+             AND NOT EXISTS (
+                 SELECT 1 FROM user_images user_image
+                  WHERE user_image.path = candidate.path
+             )
+             AND NOT EXISTS (
+                 SELECT 1 FROM people person
+                  WHERE person.image_path = candidate.path
+                    AND person.image_path IS NOT NULL
+                    AND person.image_path <> ''
+             )"#,
+    )
+    .bind(paths)
+    .fetch_all(executor)
+    .await
+}
+
 #[derive(Debug, sqlx::FromRow)]
 struct StoredImagePath {
     id: i64,
@@ -562,6 +587,28 @@ pub async fn list_owner_primary_tags(
         .fetch_all(pool)
         .await?;
     Ok(rows)
+}
+
+/// Fetch both fallback candidates without imposing an order on cover sampling.
+pub async fn get_entity_artwork_paths(
+    pool: &PgPool,
+    entity_ids: &[i64],
+) -> emby_core::error::AppResult<std::collections::HashMap<(i64, bool), String>> {
+    if entity_ids.is_empty() {
+        return Ok(Default::default());
+    }
+    let rows = sqlx::query_as::<_, (i64, bool, String)>(
+        "SELECT owner_id, image_type = 'Backdrop', path FROM images
+         WHERE owner_type = 'Entity' AND owner_id = ANY($1)
+           AND image_index = 0 AND image_type IN ('Primary', 'Backdrop')",
+    )
+    .bind(entity_ids)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(|(id, backdrop, path)| ((id, backdrop), path))
+        .collect())
 }
 
 pub async fn get_owner_image_path_and_tag(

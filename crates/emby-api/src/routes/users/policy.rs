@@ -3,8 +3,7 @@ use super::*;
 pub(crate) use emby_app::user_helpers::{
     default_user_configuration, default_user_policy, dummy_password_hash,
     effective_user_configuration, effective_user_configuration_with_global, effective_user_policy,
-    generate_password_reset_pin, password_hash_for, preserve_private_user_configuration,
-    verify_password,
+    generate_password_reset_pin, password_hash_for, verify_password,
 };
 
 pub(super) async fn verify_password_off_thread(

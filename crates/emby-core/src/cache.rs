@@ -159,6 +159,30 @@ impl RedisCache {
             debug!(key, "Redis cache value could not be encoded");
             return;
         };
+        self.set_encoded_indexed(key, value.as_bytes(), ttl, indexes)
+            .await;
+    }
+
+    pub(crate) async fn get_encoded_json(&self, key: &str) -> Option<bytes::Bytes> {
+        let mut connection = self.connection.clone();
+        let bytes = self
+            .execute("read", connection.get::<_, Option<Vec<u8>>>(self.key(key)))
+            .await
+            .ok()??;
+        if serde_json::from_slice::<serde::de::IgnoredAny>(&bytes).is_err() {
+            self.delete(key).await;
+            return None;
+        }
+        Some(bytes.into())
+    }
+
+    pub(crate) async fn set_encoded_indexed(
+        &self,
+        key: &str,
+        value: &[u8],
+        ttl: Duration,
+        indexes: &[(&str, Duration)],
+    ) {
         let mut connection = self.connection.clone();
         let ttl_secs = ttl.as_secs().max(1);
         let command = if indexes.is_empty() {

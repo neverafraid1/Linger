@@ -1,4 +1,5 @@
 use super::*;
+use emby_app::user_helpers::preserve_private_user_configuration;
 
 #[test]
 fn empty_password_represents_an_unconfigured_emby_password() {
@@ -16,6 +17,27 @@ fn create_user_ignores_non_contract_password_field() {
     .unwrap();
 
     assert_eq!(request.name.as_deref(), Some("compat-user"));
+}
+
+#[test]
+fn linlang_create_user_accepts_optional_password_in_pascal_or_camel_case() {
+    let pascal: CreateLinlangUserBody = serde_json::from_value(json!({
+        "Name": "admin-created",
+        "Password": "strong-password"
+    }))
+    .unwrap();
+    assert_eq!(pascal.name.as_deref(), Some("admin-created"));
+    assert_eq!(pascal.password.as_deref(), Some("strong-password"));
+
+    let lower: CreateLinlangUserBody = serde_json::from_value(json!({
+        "name": "no-pw-user"
+    }))
+    .unwrap();
+    assert_eq!(lower.name.as_deref(), Some("no-pw-user"));
+    assert_eq!(lower.password, None);
+
+    let defaults = default_user_policy();
+    assert_eq!(defaults["EnableContentDownloading"], json!(false));
 }
 
 #[test]

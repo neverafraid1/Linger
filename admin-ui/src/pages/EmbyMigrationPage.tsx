@@ -600,7 +600,7 @@ export default function EmbyMigrationPage() {
         next.delete(job.Id)
         return next
       })
-      feedback.toast.error(reason instanceof Error ? reason.message : '停止迁移任务失败')
+      feedback.toast.exception(reason, '停止迁移任务失败')
     }
   }
 
@@ -621,7 +621,7 @@ export default function EmbyMigrationPage() {
       syncJobs()
       feedback.toast.success('任务记录已删除')
     } catch (reason) {
-      feedback.toast.error(reason instanceof Error ? reason.message : '删除任务记录失败')
+      feedback.toast.exception(reason, '删除任务记录失败')
     }
   }
 

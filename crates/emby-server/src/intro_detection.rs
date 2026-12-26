@@ -257,10 +257,14 @@ pub async fn detect_intro_markers_scoped(
             }
         }
         if let Some(key) = task_key {
-            let progress = (((series_index + 1) as f32) * 100.0 / total_series as f32).min(100.0);
-            if let Err(error) = tasks::set_progress_by_key(&state.db, key, progress).await {
-                warn!(task_key = key, %error, "Failed to update intro marker task progress");
-            }
+            crate::media_analysis::report_progress(
+                &state.db,
+                key,
+                (series_index + 1) as i64,
+                total_series as i64,
+                None,
+            )
+            .await;
         }
     }
     if !cancelled.load(Ordering::Relaxed)
@@ -359,41 +363,17 @@ fn ffmpeg_args_have_remote_input(args: &[String]) -> bool {
 impl MediaRunner for LinlangMediaRunner {
     async fn ffmpeg(&self, args: &[String]) -> std::result::Result<CmdOutput, String> {
         let mut cancel_rx = self.cancel_rx.clone();
-        if *cancel_rx.borrow() {
-            return Err("intro detection cancelled".into());
-        }
-        // Acquire analysis_gate BEFORE io_semaphore to match video_previews.rs
-        // and avoid idling foreground I/O permits while queued behind analysis.
-        let _analysis_permit = self.analysis_gate.acquire().await;
-        if *cancel_rx.borrow() {
-            return Err("intro detection cancelled".into());
-        }
-        let _permit = self
-            .io_semaphore
-            .acquire()
-            .await
-            .map_err(|_| "media I/O limiter is unavailable".to_string())?;
-        if *cancel_rx.borrow() {
-            return Err("intro detection cancelled".into());
-        }
         let is_remote = ffmpeg_args_have_remote_input(args);
-        if is_remote {
-            self.remote_strm_throttle
-                .pace(self.remote_strm_interval_ms)
-                .await;
-        }
-        if *cancel_rx.borrow() {
-            return Err("intro detection cancelled".into());
-        }
-        let Some(cpu_permit) =
-            until_cancelled(Some(&cancel_rx), self.background_cpu_budget.acquire()).await
-        else {
-            return Err("intro detection cancelled".into());
-        };
-        let _cpu_permit = cpu_permit.map_err(|_| "background CPU budget closed".to_string())?;
-        if *cancel_rx.borrow() {
-            return Err("intro detection cancelled".into());
-        }
+        let _permits = crate::media_analysis::acquire(
+            &self.analysis_gate,
+            &self.io_semaphore,
+            &self.background_cpu_budget,
+            &self.remote_strm_throttle,
+            is_remote.then_some(self.remote_strm_interval_ms),
+            Some(&cancel_rx),
+        )
+        .await?
+        .ok_or("intro detection cancelled")?;
         let mut command = media_command(&self.ffmpeg_path);
         command
             .arg("-nostdin")

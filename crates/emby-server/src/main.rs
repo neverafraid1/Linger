@@ -16,6 +16,7 @@ mod metadata_queue;
 mod metadata_resume;
 mod mount_guard;
 mod scanner_service;
+mod scheduled_tasks;
 mod workers;
 
 #[cfg(test)]
@@ -27,7 +28,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use emby_api::router::build_service;
-use emby_api::state::{ApiState, LibraryScanRequest};
+use emby_api::state::ApiState;
 use emby_app::direct_link::{DIRECT_LINK_SETTING_KEY, DirectLinkLoadFailure, DirectLinkService};
 use emby_app::types::ServerControl;
 use emby_core::{
@@ -41,7 +42,7 @@ use emby_core::{
         MAX_PASSWORD_VERIFICATION_CONCURRENCY, MIN_DATABASE_MAX_CONNECTIONS,
         MIN_ITEM_DETAIL_CACHE_LIMIT, auto_probe_concurrency, database_max_connections_env_override,
         default_image_render_concurrency, default_item_dto_concurrency,
-        default_password_verification_concurrency, normalize_hardware_acceleration,
+        default_password_verification_concurrency,
     },
     jobs::CancelReason,
     linlang_build_revision, linlang_version,
@@ -49,7 +50,7 @@ use emby_core::{
     state::{AppState, FsEvent, non_empty_config_value},
 };
 use emby_db::pool::{create_pool, run_migrations};
-use emby_media::hardware::detect_hardware_acceleration;
+use emby_media::hardware::resolved_hardware_acceleration_setting;
 use emby_media::transcode::TranscodeManager;
 use tokio::sync::{broadcast, mpsc, watch};
 use tracing::{error, info, warn};
@@ -59,7 +60,8 @@ use tracing_subscriber::{
     util::SubscriberInitExt,
 };
 
-use crate::scanner_service::{cancel_queued_scheduled_tasks, start_fs_watcher};
+use crate::scanner_service::start_fs_watcher;
+use crate::scheduled_tasks::cancel_queued_scheduled_tasks;
 use crate::workers::{
     prune_rolled_logs, resolve_log_retention_days, start_activity_updater,
     start_daily_maintenance_worker, start_log_retention_worker,
@@ -131,6 +133,7 @@ fn disable_transparent_huge_pages() {
 
 mod episode_catch_up;
 mod intro_detection;
+mod media_analysis;
 mod video_previews;
 
 async fn connect_database(config: &AppConfig) -> emby_db::PgPool {
@@ -482,7 +485,6 @@ async fn main() {
         _ => None,
     };
     let (fs_event_tx, fs_event_rx) = mpsc::channel::<FsEvent>(DEFAULT_FS_WATCHER_CHANNEL_BUFFER);
-    let (library_scan_tx, library_scan_rx) = mpsc::channel::<LibraryScanRequest>(8);
     let (webhook_tx, webhook_rx) = mpsc::channel::<emby_core::webhook::WebhookEvent>(1024);
     let (poster_tx, poster_rx) = mpsc::channel(2048);
     let (scrobble_tx, scrobble_rx) = mpsc::channel::<emby_core::scrobble::ScrobbleEvent>(512);
@@ -515,16 +517,7 @@ async fn main() {
         None
     };
 
-    let hardware_preference = if let Some(raw) = settings.get("hardware_acceleration") {
-        normalize_hardware_acceleration(raw)
-    } else if settings
-        .get("configuration_section_Encoding_EnableHardwareEncoding")
-        .is_some_and(|value| value == "true")
-    {
-        "auto"
-    } else {
-        "none"
-    };
+    let hardware_preference = resolved_hardware_acceleration_setting(&settings);
     let max_concurrent_transcodes = settings
         .get("max_concurrent_transcodes")
         .and_then(|value| value.parse::<usize>().ok())
@@ -536,25 +529,9 @@ async fn main() {
         config.transcode_dir.clone(),
         max_concurrent_transcodes,
     ));
-    let hardware_acceleration =
-        detect_hardware_acceleration(&config.ffmpeg_path, hardware_preference).await;
     transcode_manager
-        .set_hardware_acceleration(hardware_acceleration.clone())
+        .refresh_hardware_acceleration(hardware_preference)
         .await;
-    match hardware_acceleration {
-        Some(ref capabilities) => info!(
-            backend = capabilities.backend.as_str(),
-            codecs = ?capabilities.video_codecs,
-            "Hardware transcoding enabled"
-        ),
-        None if hardware_preference == "none" => {
-            info!("Hardware transcoding disabled (configure in admin UI to enable)")
-        }
-        None => warn!(
-            preference = %hardware_preference,
-            "No usable hardware acceleration device found; software transcoding will be used"
-        ),
-    }
     match transcode_manager.cleanup_orphaned_hls().await {
         Ok(removed) if removed > 0 => info!("Removed {removed} orphaned HLS output directories"),
         Ok(_) => {}
@@ -584,7 +561,6 @@ async fn main() {
     let api_state = ApiState::new(app_state.clone(), Arc::clone(&transcode_manager))
         .with_server_control(server_control_tx)
         .with_log_filter(log_filter)
-        .with_library_scan_sender(library_scan_tx)
         .with_clouddrive(Arc::clone(&clouddrive_service))
         .with_scrobble(Arc::clone(&scrobble_state))
         .with_playback_reporting(Arc::clone(&playback_reporting_state));
@@ -686,7 +662,6 @@ async fn main() {
     ));
     let (deleted_media_handle, scan_dispatcher_handle) = start_fs_watcher(
         fs_event_rx,
-        library_scan_rx,
         app_state.clone(),
         Arc::clone(&scrobble_state),
         Arc::clone(&mount_protection),

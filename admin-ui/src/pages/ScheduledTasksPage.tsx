@@ -59,7 +59,7 @@ export default function ScheduledTasksPage() {
       toast.info(`${stopping ? '已请求取消' : '已启动'}「${task.Name}」`)
       await load()
     } catch (e) {
-      toast.error(e instanceof Error ? e.message : stopping ? '取消失败' : '启动失败')
+      toast.exception(e, stopping ? '取消失败' : '启动失败')
     } finally {
       finish(task.Id)
     }
@@ -88,7 +88,7 @@ export default function ScheduledTasksPage() {
     try {
       triggers = serializeScheduleTriggers(scheduleTriggers, tzOffsetMinutes)
     } catch (e) {
-      toast.error(e instanceof Error ? e.message : '计划无效')
+      toast.exception(e, '计划无效')
       return
     }
     if (!begin(scheduleTask.Id)) return
@@ -99,7 +99,7 @@ export default function ScheduledTasksPage() {
       toast.success('计划已保存')
       await load()
     } catch (e) {
-      toast.error(e instanceof Error ? e.message : '保存失败')
+      toast.exception(e, '保存失败')
     } finally {
       finish(scheduleTask.Id)
       setScheduleSaving(false)

@@ -3,86 +3,8 @@ use crate::routes::access::require_admin;
 use crate::routes::ensure_json_object;
 use crate::routes::system::require_server_feature;
 use axum::extract::ConnectInfo;
+use emby_app::user_helpers::{ConfigurationUpdate, update_configuration};
 use std::net::{IpAddr, SocketAddr};
-
-async fn global_subtitle_mode(state: &ApiState) -> String {
-    state
-        .runtime_config
-        .read()
-        .await
-        .playback_track_preferences
-        .subtitle_mode
-        .clone()
-}
-
-struct SubtitleOverrideContext {
-    prev_effective_mode: String,
-    prev_custom: bool,
-    incoming_explicit_custom: Option<bool>,
-    incoming_subtitle_mode: Option<String>,
-}
-
-fn extract_subtitle_override_context(
-    existing: &Value,
-    incoming: &Value,
-    global_mode: &str,
-) -> SubtitleOverrideContext {
-    let prev_effective_mode =
-        emby_app::user_helpers::resolve_effective_subtitle_mode(existing, global_mode);
-    let prev_custom = emby_app::user_helpers::has_explicit_custom_subtitle_mode(existing);
-    let incoming_explicit_custom = match incoming.get("LinlangCustomSubtitleMode") {
-        Some(Value::Bool(explicit)) => Some(*explicit),
-        Some(Value::Null) => Some(false),
-        _ => None,
-    };
-    let incoming_subtitle_mode = incoming
-        .get("SubtitleMode")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|mode| !mode.is_empty())
-        .map(emby_core::state::sanitize_subtitle_mode);
-    SubtitleOverrideContext {
-        prev_effective_mode,
-        prev_custom,
-        incoming_explicit_custom,
-        incoming_subtitle_mode,
-    }
-}
-
-fn apply_custom_subtitle_mode_marker(
-    obj: &mut serde_json::Map<String, Value>,
-    ctx: &SubtitleOverrideContext,
-) {
-    let custom = match ctx.incoming_explicit_custom {
-        Some(explicit) => explicit,
-        None => {
-            ctx.prev_custom
-                || ctx
-                    .incoming_subtitle_mode
-                    .as_deref()
-                    .is_some_and(|mode| !ctx.prev_effective_mode.eq_ignore_ascii_case(mode))
-        }
-    };
-    if custom {
-        obj.insert("LinlangCustomSubtitleMode".into(), Value::Bool(true));
-    } else {
-        obj.remove("LinlangCustomSubtitleMode");
-        obj.remove("SubtitleMode");
-    }
-}
-
-fn merge_user_configuration_with_subtitle_override(
-    existing: &Value,
-    incoming: &Value,
-    global_mode: &str,
-) -> Value {
-    let ctx = extract_subtitle_override_context(existing, incoming, global_mode);
-    let mut merged = preserve_private_user_configuration(existing, incoming);
-    if let Some(obj) = merged.as_object_mut() {
-        apply_custom_subtitle_mode_marker(obj, &ctx);
-    }
-    merged
-}
 
 pub(super) async fn get_public_users(
     State(state): State<ApiState>,
@@ -635,26 +557,15 @@ pub(super) async fn update_user(
         }
         None => None,
     };
-    let global_mode = global_subtitle_mode(&state).await;
-    let updated = emby_db::repo::users::update_name_and_configuration_with(
-        &state.db,
+    if !update_configuration(
+        &state,
         uid,
         new_name.as_deref(),
-        |existing| {
-            *existing = merge_user_configuration_with_subtitle_override(
-                existing,
-                &configuration,
-                &global_mode,
-            );
-        },
+        ConfigurationUpdate::Replace(&configuration),
     )
-    .await?;
-    if !updated {
+    .await?
+    {
         return Err(AppError::NotFound(format!("User {user_id} not found")));
-    }
-    state.invalidate_user_media_read_cache(uid).await;
-    if let Some(ref name) = new_name {
-        state.refresh_cached_user_name(uid, name).await;
     }
     Ok(StatusCode::NO_CONTENT)
 }
@@ -717,15 +628,8 @@ pub(super) fn user_copy_option_requested(options: &[String], expected: &str) -> 
         .any(|option| option.trim().eq_ignore_ascii_case(expected))
 }
 
-pub(super) async fn create_user(
-    State(state): State<ApiState>,
-    Extension(auth): Extension<AuthenticatedUser>,
-    Json(body): Json<CreateUserBody>,
-) -> AppResult<impl IntoResponse> {
-    require_admin(&auth)?;
-    let name = body
-        .name
-        .ok_or_else(|| AppError::ValidationError("Name is required".into()))?;
+async fn validate_new_user_name<'a>(state: &ApiState, name: Option<&'a str>) -> AppResult<&'a str> {
+    let name = name.ok_or_else(|| AppError::ValidationError("Name is required".into()))?;
     let name = name.trim();
     if name.is_empty() {
         return Err(AppError::ValidationError("Name is required".into()));
@@ -735,6 +639,39 @@ pub(super) async fn create_user(
             "User '{name}' already exists"
         )));
     }
+    Ok(name)
+}
+
+async fn finish_user_creation(
+    state: &ApiState,
+    name: &str,
+    hash: &str,
+    policy: &Value,
+    configuration: &Value,
+    copy_from: Option<Uuid>,
+) -> AppResult<(StatusCode, Json<Value>)> {
+    let row = emby_db::repo::users::create_with_optional_playstate_copy(
+        &state.db,
+        name,
+        hash,
+        policy,
+        configuration,
+        copy_from,
+    )
+    .await?;
+    activity::record_user_created(state, row.id, &row.name).await?;
+    emit_user_change(state, UserWebhookKind::Created, row.id, row.name.clone());
+    let user = user_row_to_emby_json_with_state(state, &row, true).await?;
+    Ok((StatusCode::OK, Json(user)))
+}
+
+pub(super) async fn create_user(
+    State(state): State<ApiState>,
+    Extension(auth): Extension<AuthenticatedUser>,
+    Json(body): Json<CreateUserBody>,
+) -> AppResult<impl IntoResponse> {
+    require_admin(&auth)?;
+    let name = validate_new_user_name(&state, body.name.as_deref()).await?;
     let copy_options = body.user_copy_options.unwrap_or_default();
     let source_user = match body
         .copy_from_user_id
@@ -767,22 +704,48 @@ pub(super) async fn create_user(
     let copy_playstate_from = user_copy_option_requested(&copy_options, "UserData")
         .then(|| source_user.as_ref().map(|user| user.id))
         .flatten();
-    let id = emby_db::repo::users::create_with_optional_playstate_copy(
-        &state.db,
+    finish_user_creation(
+        &state,
         name,
         &hash,
         &policy,
         &configuration,
         copy_playstate_from,
     )
-    .await?;
-    let row = emby_db::repo::users::get_by_id(&state.db, id)
-        .await?
-        .ok_or_else(|| AppError::InternalError("Failed to retrieve created user".into()))?;
-    activity::record_user_created(&state, row.id, &row.name).await?;
-    emit_user_change(&state, UserWebhookKind::Created, row.id, row.name.clone());
-    let user = user_row_to_emby_json_with_state(&state, &row, true).await?;
-    Ok((StatusCode::OK, Json(user)))
+    .await
+}
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "PascalCase", default)]
+pub(super) struct CreateLinlangUserBody {
+    #[serde(alias = "name")]
+    pub(super) name: Option<String>,
+    #[serde(alias = "password")]
+    pub(super) password: Option<String>,
+}
+
+/// POST /Linlang/Users — Admin-only atomic user creation with optional initial password.
+/// Keeps `POST /Users/New` 100% Emby-contract-compliant while eliminating the
+/// two-step empty-password creation window in the Linlang Admin UI.
+pub(super) async fn create_linlang_user(
+    State(state): State<ApiState>,
+    Extension(auth): Extension<AuthenticatedUser>,
+    Json(body): Json<CreateLinlangUserBody>,
+) -> AppResult<impl IntoResponse> {
+    require_admin(&auth)?;
+    let name = validate_new_user_name(&state, body.name.as_deref()).await?;
+    let hash = match body.password.as_deref() {
+        Some(pw) if !pw.is_empty() => hash_password_off_thread(&state, pw).await?,
+        _ => String::new(),
+    };
+    if !hash.is_empty() && emby_db::repo::users::name_exists(&state.db, name).await? {
+        return Err(AppError::ValidationError(format!(
+            "User '{name}' already exists"
+        )));
+    }
+    let policy = default_user_policy();
+    let configuration = default_user_configuration();
+    finish_user_creation(&state, name, &hash, &policy, &configuration, None).await
 }
 
 #[derive(Deserialize, Default)]
@@ -875,9 +838,6 @@ pub(super) async fn update_user_policy(
 ) -> AppResult<impl IntoResponse> {
     require_admin(&auth)?;
     let uid = parse_user_uuid(&user_id)?;
-    let row = emby_db::repo::users::get_by_id(&state.db, uid)
-        .await?
-        .ok_or_else(|| AppError::NotFound(format!("User {user_id} not found")))?;
     if let Some(policy) = body.as_object_mut() {
         policy.insert("EnableLiveTvManagement".into(), Value::Bool(false));
         policy.insert("EnableLiveTvAccess".into(), Value::Bool(false));
@@ -904,7 +864,7 @@ pub(super) async fn update_user_policy(
             })
             .unwrap_or_default()
     });
-    match emby_db::repo::users::update_policy_and_revoke_sessions_guarded(
+    let row = match emby_db::repo::users::update_policy_and_revoke_sessions_guarded(
         &state.db,
         uid,
         &body,
@@ -913,7 +873,7 @@ pub(super) async fn update_user_policy(
     )
     .await?
     {
-        emby_db::repo::users::UpdateUserPolicyResult::Updated => {}
+        emby_db::repo::users::UpdateUserPolicyResult::Updated(row) => row,
         emby_db::repo::users::UpdateUserPolicyResult::NotFound => {
             return Err(AppError::NotFound(format!("User {user_id} not found")));
         }
@@ -922,7 +882,7 @@ pub(super) async fn update_user_policy(
                 "There must be at least one active administrator".into(),
             ));
         }
-    }
+    };
     // Admin/disabled changes must take effect on the next request rather than
     // leaving the old authorization snapshot in memory.
     evict_cached_user_sessions(&state, uid).await;
@@ -966,21 +926,7 @@ pub(super) async fn update_user_configuration(
     Path(user_id): Path<String>,
     Json(body): Json<Value>,
 ) -> AppResult<impl IntoResponse> {
-    let uid = parse_user_uuid(&user_id)?;
-    if !auth.is_admin && auth.user_id != uid {
-        return Err(AppError::Forbidden(
-            "Cannot update another user's configuration".into(),
-        ));
-    }
-    let global_mode = global_subtitle_mode(&state).await;
-    let updated = emby_db::repo::users::update_configuration_with(&state.db, uid, |existing| {
-        *existing = merge_user_configuration_with_subtitle_override(existing, &body, &global_mode);
-    })
-    .await?;
-    if !updated {
-        return Err(AppError::NotFound(format!("User {user_id} not found")));
-    }
-    state.invalidate_user_media_read_cache(uid).await;
+    save_configuration(&state, &auth, &user_id, ConfigurationUpdate::Replace(&body)).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -1113,33 +1059,6 @@ pub(super) async fn update_typed_setting(
     .await
 }
 
-fn apply_partial_configuration_update(config: &mut Value, body: &Value, global_mode: &str) {
-    let ctx = extract_subtitle_override_context(config, body, global_mode);
-    let Some(new_obj) = body.as_object() else {
-        return;
-    };
-    let obj = ensure_json_object(config);
-    for (k, v) in new_obj {
-        // Library display is updated atomically through
-        // /Users/{id}/Views/DisplayPreferences. Do not let an unrelated
-        // stale partial configuration overwrite it.
-        if matches!(
-            k.as_str(),
-            "OrderedViews" | "LinlangLibraryDisplayConfigured" | "LinlangLibraryDisplayOrder"
-        ) {
-            continue;
-        }
-        if v.is_null()
-            && emby_app::user_helpers::LINLANG_TRACK_PREFERENCE_CONFIG_KEYS.contains(&k.as_str())
-        {
-            obj.remove(k);
-            continue;
-        }
-        obj.insert(k.clone(), v.clone());
-    }
-    apply_custom_subtitle_mode_marker(obj, &ctx);
-}
-
 /// POST /Users/{user_id}/Configuration/Partial — 部分更新用户配置
 pub(super) async fn update_user_configuration_partial(
     State(state): State<ApiState>,
@@ -1147,20 +1066,24 @@ pub(super) async fn update_user_configuration_partial(
     Path(user_id): Path<String>,
     Json(body): Json<Value>,
 ) -> AppResult<impl IntoResponse> {
-    let uid = parse_user_uuid(&user_id)?;
+    save_configuration(&state, &auth, &user_id, ConfigurationUpdate::Patch(&body)).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn save_configuration(
+    state: &ApiState,
+    auth: &AuthenticatedUser,
+    user_id: &str,
+    update: ConfigurationUpdate<'_>,
+) -> AppResult<()> {
+    let uid = parse_user_uuid(user_id)?;
     if !auth.is_admin && auth.user_id != uid {
         return Err(AppError::Forbidden(
             "Cannot update another user's configuration".into(),
         ));
     }
-    let global_mode = global_subtitle_mode(&state).await;
-    let updated = emby_db::repo::users::update_configuration_with(&state.db, uid, move |config| {
-        apply_partial_configuration_update(config, &body, &global_mode);
-    })
-    .await?;
-    if !updated {
+    if !update_configuration(state, uid, None, update).await? {
         return Err(AppError::NotFound(format!("User {user_id} not found")));
     }
-    state.invalidate_user_media_read_cache(uid).await;
-    Ok(StatusCode::NO_CONTENT)
+    Ok(())
 }

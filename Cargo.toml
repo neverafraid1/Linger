@@ -52,7 +52,7 @@ anyhow = "1"
 
 # Logging & tracing
 tracing = "0.1"
-tracing-subscriber = { version = "0.3", features = ["env-filter", "json", "local-time"] }
+tracing-subscriber = { version = "0.3", features = ["env-filter", "local-time"] }
 tracing-appender = "0.2"
 
 # UUID & time
@@ -60,7 +60,7 @@ uuid = { version = "1", features = ["v4", "v5", "serde"] }
 chrono = { version = "0.4", features = ["serde"] }
 
 # HTTP client (for direct STRM relay and metadata scraping)
-reqwest = { version = "0.13", features = ["json", "query", "stream", "form", "multipart", "rustls", "cookies"], default-features = false }
+reqwest = { version = "0.13", features = ["json", "query", "stream", "multipart", "rustls"], default-features = false }
 
 # Concurrent data structures
 dashmap = "6"
@@ -85,8 +85,8 @@ quick-xml = { version = "0.41", features = ["serialize"] }
 # Image processing
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
 fast_image_resize = { version = "6.2.0", default-features = false, features = ["image"] }
-tiny-skia = "0.11"
-fontdue = "0.9"
+tiny-skia = { version = "0.11", default-features = false, features = ["std", "simd"] }
+ttf-parser = "0.25"
 tikv-jemallocator = { version = "0.8", features = ["background_threads", "override_allocator_on_supported_platforms"] }
 libc = "0.2"
 
@@ -160,5 +160,5 @@ opt-level = 2
 [profile.dev.package.tiny-skia-path]
 opt-level = 2
 
-[profile.dev.package.fontdue]
+[profile.dev.package.ttf-parser]
 opt-level = 2

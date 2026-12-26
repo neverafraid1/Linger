@@ -2,7 +2,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { api } from '../src/api.js'
 
-test('only the current login can be cleared by delayed 401s or logout completion', async () => {
+test('delayed 401s, profile reads and logout completion cannot overwrite a new login', async () => {
   const originalFetch = globalThis.fetch
   const storage = Object.getOwnPropertyDescriptor(globalThis, 'localStorage')
   const browser = Object.getOwnPropertyDescriptor(globalThis, 'window')
@@ -46,6 +46,14 @@ test('only the current login can be cleared by delayed 401s or logout completion
     assert.equal(values.get('userId'), 'new')
     assert.equal(values.get('token'), 'same-token')
     assert.deepEqual(redirects, [])
+
+    const oldProfile = api.getUser('new')
+    await api.login('Alice', '')
+    pending.shift()!(new Response(JSON.stringify({
+      Id: 'new', Name: 'Old name', Policy: { IsAdministrator: true },
+    })))
+    await oldProfile
+    assert.deepEqual(api.getCachedUserSummary(), { id: 'new', name: 'Alice', isAdmin: false })
 
     const replaced = assert.rejects(api.getLibraries(), /expired/)
     values.set('token', 'changed-in-another-tab')

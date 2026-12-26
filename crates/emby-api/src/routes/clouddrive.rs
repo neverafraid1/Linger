@@ -198,18 +198,43 @@ async fn resolve_path(
     Json(state.clouddrive.resolve_path(&path).await)
 }
 
+fn redact_monitor_status(
+    mut status: ChangeMonitorStatusDto,
+    is_admin: bool,
+) -> ChangeMonitorStatusDto {
+    if !is_admin {
+        status.recent.clear();
+        status.last_error = None;
+    }
+    status
+}
+
+fn redact_prefetch_status(mut status: PrefetchStatusDto, is_admin: bool) -> PrefetchStatusDto {
+    if !is_admin {
+        status.recent.clear();
+        status.last_error = None;
+    }
+    status
+}
+
 async fn get_status(
     State(state): State<ApiState>,
-    Extension(_auth): Extension<AuthenticatedUser>,
+    Extension(auth): Extension<AuthenticatedUser>,
 ) -> Json<ChangeMonitorStatusDto> {
-    Json(state.clouddrive.monitor_status())
+    Json(redact_monitor_status(
+        state.clouddrive.monitor_status(),
+        auth.is_admin,
+    ))
 }
 
 async fn get_prefetch_status(
     State(state): State<ApiState>,
-    Extension(_auth): Extension<AuthenticatedUser>,
+    Extension(auth): Extension<AuthenticatedUser>,
 ) -> Json<PrefetchStatusDto> {
-    Json(state.clouddrive.prefetch_status())
+    Json(redact_prefetch_status(
+        state.clouddrive.prefetch_status(),
+        auth.is_admin,
+    ))
 }
 
 async fn notify_folder_changed(
@@ -469,5 +494,42 @@ mod tests {
             canonicalize_emby_path("/mediabrowser/CloudDrive/NotifyFolderChanged"),
             "/emby/CloudDrive/NotifyFolderChanged"
         );
+    }
+
+    #[test]
+    fn non_admin_status_responses_redact_global_file_paths_and_errors() {
+        let monitor = ChangeMonitorStatusDto {
+            enabled: true,
+            running: true,
+            connected: false,
+            changes_received: 5,
+            paths_reported: 3,
+            last_change_utc: Some("2026-01-01T00:00:00Z".into()),
+            last_error: Some("gRPC Unavailable: internal host 10.0.0.5:19798".into()),
+            recent: vec!["12:00:00  Create /115/PrivateVault/Secret.mkv".into()],
+        };
+        let redacted_monitor = redact_monitor_status(monitor.clone(), false);
+        assert!(redacted_monitor.recent.is_empty());
+        assert!(redacted_monitor.last_error.is_none());
+        assert_eq!(redacted_monitor.changes_received, 5);
+        assert_eq!(redact_monitor_status(monitor.clone(), true), monitor);
+
+        let prefetch = PrefetchStatusDto {
+            enabled: true,
+            running: true,
+            head_megabytes: 16,
+            starts: 2,
+            next_file_hints: 1,
+            readers_closed: 1,
+            direct_skips: 0,
+            direct_paths: 1,
+            last_error: Some("Prefetch failed on /115/PrivateVault/Secret.mkv".into()),
+            recent: vec!["12:00:01  direct /media/PrivateVault/Secret.mkv".into()],
+        };
+        let redacted_prefetch = redact_prefetch_status(prefetch.clone(), false);
+        assert!(redacted_prefetch.recent.is_empty());
+        assert!(redacted_prefetch.last_error.is_none());
+        assert_eq!(redacted_prefetch.starts, 2);
+        assert_eq!(redact_prefetch_status(prefetch.clone(), true), prefetch);
     }
 }

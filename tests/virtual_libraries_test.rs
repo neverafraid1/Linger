@@ -1783,3 +1783,354 @@ async fn smart_rule_collection_crud_sync_boxset_visibility_and_mode_switch() {
     let _ = emby_db::repo::users::delete(&pool, admin_id).await;
     let _ = emby_db::repo::users::delete(&pool, member_id).await;
 }
+
+#[tokio::test]
+#[ignore = "需要 PostgreSQL（运行时加 --include-ignored）"]
+async fn ordinary_delete_waits_for_adoption_and_preserves_rule_and_images() {
+    use emby_db::repo::collections::{self, DeleteCollectionOutcome};
+    use tokio::time::{Duration, sleep, timeout};
+
+    let app = TestApp::spawn().await;
+    let pool = test_pool().await;
+    let name = format!("delete-adopt-{}", Uuid::new_v4().simple());
+    let (admin, token, _) = app.create_and_login_user(&pool, &name, true).await;
+    let id = collections::insert(&pool, &name, None, false)
+        .await
+        .unwrap();
+    let path = format!("/tmp/{name}.jpg");
+    sqlx::query(
+        "INSERT INTO images (owner_type, owner_id, image_type, path, tag)
+         VALUES ('Collection', $1, 'Primary', $2, 'original')",
+    )
+    .bind(id)
+    .bind(&path)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let mut adoption = pool.begin().await.unwrap();
+    collections::lock_adoptable_global_collection_tx(&mut adoption, id)
+        .await
+        .unwrap();
+    let blocker: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *adoption)
+        .await
+        .unwrap();
+    let request = app.delete_auth(&format!("/Items/{id}"), &token);
+    let delete = tokio::spawn(request.send());
+    // Wait for the actual lock conflict before publishing the rule.
+    timeout(Duration::from_secs(5), async {
+        loop {
+            let blocked: bool = sqlx::query_scalar(
+                "SELECT EXISTS (
+                    SELECT 1 FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid))
+                )",
+            )
+            .bind(blocker)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            if blocked {
+                break;
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("ordinary deletion must wait for adoption");
+    sqlx::query("INSERT INTO smart_collections (collection_id) VALUES ($1)")
+        .bind(id)
+        .execute(&mut *adoption)
+        .await
+        .unwrap();
+    adoption.commit().await.unwrap();
+
+    assert_eq!(delete.await.unwrap().unwrap().status(), 409);
+    assert!(
+        emby_db::repo::smart_collections::get_by_collection_id(&pool, id)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    sqlx::query("DELETE FROM smart_collections WHERE collection_id = $1")
+        .bind(id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        collections::delete_if_unmanaged(&pool, id).await.unwrap(),
+        DeleteCollectionOutcome::Deleted(vec![path])
+    );
+    assert_eq!(
+        collections::delete_if_unmanaged(&pool, id).await.unwrap(),
+        DeleteCollectionOutcome::NotFound
+    );
+    let _ = emby_db::repo::users::delete(&pool, admin).await;
+}
+
+#[tokio::test]
+#[ignore = "需要 PostgreSQL（运行时加 --include-ignored）"]
+async fn smart_collection_adopt_external_ids_boxsets_view_library_scope_and_date_played_top_n() {
+    let app = TestApp::spawn().await;
+    let pool = test_pool().await;
+    let suffix = &Uuid::new_v4().simple().to_string()[..8];
+
+    let (admin_id, admin_token, _) = app
+        .create_and_login_user(&pool, &format!("sc_adopt_adm_{suffix}"), true)
+        .await;
+    let movie_lib = insert_test_library(&pool, &format!("AdoptMovies_{suffix}"), "movies").await;
+    let tv_lib = insert_test_library(&pool, &format!("AdoptTv_{suffix}"), "tvshows").await;
+    let (member_id, member_token) = create_restricted_user(
+        &app,
+        &pool,
+        &format!("sc_adopt_mem_{suffix}"),
+        &[movie_lib, tv_lib],
+    )
+    .await;
+
+    let imdb_1 = format!("tt9{:07}", unique_tmdb_id().rem_euclid(9_000_000) + 100_000);
+    let tmdb_2 = unique_tmdb_id();
+    let imdb_unmatched = format!("tt8{:07}", unique_tmdb_id().rem_euclid(9_000_000) + 100_000);
+
+    let mut m1 = empty_media_insert(format!("Princess_A_{suffix}"), "Movie", movie_lib);
+    m1.path = Some(format!("/media/adopt_{suffix}/a.mkv"));
+    m1.provider_ids = json!({ "Imdb": imdb_1 });
+    m1.community_rating = Some(8.2);
+    let m1_id = emby_db::repo::items::insert(&pool, &m1).await.unwrap();
+
+    let mut m2 = empty_media_insert(format!("Princess_B_{suffix}"), "Movie", movie_lib);
+    m2.path = Some(format!("/media/adopt_{suffix}/b.mkv"));
+    m2.provider_ids = json!({ "Tmdb": tmdb_2.to_string() });
+    m2.community_rating = Some(9.1);
+    let m2_id = emby_db::repo::items::insert(&pool, &m2).await.unwrap();
+
+    let mut m3 = empty_media_insert(format!("Other_C_{suffix}"), "Movie", movie_lib);
+    m3.path = Some(format!("/media/adopt_{suffix}/c.mkv"));
+    m3.provider_ids = json!({ "Imdb": imdb_unmatched });
+    m3.community_rating = Some(9.5);
+    let m3_id = emby_db::repo::items::insert(&pool, &m3).await.unwrap();
+
+    let (series_id, _) = insert_test_series_and_episodes(
+        &pool,
+        tv_lib,
+        &format!("TvShow_{suffix}"),
+        unique_tmdb_id(),
+        24_000_000_000,
+        &[(1, 1, "Pilot")],
+    )
+    .await;
+
+    // Pre-existing imported static movie collection with custom overview + TV-only collection
+    let static_col_id = emby_db::repo::collections::insert_with_items(
+        &pool,
+        &format!("迪士尼静态导入_{suffix}"),
+        None,
+        &[m3_id],
+        false,
+    )
+    .await
+    .unwrap();
+    emby_db::repo::collections::update_manual_metadata(
+        &pool,
+        static_col_id,
+        None,
+        Some("原始导入合集简介"),
+        true,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+
+    let tv_col_id = emby_db::repo::collections::insert_with_items(
+        &pool,
+        &format!("纯剧集合集_{suffix}"),
+        None,
+        &[series_id],
+        false,
+    )
+    .await
+    .unwrap();
+
+    // 1. Adopt static_col_id in-place with ExternalIds rule (preserving existing Overview when omitted)
+    let adopted_name = format!("迪士尼智能接管_{suffix}");
+    let adopt_resp = app
+        .post_auth("/Linlang/VirtualLibraries", &admin_token)
+        .json(&json!({
+            "Name": adopted_name,
+            "CollectionType": "movies",
+            "OutputMode": "collection",
+            "AdoptCollectionId": static_col_id.to_string(),
+            "Config": {
+                "SourceLibraryIds": [movie_lib.to_string()],
+                "ExternalIds": [imdb_1, tmdb_2.to_string()],
+                "DefaultSortBy": "CommunityRating",
+                "DefaultSortOrder": "Descending"
+            }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(adopt_resp.status(), 201);
+    let adopted_dto: Value = adopt_resp.json().await.unwrap();
+    assert_eq!(adopted_dto["Id"], static_col_id.to_string());
+    assert_eq!(adopted_dto["Overview"], "原始导入合集简介");
+    assert_eq!(adopted_dto["MatchedCount"], 2);
+
+    // Adopting an already-managed collection must fail with 400
+    let dup_adopt = app
+        .post_auth("/Linlang/VirtualLibraries", &admin_token)
+        .json(&json!({
+            "Name": format!("重复接管_{suffix}"),
+            "CollectionType": "movies",
+            "OutputMode": "collection",
+            "AdoptCollectionId": static_col_id.to_string(),
+            "Config": { "SourceLibraryIds": [movie_lib.to_string()] }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(dup_adopt.status(), 400);
+
+    // Collection members replaced by ExternalIds matches (m2 then m1 by CommunityRating DESC)
+    let adopted_children: Value = app
+        .get_auth(
+            &format!("/Users/{member_id}/Items?ParentId={static_col_id}"),
+            &member_token,
+        )
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        item_ids_from_envelope(&adopted_children),
+        vec![m2_id, m1_id]
+    );
+
+    // 2. Top-level /Users/{uid}/Views exposes "合集" (CollectionType="boxsets"), HomeSections omits latestmedia for boxsets
+    let views: Value = app
+        .get_auth(&format!("/Users/{member_id}/Views"), &member_token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let boxsets_view = views["Items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|v| v["CollectionType"].as_str() == Some("boxsets"))
+        .expect("top-level boxsets view must appear in /Users/{uid}/Views when collections exist");
+    let boxsets_view_id = boxsets_view["Id"].as_str().unwrap();
+
+    let boxsets_children: Value = app
+        .get_auth(
+            &format!("/Users/{member_id}/Items?ParentId={boxsets_view_id}"),
+            &member_token,
+        )
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let boxsets_ids = item_ids_from_envelope(&boxsets_children);
+    assert!(boxsets_ids.contains(&static_col_id));
+    assert!(boxsets_ids.contains(&tv_col_id));
+
+    let home_sections: Value = app
+        .get_auth(&format!("/Users/{member_id}/HomeSections"), &member_token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        !home_sections
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|sec| sec["ParentId"].as_str() == Some(boxsets_view_id)),
+        "HomeSections must not emit a latestmedia row for boxsets"
+    );
+
+    // Per-library ParentId={movie_lib}&IncludeItemTypes=BoxSet excludes TV-only collection!
+    let movie_lib_boxsets: Value = app
+        .get_auth(
+            &format!(
+                "/Users/{member_id}/Items?ParentId={movie_lib}&IncludeItemTypes=BoxSet&Recursive=true&Fields=ProviderIds,Overview"
+            ),
+            &member_token,
+        )
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let movie_boxset_ids = item_ids_from_envelope(&movie_lib_boxsets);
+    assert!(movie_boxset_ids.contains(&static_col_id));
+    assert!(
+        !movie_boxset_ids.contains(&tv_col_id),
+        "Movie library BoxSet browse must not leak TV-only collections"
+    );
+
+    // 3. SortBy=DatePlayed&SortOrder=Descending&EnableTotalRecordCount=false&Limit=1 fast path
+    let unplayed_top1: Value = app
+        .get_auth(
+            &format!(
+                "/Users/{member_id}/Items?ParentId={movie_lib}&SortBy=DatePlayed&SortOrder=Descending&Recursive=true&IncludeItemTypes=Movie,Episode&Fields=UserDataLastPlayedDate&EnableImages=false&EnableTotalRecordCount=false&Limit=1"
+            ),
+            &member_token,
+        )
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(unplayed_top1["Items"].as_array().unwrap().len(), 1);
+
+    let mark_played = app
+        .post_auth(
+            &format!("/Users/{member_id}/PlayedItems/{m1_id}"),
+            &member_token,
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(mark_played.status(), 200);
+
+    let played_top1: Value = app
+        .get_auth(
+            &format!(
+                "/Users/{member_id}/Items?ParentId={movie_lib}&SortBy=DatePlayed&SortOrder=Descending&Recursive=true&IncludeItemTypes=Movie,Episode&Fields=UserDataLastPlayedDate&EnableImages=false&EnableTotalRecordCount=false&Limit=1"
+            ),
+            &member_token,
+        )
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(item_ids_from_envelope(&played_top1), vec![m1_id]);
+
+    // Cleanup
+    let _ = app
+        .delete_auth(
+            &format!("/Linlang/VirtualLibraries/{static_col_id}"),
+            &admin_token,
+        )
+        .send()
+        .await;
+    let _ = emby_db::repo::collections::delete(&pool, tv_col_id).await;
+    let _ = emby_db::repo::libraries::delete(&pool, movie_lib).await;
+    let _ = emby_db::repo::libraries::delete(&pool, tv_lib).await;
+    let _ = emby_db::repo::users::delete(&pool, admin_id).await;
+    let _ = emby_db::repo::users::delete(&pool, member_id).await;
+}

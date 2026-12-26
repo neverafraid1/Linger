@@ -180,11 +180,12 @@ pub(super) async fn get_remote_images(
 
     let lib_opts = item_library_options(&state.db, item_id).await?;
     let providers = metadata_provider_config(&state, &lib_opts).await.providers;
-    let scrape_opts = scrape_options_from_library_options(&lib_opts, &row.r#type);
+    let scrape_opts = ScrapeOptions::from_library_options(&lib_opts, &row.r#type);
     let provider_order = remote_image_provider_order(
         &scrape_opts.image_fetcher_order,
         !scrape_opts.image_fetchers_configured,
     );
+    let sources = providers.scrape_sources();
     let provider_filter = q.provider_name.as_deref();
     let mut images = Vec::new();
     let mut provider_errors = Vec::new();
@@ -193,59 +194,31 @@ pub(super) async fn get_remote_images(
         if provider_filter.is_some_and(|name| !provider_kind.matches(name)) {
             continue;
         }
-        match provider_kind {
-            RemoteImageProvider::TheMovieDb => {
-                fetch_provider_images(
-                    providers.tmdb.as_deref(),
-                    tmdb_id.as_deref(),
-                    media_type,
-                    "TheMovieDb",
-                    "Skipping TheMovieDb remote images because the item has no TMDB identifier",
-                    item_id,
-                    &mut images,
-                    &mut provider_errors,
-                )
-                .await;
-            }
-            RemoteImageProvider::TheTvDb => {
-                fetch_provider_images(
-                    providers.tvdb.as_deref(),
-                    tvdb_id.as_deref(),
-                    media_type,
-                    "TheTVDB",
-                    "Skipping TheTVDB remote images because the item has no TVDB identifier",
-                    item_id,
-                    &mut images,
-                    &mut provider_errors,
-                )
-                .await;
-            }
-            RemoteImageProvider::FanArt => {
-                fetch_provider_images(
-                    providers.fanart.as_deref(),
-                    fanart_id.as_deref(),
-                    media_type,
-                    "FanArt",
-                    "Skipping FanArt remote images because the item has no compatible provider identifier",
-                    item_id,
-                    &mut images,
-                    &mut provider_errors,
-                )
-                .await;
-            }
-            RemoteImageProvider::Bangumi => {
-                fetch_provider_images(
-                    providers.bangumi.as_deref(),
-                    bangumi_id.as_deref(),
-                    media_type,
-                    "Bangumi",
-                    "Skipping Bangumi remote images because the item has no Bangumi identifier",
-                    item_id,
-                    &mut images,
-                    &mut provider_errors,
-                )
-                .await;
-            }
+        let id = match provider_kind {
+            RemoteImageProvider::TheMovieDb => tmdb_id.as_deref(),
+            RemoteImageProvider::TheTvDb => tvdb_id.as_deref(),
+            RemoteImageProvider::FanArt => fanart_id.as_deref(),
+            RemoteImageProvider::Bangumi => bangumi_id.as_deref(),
+        };
+        let name = provider_kind.name();
+        let Some(source) = sources
+            .iter()
+            .find(|source| provider_kind.matches(source.name))
+        else {
+            provider_errors.push(format!("{name} API key is not configured"));
+            continue;
+        };
+        let Some(id) = id else {
+            tracing::debug!(
+                item_id,
+                provider = name,
+                "Skipping remote images without a compatible identifier"
+            );
+            continue;
+        };
+        match source.provider.get_images(id, media_type).await {
+            Ok(found) => images.extend(found),
+            Err(error) => provider_errors.push(format!("{name}: {error}")),
         }
     }
 
@@ -265,31 +238,6 @@ pub(super) async fn get_remote_images(
             .map(|provider| provider.name())
             .collect(),
     ))
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn fetch_provider_images<P: emby_metadata::provider::MetadataProvider>(
-    provider: Option<&P>,
-    provider_id: Option<&str>,
-    media_type: emby_metadata::provider::MediaType,
-    provider_name: &str,
-    missing_id_msg: &str,
-    item_id: i64,
-    images: &mut Vec<emby_metadata::provider::RemoteImageResult>,
-    provider_errors: &mut Vec<String>,
-) {
-    let (Some(provider), Some(id)) = (provider, provider_id) else {
-        if provider.is_none() {
-            provider_errors.push(format!("{provider_name} API key is not configured"));
-        } else {
-            tracing::debug!(item_id = %item_id, "{missing_id_msg}");
-        }
-        return;
-    };
-    match provider.get_images(id, media_type).await {
-        Ok(found) => images.extend(found),
-        Err(error) => provider_errors.push(format!("{provider_name}: {error}")),
-    }
 }
 
 pub(super) async fn get_collection_remote_images(
@@ -393,7 +341,7 @@ pub(super) async fn get_remote_image_providers(
         MetadataReadResource::Collection(_) => vec![RemoteImageProvider::TheMovieDb],
         MetadataReadResource::Item(row) => {
             let lib_opts = item_library_options(&state.db, row.id).await?;
-            let scrape_opts = scrape_options_from_library_options(&lib_opts, &row.r#type);
+            let scrape_opts = ScrapeOptions::from_library_options(&lib_opts, &row.r#type);
             remote_image_provider_order(
                 &scrape_opts.image_fetcher_order,
                 !scrape_opts.image_fetchers_configured,
@@ -425,12 +373,7 @@ impl RemoteImageProvider {
     }
 
     pub(super) fn matches(self, configured_name: &str) -> bool {
-        match self {
-            Self::FanArt => fetcher_matches(configured_name, "FanArt"),
-            Self::TheMovieDb => fetcher_matches(configured_name, "TheMovieDb"),
-            Self::TheTvDb => fetcher_matches(configured_name, "TheTvDb"),
-            Self::Bangumi => fetcher_matches(configured_name, "Bangumi"),
-        }
+        fetcher_matches(configured_name, self.name())
     }
 }
 
@@ -633,14 +576,16 @@ pub(super) async fn collection_for_metadata_access(
             emby_db::repo::external_lists::get_by_target_collection_id(&state.db, collection_id)
                 .await?
         {
-            if crate::routes::external_lists::can_access_external_list_collection(
+            if crate::routes::external_lists::external_collection_scope(
                 state,
                 auth.user_id,
                 auth.is_admin,
-                &ext_list,
+                &collection,
+                &ext_list.source_library_ids,
                 &access,
             )
             .await?
+            .is_some()
             {
                 return Ok(Some(collection));
             }

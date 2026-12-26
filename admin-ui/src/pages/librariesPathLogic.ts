@@ -1,5 +1,5 @@
 import type { Library, MediaPathInfo } from '../api'
-import { DEFAULT_LIBRARY_OPTIONS } from '../types/library'
+import { DEFAULT_LIBRARY_OPTIONS } from '../types/library.js'
 
 export type LibraryPathChange =
   | { type: 'add' | 'update'; info: MediaPathInfo }

@@ -132,13 +132,51 @@ pub fn ffmpeg_container_name(container: &str) -> String {
 ///
 /// Returns a Vec of argument strings ready to pass to `tokio::process::Command`.
 pub fn build_stream_args(params: &TranscodeParams) -> Vec<String> {
+    build_args(params, OutputMode::Pipe)
+}
+
+enum OutputMode<'a> {
+    Pipe,
+    Hls {
+        output_dir: &'a Path,
+        storage_id: &'a str,
+    },
+}
+
+pub fn build_hls_args(params: &TranscodeParams, output_dir: &Path) -> Vec<String> {
+    build_hls_output_args(
+        params,
+        output_dir,
+        params.play_session_id.as_deref().unwrap_or("default"),
+    )
+}
+
+pub(crate) fn build_hls_output_args(
+    params: &TranscodeParams,
+    output_dir: &Path,
+    storage_id: &str,
+) -> Vec<String> {
+    build_args(
+        params,
+        OutputMode::Hls {
+            output_dir,
+            storage_id,
+        },
+    )
+}
+
+fn build_args(params: &TranscodeParams, mode: OutputMode<'_>) -> Vec<String> {
     let mut args: Vec<String> = Vec::new();
+    let clock = HlsClock::new(params.start_time_secs, params.hls_timestamp_map);
+    let hls = matches!(mode, OutputMode::Hls { .. });
+    let seek = if hls {
+        clock.start_time_secs()
+    } else {
+        params.start_time_secs
+    };
 
     // Seek before input for efficiency (ignore non-positive / non-finite offsets)
-    if let Some(start) = params
-        .start_time_secs
-        .filter(|start| start.is_finite() && *start > 0.0)
-    {
+    if let Some(start) = seek.filter(|start| start.is_finite() && *start > 0.0) {
         args.extend(["-ss".into(), format!("{start:.3}")]);
     }
 
@@ -146,6 +184,14 @@ pub fn build_stream_args(params: &TranscodeParams) -> Vec<String> {
 
     if supports_rw_timeout(&params.input) {
         args.extend(["-rw_timeout".into(), REMOTE_IO_TIMEOUT_MICROS.into()]);
+    }
+    if hls {
+        args.extend([
+            "-readrate".into(),
+            "2.0".into(),
+            "-readrate_initial_burst".into(),
+            "30".into(),
+        ]);
     }
     args.extend(["-i".into(), params.input.clone()]);
 
@@ -224,12 +270,16 @@ pub fn build_stream_args(params: &TranscodeParams) -> Vec<String> {
     args.extend(["-sn".into()]);
 
     // Timestamp handling
-    if params.copy_timestamps {
+    if !hls && params.copy_timestamps {
         args.extend(["-copyts".into()]);
     }
 
     // Output format
-    let muxer = ffmpeg_container_name(&params.container);
+    let muxer = if hls {
+        "hls".into()
+    } else {
+        ffmpeg_container_name(&params.container)
+    };
     let fragmented = matches!(muxer.as_str(), "mp4" | "mov");
     args.extend(["-f".into(), muxer]);
     if fragmented {
@@ -247,51 +297,21 @@ pub fn build_stream_args(params: &TranscodeParams) -> Vec<String> {
         "warning".into(),
     ]);
 
-    // Output to stdout
-    args.push("pipe:1".into());
-
-    args
-}
-
-/// Build FFmpeg arguments for HLS segmented output.
-pub fn build_hls_args(params: &TranscodeParams, output_dir: &Path) -> Vec<String> {
-    let clock = HlsClock::new(params.start_time_secs, params.hls_timestamp_map);
-    let mut args = build_stream_args(&TranscodeParams {
-        container: "hls".into(),
-        start_time_secs: clock.start_time_secs(),
-        // Input -ss rebases the timestamps. Restore the presentation offset
-        // exactly once, independently of the source container's start PTS.
-        copy_timestamps: false,
-        ..params.clone()
-    });
-
-    // Remove the final "pipe:1" — HLS writes to files
-    args.pop();
-
-    // Pace VOD HLS ahead of realtime with a generous initial burst so startup
-    // is immediate and steady playback never stalls waiting for segments while
-    // keeping CPU usage bounded.
-    if let Some(input_index) = args.iter().position(|arg| arg == "-i") {
-        args.splice(
-            input_index..input_index,
-            [
-                "-readrate".into(),
-                "2.0".into(),
-                "-readrate_initial_burst".into(),
-                "30".into(),
-            ],
-        );
-    }
-
+    let OutputMode::Hls {
+        output_dir,
+        storage_id,
+    } = mode
+    else {
+        args.push("pipe:1".into());
+        return args;
+    };
     let seg_duration = params.hls_segment_duration.unwrap_or(6);
-    let session_id = params.play_session_id.as_deref().unwrap_or("default");
-
     let segment_path = output_dir
-        .join(format!("{session_id}_%05d.ts"))
+        .join(format!("{storage_id}_%05d.ts"))
         .display()
         .to_string();
     let playlist_path = output_dir
-        .join(format!("{session_id}.m3u8"))
+        .join(format!("{storage_id}.m3u8"))
         .display()
         .to_string();
 

@@ -17,7 +17,6 @@ use serde_json::Value;
 use tokio::sync::watch;
 use tracing::warn;
 
-use crate::metadata_queue::scrape_options_for_item;
 use crate::workers::wait_for_shutdown;
 
 // Separate from discovery locks: live scans own their queue during enrichment,
@@ -358,7 +357,10 @@ async fn resume_library(
             finished = false;
             break;
         };
-        let mut opts = scrape_options_for_item(&ctx.options, &item.item_type);
+        let mut opts = emby_metadata::scraper::ScrapeOptions::from_library_options(
+            &ctx.options,
+            &item.item_type,
+        );
         opts.library_name = Some(ctx.lib.name.clone());
         opts.force_title_search = item.force_title_search;
         opts.reuse_existing_canonical = true;
@@ -376,7 +378,8 @@ async fn resume_library(
             proxy_url: rt.http_proxy.as_deref(),
             options: &opts,
         };
-        match request.run(state, ScrapeMode::Queued, Some(cancel)).await {
+        match emby_app::metadata_scrape::run(request, state, ScrapeMode::Queued, Some(cancel)).await
+        {
             Ok(Some(outcome @ (ScrapeOutcome::Updated { .. } | ScrapeOutcome::ReusedExisting))) => {
                 changed = true;
                 if matches!(outcome, ScrapeOutcome::Updated { .. })

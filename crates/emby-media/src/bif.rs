@@ -3,10 +3,11 @@
 //! Lives in `emby-media` so both API routes and background video preview
 //! workers share the exact same implementation without cross-layer coupling.
 
+use crate::thumbnail;
+pub(crate) use crate::thumbnail::*;
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use emby_core::concurrency::KeyedAsyncLocks;
 use emby_core::error::{AppError, AppResult};
@@ -25,143 +26,9 @@ const MAX_THUMBNAILS: u32 = 720;
 const BIF_TAG_METADATA_CONCURRENCY: usize = 16;
 const FFPROBE_DURATION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 const FFMPEG_BIF_EXTRACT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15 * 60);
-const VULKAN_RETRY_COOLDOWN_SECS: u64 = 300;
 
 static BIF_GENERATION_LOCKS: LazyLock<KeyedAsyncLocks<(i64, i32)>> =
     LazyLock::new(KeyedAsyncLocks::default);
-static VULKAN_CLOCK_START: LazyLock<std::time::Instant> = LazyLock::new(std::time::Instant::now);
-
-pub(crate) struct VulkanCooldown {
-    retry_after_secs: AtomicU64,
-}
-
-impl VulkanCooldown {
-    pub(crate) const fn new() -> Self {
-        Self {
-            retry_after_secs: AtomicU64::new(0),
-        }
-    }
-
-    pub(crate) fn is_in_cooldown_at(&self, now_secs: u64) -> bool {
-        now_secs < self.retry_after_secs.load(Ordering::Relaxed)
-    }
-
-    pub(crate) fn record_failure_at(&self, now_secs: u64) {
-        self.retry_after_secs.store(
-            now_secs.saturating_add(VULKAN_RETRY_COOLDOWN_SECS),
-            Ordering::Relaxed,
-        );
-    }
-}
-
-static VULKAN_TONEMAP_COOLDOWN: VulkanCooldown = VulkanCooldown::new();
-
-fn vulkan_monotonic_now_secs() -> u64 {
-    // Offset by 1 so `0` always represents "no active failure cooldown".
-    VULKAN_CLOCK_START.elapsed().as_secs().saturating_add(1)
-}
-
-pub(crate) fn is_vulkan_tonemap_disabled() -> bool {
-    VULKAN_TONEMAP_COOLDOWN.is_in_cooldown_at(vulkan_monotonic_now_secs())
-}
-
-pub(crate) fn mark_vulkan_tonemap_disabled() {
-    VULKAN_TONEMAP_COOLDOWN.record_failure_at(vulkan_monotonic_now_secs());
-}
-
-async fn has_vulkan_gpu_node_at(nvidiactl: &Path, dri_dir: &Path) -> bool {
-    if tokio::fs::try_exists(nvidiactl).await.unwrap_or(false) {
-        return true;
-    }
-    let Ok(mut entries) = tokio::fs::read_dir(dri_dir).await else {
-        return false;
-    };
-    while let Ok(Some(entry)) = entries.next_entry().await {
-        if entry
-            .file_name()
-            .to_str()
-            .is_some_and(|name| name.starts_with("renderD") && name.len() > "renderD".len())
-        {
-            return true;
-        }
-    }
-    false
-}
-
-pub(crate) async fn can_attempt_vulkan_tonemap() -> bool {
-    !is_vulkan_tonemap_disabled()
-        && has_vulkan_gpu_node_at(Path::new("/dev/nvidiactl"), Path::new("/dev/dri")).await
-}
-
-pub(crate) fn is_hdr_video_stream_json(stream: &serde_json::Value) -> bool {
-    let field_matches = |key: &str, pred: fn(&str) -> bool| -> bool {
-        stream
-            .get(key)
-            .and_then(serde_json::Value::as_str)
-            .is_some_and(|val| pred(&val.to_ascii_lowercase()))
-    };
-
-    if field_matches("color_transfer", |trc| {
-        matches!(trc, "smpte2084" | "smpte428" | "arib-std-b67")
-    }) {
-        return true;
-    }
-    if field_matches("color_primaries", |pri| pri.starts_with("bt2020"))
-        || field_matches("color_space", |spc| spc.starts_with("bt2020"))
-    {
-        return true;
-    }
-    if field_matches("codec_tag_string", |tag| {
-        matches!(tag, "dvh1" | "dvhe" | "dvav" | "dav1")
-    }) {
-        return true;
-    }
-    if let Some(side_data) = stream
-        .get("side_data_list")
-        .and_then(serde_json::Value::as_array)
-    {
-        for entry in side_data {
-            if entry.get("dv_profile").is_some() {
-                return true;
-            }
-            if entry
-                .get("side_data_type")
-                .and_then(serde_json::Value::as_str)
-                .is_some_and(|kind| kind.to_ascii_lowercase().contains("dovi"))
-            {
-                return true;
-            }
-        }
-    }
-    false
-}
-
-pub(crate) fn ffprobe_json_has_hdr_video(json: &serde_json::Value) -> bool {
-    json.get("streams")
-        .and_then(serde_json::Value::as_array)
-        .is_some_and(|streams| streams.iter().any(is_hdr_video_stream_json))
-}
-
-pub(crate) fn vulkan_libplacebo_tonemap_filter(width: i32, prefix: Option<&str>) -> String {
-    let core = format!(
-        "libplacebo=w={width}:h=-2:colorspace=bt709:color_primaries=bt709:color_trc=iec61966-2-1:range=pc:tonemapping=hable:apply_dolbyvision=1:format=yuvj420p"
-    );
-    match prefix {
-        Some(pre) if !pre.is_empty() => format!("{pre},{core}"),
-        _ => core,
-    }
-}
-
-pub(crate) fn software_zscale_tonemap_filter(width: i32, prefix: Option<&str>) -> String {
-    let core = format!(
-        "zscale=t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,tonemap=tonemap=hable:desat=0,zscale=t=bt709:m=bt709:r=pc,format=yuvj420p,scale={width}:-2:in_range=pc:out_range=pc"
-    );
-    match prefix {
-        Some(pre) if !pre.is_empty() => format!("{pre},{core}"),
-        _ => core,
-    }
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "PascalCase")]
 pub struct BifFrame {
@@ -322,18 +189,23 @@ async fn generate_bif_asset(
     })?;
     clear_generated_frames(dir).await?;
 
-    let (duration_secs, is_hdr) = match params.run_time_ticks {
-        Some(ticks) if ticks > 0 => {
-            let secs = ticks as f64 / 10_000_000.0;
-            let hdr =
-                probe_video_hdr_flag(params.ffprobe_path, params.media_input, params.cancel_rx)
-                    .await?;
-            (secs, hdr)
-        }
-        _ => {
-            probe_duration_and_hdr(params.ffprobe_path, params.media_input, params.cancel_rx)
-                .await?
-        }
+    let known = params
+        .run_time_ticks
+        .filter(|ticks| *ticks > 0)
+        .map(|ticks| ticks as f64 / 10_000_000.0);
+    let (duration_secs, is_hdr) = match probe_duration_and_hdr(
+        params.ffprobe_path,
+        params.media_input,
+        params.cancel_rx,
+        known,
+    )
+    .await
+    {
+        Ok(info) => info,
+        Err(error) => match known {
+            Some(secs) if !params.cancel_rx.is_some_and(|rx| *rx.borrow()) => (secs, false),
+            _ => return Err(error),
+        },
     };
     if duration_secs <= 0.0 {
         return Err(AppError::NotFound("Cannot determine video duration".into()));
@@ -357,7 +229,7 @@ async fn generate_bif_asset(
         )
         .await?;
 
-        let frames = collect_frames(&staging_dir, interval_secs).await?;
+        let (frames, sizes) = collect_frames(&staging_dir, interval_secs).await?;
         if frames.is_empty() {
             return Err(AppError::NotFound(
                 "No seek thumbnails were generated".into(),
@@ -374,7 +246,7 @@ async fn generate_bif_asset(
             aspect_ratio,
             thumbnails: frames,
         };
-        write_bif_file(bif_path, &manifest, &staging_dir).await?;
+        write_bif_file(bif_path, &manifest, &staging_dir, &sizes).await?;
         write_manifest_file(manifest_path, &manifest).await?;
 
         Ok(BifAsset {
@@ -449,62 +321,25 @@ async fn clear_generated_frames(dir: &Path) -> AppResult<()> {
     Ok(())
 }
 
-async fn probe_video_hdr_flag(
-    ffprobe_path: &Path,
-    input: &str,
-    cancel_rx: Option<&tokio::sync::watch::Receiver<bool>>,
-) -> AppResult<bool> {
-    if cancel_rx.is_some_and(|rx| *rx.borrow()) {
-        return Err(AppError::InternalError("BIF extraction cancelled".into()));
-    }
-    let mut command = media_command(ffprobe_path);
-    command
-        .args([
-            "-v",
-            "quiet",
-            "-print_format",
-            "json",
-            "-select_streams",
-            "v:0",
-            "-show_streams",
-            input,
-        ])
-        .stdin(std::process::Stdio::null());
-    match wait_command_output_cancelable(
-        command,
-        FFPROBE_DURATION_TIMEOUT,
-        cancel_rx,
-        "ffprobe timed out inspecting video stream",
-        "ffprobe failed",
-    )
-    .await
-    {
-        Ok(output) if output.status.success() => {
-            Ok(serde_json::from_slice::<serde_json::Value>(&output.stdout)
-                .map(|json| ffprobe_json_has_hdr_video(&json))
-                .unwrap_or(false))
-        }
-        Err(err) if cancel_rx.is_some_and(|rx| *rx.borrow()) => Err(err),
-        _ => Ok(false),
-    }
-}
-
 async fn probe_duration_and_hdr(
     ffprobe_path: &Path,
     input: &str,
     cancel_rx: Option<&tokio::sync::watch::Receiver<bool>>,
+    known: Option<f64>,
 ) -> AppResult<(f64, bool)> {
     if cancel_rx.is_some_and(|rx| *rx.borrow()) {
         return Err(AppError::InternalError("BIF extraction cancelled".into()));
     }
     let mut command = media_command(ffprobe_path);
+    if known.is_none() {
+        command.arg("-show_format");
+    }
     command
         .args([
             "-v",
             "quiet",
             "-print_format",
             "json",
-            "-show_format",
             "-select_streams",
             "v:0",
             "-show_streams",
@@ -533,7 +368,10 @@ async fn probe_duration_and_hdr(
         .and_then(|v| v.as_str())
         .and_then(|v| v.parse::<f64>().ok())
         .unwrap_or(0.0);
-    Ok((duration_secs, ffprobe_json_has_hdr_video(&json)))
+    Ok((
+        known.unwrap_or(duration_secs),
+        ffprobe_json_has_hdr_video(&json),
+    ))
 }
 
 async fn run_ffmpeg_thumbnail_extract_once(
@@ -555,9 +393,7 @@ async fn run_ffmpeg_thumbnail_extract_once(
         "-filter_threads",
         "1",
     ]);
-    if use_vulkan {
-        command.args(["-init_hw_device", "vulkan=vk", "-filter_hw_device", "vk"]);
-    }
+    thumbnail::configure_vulkan(&mut command, use_vulkan);
     command
         .args([
             "-y",
@@ -614,78 +450,36 @@ async fn run_ffmpeg_thumbnail_extract(
     let fps_prefix = format!("fps=1/{interval_secs}");
     let plain_filter = format!("{fps_prefix},scale={width}:-2");
 
-    if !is_hdr {
-        let output = run_ffmpeg_thumbnail_extract_once(
-            ffmpeg_path,
-            input,
-            &output_pattern,
-            &plain_filter,
-            false,
-            cancel_rx,
-        )
-        .await?;
-        if !output.status.success() {
-            return Err(format_ffmpeg_extract_failure(&output));
-        }
-        return Ok(());
-    }
-
-    let mut vulkan_failed = false;
-    if can_attempt_vulkan_tonemap().await {
-        let vk_filter = vulkan_libplacebo_tonemap_filter(width, Some(&fps_prefix));
-        let vk_out = run_ffmpeg_thumbnail_extract_once(
-            ffmpeg_path,
-            input,
-            &output_pattern,
-            &vk_filter,
-            true,
-            cancel_rx,
-        )
-        .await?;
-        if vk_out.status.success() {
-            return Ok(());
-        }
-        vulkan_failed = true;
-        clear_generated_frames(dir).await?;
-    }
-
-    let sw_filter = software_zscale_tonemap_filter(width, Some(&fps_prefix));
-    let sw_out = run_ffmpeg_thumbnail_extract_once(
-        ffmpeg_path,
-        input,
-        &output_pattern,
-        &sw_filter,
-        false,
-        cancel_rx,
+    thumbnail::extract(
+        is_hdr,
+        width,
+        Some(&fps_prefix),
+        plain_filter,
+        |filter, vulkan, last| {
+            let output_pattern = output_pattern.clone();
+            async move {
+                let output = run_ffmpeg_thumbnail_extract_once(
+                    ffmpeg_path,
+                    input,
+                    &output_pattern,
+                    &filter,
+                    vulkan,
+                    cancel_rx,
+                )
+                .await?;
+                if output.status.success() {
+                    return Ok(true);
+                }
+                if last {
+                    return Err(format_ffmpeg_extract_failure(&output));
+                }
+                clear_generated_frames(dir).await?;
+                Ok(false)
+            }
+        },
     )
     .await?;
-    if sw_out.status.success() {
-        if vulkan_failed {
-            mark_vulkan_tonemap_disabled();
-            tracing::info!("Vulkan libplacebo tonemapping unavailable; cached software fallback");
-        }
-        return Ok(());
-    }
-
-    clear_generated_frames(dir).await?;
-    let plain_out = run_ffmpeg_thumbnail_extract_once(
-        ffmpeg_path,
-        input,
-        &output_pattern,
-        &plain_filter,
-        false,
-        cancel_rx,
-    )
-    .await?;
-    if plain_out.status.success() {
-        if vulkan_failed {
-            mark_vulkan_tonemap_disabled();
-            tracing::info!("Vulkan libplacebo tonemapping unavailable; cached fallback");
-        }
-        return Ok(());
-    }
-
-    Err(format_ffmpeg_extract_failure(&plain_out))
+    Ok(())
 }
 
 async fn wait_command_output_cancelable(
@@ -719,7 +513,7 @@ async fn wait_command_output_cancelable(
     }
 }
 
-async fn collect_frames(dir: &Path, interval_secs: u32) -> AppResult<Vec<BifFrame>> {
+async fn collect_frames(dir: &Path, interval_secs: u32) -> AppResult<(Vec<BifFrame>, Vec<u64>)> {
     let mut paths = Vec::new();
     let mut entries = tokio::fs::read_dir(dir).await.map_err(AppError::IoError)?;
     while let Some(entry) = entries.next_entry().await.map_err(AppError::IoError)? {
@@ -730,33 +524,44 @@ async fn collect_frames(dir: &Path, interval_secs: u32) -> AppResult<Vec<BifFram
     }
     paths.sort();
 
-    Ok(stream::iter(paths)
+    let entries = stream::iter(paths)
         .map(|path| async move {
             let file_name = path
                 .file_name()
                 .and_then(|v| v.to_str())
                 .unwrap_or("frame.jpg")
                 .to_string();
-            let image_tag = hash_file_tag(&path).await;
-            (file_name, image_tag)
+            let meta = tokio::fs::metadata(&path).await?;
+            Ok::<_, std::io::Error>((file_name, hash_file_tag(&path, &meta), meta.len()))
         })
         .buffered(BIF_TAG_METADATA_CONCURRENCY)
-        .enumerate()
-        .map(|(index, (file_name, image_tag))| BifFrame {
+        .collect::<Vec<_>>()
+        .await;
+    let mut frames = Vec::with_capacity(entries.len());
+    let mut sizes = Vec::with_capacity(entries.len());
+    for (index, entry) in entries.into_iter().enumerate() {
+        let (file_name, image_tag, size) = entry?;
+        frames.push(BifFrame {
             position_ticks: index as i64 * interval_secs as i64 * 10_000_000,
             image_tag,
             file_name,
-        })
-        .collect()
-        .await)
+        });
+        sizes.push(size);
+    }
+    Ok((frames, sizes))
 }
 
-async fn write_bif_file(bif_path: &Path, manifest: &BifManifest, dir: &Path) -> AppResult<()> {
+async fn write_bif_file(
+    bif_path: &Path,
+    manifest: &BifManifest,
+    dir: &Path,
+    sizes: &[u64],
+) -> AppResult<()> {
     let parent = bif_path
         .parent()
         .ok_or_else(|| AppError::InternalError("BIF output has no parent directory".into()))?;
     let temporary = parent.join(format!(".index-{}.bif.tmp", Uuid::new_v4().simple()));
-    if let Err(error) = write_bif_file_inner(&temporary, manifest, dir).await {
+    if let Err(error) = write_bif_file_inner(&temporary, manifest, dir, sizes).await {
         let _ = tokio::fs::remove_file(&temporary).await;
         return Err(error);
     }
@@ -770,21 +575,22 @@ async fn write_bif_file(bif_path: &Path, manifest: &BifManifest, dir: &Path) -> 
     Ok(())
 }
 
-async fn write_bif_file_inner(path: &Path, manifest: &BifManifest, dir: &Path) -> AppResult<()> {
+async fn write_bif_file_inner(
+    path: &Path,
+    manifest: &BifManifest,
+    dir: &Path,
+    sizes: &[u64],
+) -> AppResult<()> {
     let count = u32::try_from(manifest.thumbnails.len())
         .map_err(|_| AppError::InternalError("Too many BIF thumbnails".into()))?;
     let mut offset = 64_u64
         .checked_add(u64::from(count + 1) * 8)
         .ok_or_else(|| AppError::InternalError("BIF index is too large".into()))?;
     let mut offsets = Vec::with_capacity(manifest.thumbnails.len());
-    for frame in &manifest.thumbnails {
+    for &size in sizes {
         offsets.push(u32::try_from(offset).map_err(|_| {
             AppError::InternalError("BIF output exceeds the 4 GiB format limit".into())
         })?);
-        let size = tokio::fs::metadata(dir.join(&frame.file_name))
-            .await
-            .map_err(AppError::IoError)?
-            .len();
         offset = offset
             .checked_add(size)
             .ok_or_else(|| AppError::InternalError("BIF output size overflow".into()))?;
@@ -811,27 +617,28 @@ async fn write_bif_file_inner(path: &Path, manifest: &BifManifest, dir: &Path) -
     output.write_all(&u32::MAX.to_le_bytes()).await?;
     output.write_all(&final_offset.to_le_bytes()).await?;
 
-    for frame in &manifest.thumbnails {
+    for (frame, &size) in manifest.thumbnails.iter().zip(sizes) {
         let mut image = tokio::fs::File::open(dir.join(&frame.file_name))
             .await
             .map_err(AppError::IoError)?;
-        tokio::io::copy(&mut image, &mut output)
-            .await
-            .map_err(AppError::IoError)?;
+        let copied = tokio::io::copy(&mut image, &mut output).await?;
+        if copied != size {
+            return Err(AppError::InternalError(
+                "BIF frame size changed during encoding".into(),
+            ));
+        }
     }
     output.flush().await.map_err(AppError::IoError)
 }
 
-async fn hash_file_tag(path: &Path) -> String {
+fn hash_file_tag(path: &Path, meta: &std::fs::Metadata) -> String {
     use std::collections::hash_map::DefaultHasher;
 
     let mut h = DefaultHasher::new();
     path.hash(&mut h);
-    if let Ok(meta) = tokio::fs::metadata(path).await {
-        meta.len().hash(&mut h);
-        if let Ok(modified) = meta.modified() {
-            modified.hash(&mut h);
-        }
+    meta.len().hash(&mut h);
+    if let Ok(modified) = meta.modified() {
+        modified.hash(&mut h);
     }
     format!("{:016x}", h.finish())
 }

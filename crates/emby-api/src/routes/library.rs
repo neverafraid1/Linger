@@ -28,7 +28,7 @@ pub(crate) use emby_app::types::stable_tag;
 use super::images::library_primary_image_tags;
 use crate::middleware::auth::AuthenticatedUser;
 use crate::routes::access::{
-    emby_guid_format_error, emby_object_ref_error, require_admin, visible_library_ids,
+    UserAccessContext, emby_guid_format_error, emby_object_ref_error, require_admin,
 };
 use crate::state::ApiState;
 
@@ -101,7 +101,7 @@ async fn refresh_library(
         .map(std::path::PathBuf::from);
     if let Some(library_id) = query.library_id.as_deref() {
         let library = virtual_folder_by_id(&state, library_id).await?;
-        if library.is_virtual() {
+        if library.is_virtual() || emby_db::repo::libraries::is_boxsets_library(&library) {
             return Ok(StatusCode::NO_CONTENT);
         }
         enqueue_library_refresh(
@@ -224,16 +224,49 @@ async fn get_media_folders(
     Ok(Json(json!({ "Items": items, "TotalRecordCount": total })))
 }
 
+pub(crate) async fn ensure_system_boxsets_library_for_state(
+    state: &ApiState,
+) -> AppResult<Option<emby_db::models::LibraryRow>> {
+    let (row, created) = emby_db::repo::libraries::ensure_system_boxsets_library(&state.db).await?;
+    if let Some(ref lib) = row
+        && created
+    {
+        state
+            .inner
+            .cache_media_resource_kind(lib.id, emby_core::state::MediaResourceKind::Library);
+        state.invalidate_all_visible_library_ids().await;
+        state.notify_library_watchers();
+    }
+    Ok(row)
+}
+
 pub(crate) async fn load_visible_libraries(
     state: &ApiState,
     user_id: uuid::Uuid,
 ) -> AppResult<Vec<emby_db::models::LibraryRow>> {
-    let visible: std::collections::HashSet<i64> = visible_library_ids(state, user_id)
-        .await?
-        .into_iter()
-        .collect();
+    let _ = ensure_system_boxsets_library_for_state(state).await?;
+    let access = UserAccessContext::load(state, user_id).await?;
+    let visible: std::collections::HashSet<i64> =
+        access.visible_library_ids.iter().copied().collect();
     let mut libraries = emby_db::repo::libraries::get_all(&state.db).await?;
     libraries.retain(|library| visible.contains(&library.id));
+    if libraries
+        .iter()
+        .any(emby_db::repo::libraries::is_system_boxsets_library)
+    {
+        let has_collections = emby_db::repo::collections::has_any_visible_collection(
+            &state.db,
+            user_id,
+            user_id.is_nil(),
+            &access.visible_library_ids,
+            access.visibility_policy(),
+        )
+        .await?;
+        if !has_collections {
+            libraries
+                .retain(|library| !emby_db::repo::libraries::is_system_boxsets_library(library));
+        }
+    }
     Ok(libraries)
 }
 
@@ -377,7 +410,15 @@ async fn get_selectable_folders(
 }
 
 async fn build_virtual_folder_items(state: &ApiState) -> AppResult<Vec<Value>> {
-    let libs = emby_db::repo::libraries::get_all(&state.db).await?;
+    let _ = ensure_system_boxsets_library_for_state(state).await?;
+    let mut libs = emby_db::repo::libraries::get_all(&state.db).await?;
+    if libs
+        .iter()
+        .any(emby_db::repo::libraries::is_system_boxsets_library)
+        && !emby_db::repo::collections::exists_any(&state.db).await?
+    {
+        libs.retain(|lib| !emby_db::repo::libraries::is_system_boxsets_library(lib));
+    }
     let primary_image_tags = library_primary_image_tags(
         state,
         &libs.iter().map(|library| library.id).collect::<Vec<_>>(),
@@ -407,7 +448,7 @@ async fn build_virtual_folder_items(state: &ApiState) -> AppResult<Vec<Value>> {
             virtual_folder_library_options(&lib.options, &lib.r#type, &lib.paths),
         );
         folder.insert("ItemId".into(), json!(lib.id.to_string()));
-        if lib.is_virtual() {
+        if lib.is_virtual() || emby_db::repo::libraries::is_boxsets_library(lib) {
             folder.insert("IsVirtual".into(), json!(true));
             if let Some(cfg) = lib.virtual_library_config() {
                 folder.insert(
@@ -502,6 +543,11 @@ async fn create_virtual_folder(
         })
         .unwrap_or_else(|| "movies".into());
     let paths = body.get("Paths").map(library_paths).unwrap_or_default();
+    if collection_type.eq_ignore_ascii_case("boxsets") && !paths.is_empty() {
+        return Err(AppError::ValidationError(
+            "合集媒体库不支持管理物理目录".into(),
+        ));
+    }
     validate_library_paths(&paths).await?;
     let options = options_with_path_infos(
         &create_library_options(body.get("LibraryOptions"), &collection_type),
@@ -543,6 +589,11 @@ async fn delete_virtual_folder(
     require_admin(&auth)?;
     let id_str = q.id.as_deref().ok_or_else(emby_object_ref_error)?;
     let library = virtual_folder_by_id(&state, id_str).await?;
+    if emby_db::repo::libraries::is_system_boxsets_library(&library) {
+        return Err(AppError::ValidationError(
+            "系统合集媒体库不支持手动删除".into(),
+        ));
+    }
     let removed_images = emby_db::repo::libraries::delete(&state.db, library.id).await?;
     state.invalidate_media_resource_kind(library.id);
     crate::routes::images::remove_unreferenced_image_paths(&state, &removed_images).await;
@@ -588,6 +639,11 @@ async fn add_virtual_folder_path(
     if library.is_virtual() {
         return Err(AppError::ValidationError(
             "虚拟媒体库不支持管理物理目录".into(),
+        ));
+    }
+    if emby_db::repo::libraries::is_boxsets_library(&library) {
+        return Err(AppError::ValidationError(
+            "合集媒体库不支持管理物理目录".into(),
         ));
     }
     let supplied_path_info = body.get("PathInfo").filter(|value| !value.is_null());
@@ -654,6 +710,11 @@ async fn remove_virtual_folder_path(
             "虚拟媒体库不支持管理物理目录".into(),
         ));
     }
+    if emby_db::repo::libraries::is_boxsets_library(&library) {
+        return Err(AppError::ValidationError(
+            "合集媒体库不支持管理物理目录".into(),
+        ));
+    }
     let updated = emby_db::repo::libraries::update_locked_with(&state.db, library.id, |locked| {
         let existing_paths = library_paths(&locked.paths);
         let existing_infos = stored_path_infos(&existing_paths, &locked.options);
@@ -716,6 +777,11 @@ async fn update_virtual_folder_path(
     if library.is_virtual() {
         return Err(AppError::ValidationError(
             "虚拟媒体库不支持管理物理目录".into(),
+        ));
+    }
+    if emby_db::repo::libraries::is_boxsets_library(&library) {
+        return Err(AppError::ValidationError(
+            "合集媒体库不支持管理物理目录".into(),
         ));
     }
     let path_info = body

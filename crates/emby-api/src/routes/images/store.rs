@@ -9,7 +9,7 @@ impl ImageStoreContext for ApiState {
         &self.inner
     }
 
-    async fn validate_image(&self, body: &[u8]) -> AppResult<ImageDimensions> {
+    async fn validate_image(&self, body: bytes::Bytes) -> AppResult<ImageDimensions> {
         let permit = self.acquire_image_render_permit().await?;
         emby_app::image_store::validate_and_measure_image(body, permit).await
     }
@@ -19,12 +19,12 @@ pub(super) async fn resolve_image_owner_result(state: &ApiState, id: i64) -> App
     let not_found = || AppError::NotFound(format!("Item or library {id} not found"));
     match resolve_media_resource_kind_cached(&state.inner, id).await? {
         Some(emby_core::state::MediaResourceKind::MediaVersion) => {
-            let item = emby_db::repo::items::get_by_id(&state.db, id)
+            let entity_id = emby_db::repo::items::entity_id_for_version(&state.db, id)
                 .await?
                 .ok_or_else(not_found)?;
             Ok(ImageOwner {
                 storage_type: "Entity",
-                storage_id: item.entity_id,
+                storage_id: entity_id,
             })
         }
         Some(emby_core::state::MediaResourceKind::Library) => Ok(ImageOwner {
@@ -147,10 +147,16 @@ pub(super) async fn require_image_owner_access_for_kind(
                     emby_db::repo::external_lists::get_by_target_collection_id(&state.db, id)
                         .await?
                 {
-                    if crate::routes::external_lists::can_access_external_list_collection(
-                        state, user_id, is_admin, &ext_list, &access,
+                    if crate::routes::external_lists::external_collection_scope(
+                        state,
+                        user_id,
+                        is_admin,
+                        &collection,
+                        &ext_list.source_library_ids,
+                        &access,
                     )
                     .await?
+                    .is_some()
                     {
                         return Ok(ImageOwner {
                             storage_type: "Collection",

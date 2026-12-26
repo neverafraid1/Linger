@@ -12,6 +12,7 @@ import {
   type UserConfiguration,
   type UserPolicy,
 } from '../api'
+import { pageAfterRemoval } from '../lib/pagination'
 import SafeImage from '../components/SafeImage'
 import LibraryDisplayPreferencesEditor from '../components/LibraryDisplayPreferencesEditor'
 import {
@@ -31,6 +32,14 @@ import { PAGE_SIZE, useCachedPage } from '../lib/useCachedPage'
 import { cn } from '../lib/utils'
 
 const USERS_CACHE_KEY = 'page:users'
+const trackOverrides = [
+  { key: 'LinlangAudioLanguageOrder', label: '音轨', options: AUDIO_TRACK_OPTIONS },
+  { key: 'LinlangSubtitleLanguageOrder', label: '字幕', options: SUBTITLE_TRACK_OPTIONS },
+] as const
+
+function hasTrackOverrides(config?: Partial<UserConfiguration> | null) {
+  return trackOverrides.some(({ key }) => Array.isArray(config?.[key]) && config[key].length > 0)
+}
 
 function normalizeEntityId(id?: string | null): string {
   return (id || '').replace(/-/g, '').toLowerCase()
@@ -89,12 +98,7 @@ function EditUserModal({
   const [newPw, setNewPw] = useState('')
   const [confirmPw, setConfirmPw] = useState('')
   const [clearingTracks, setClearingTracks] = useState(false)
-  const [advancedTracksOpen, setAdvancedTracksOpen] = useState(() => {
-    const audioOrder = user.Configuration?.LinlangAudioLanguageOrder
-    const subtitleOrder = user.Configuration?.LinlangSubtitleLanguageOrder
-    return (Array.isArray(audioOrder) && audioOrder.length > 0)
-      || (Array.isArray(subtitleOrder) && subtitleOrder.length > 0)
-  })
+  const [advancedTracksOpen, setAdvancedTracksOpen] = useState(() => hasTrackOverrides(user.Configuration))
   const tabBodyRef = useRef<HTMLDivElement>(null)
 
   const isSelf = normalizeEntityId(user.Id) === normalizeEntityId(api.getCurrentUserId())
@@ -171,7 +175,7 @@ function EditUserModal({
   }
 
   function setTrackOrderOverride(
-    key: 'LinlangAudioLanguageOrder' | 'LinlangSubtitleLanguageOrder',
+    key: typeof trackOverrides[number]['key'],
     next: string[] | null,
   ) {
     const normalized = next && next.length > 0 ? next : null
@@ -285,7 +289,6 @@ function EditUserModal({
       }
       await savePolicy('access')
       if (isSelf) {
-        await api.getUser(user.Id).catch(() => {})
         window.dispatchEvent(new Event('linlang:user-updated'))
       }
       toast.success('用户已更新')
@@ -353,6 +356,9 @@ function EditUserModal({
     }
   }
 
+  const assignableLibraries = libraries.filter(
+    library => library.CollectionType?.toLowerCase() !== 'boxsets',
+  )
   const enabledDeviceIds = policy.EnabledDevices || []
   const enabledDeviceSet = new Set(enabledDeviceIds)
   const normalizedUserId = normalizeEntityId(user.Id)
@@ -363,13 +369,7 @@ function EditUserModal({
   )
   const knownDeviceIdentifiers = new Set(userDevices.map(deviceIdentifier).filter(Boolean))
   const orphanEnabledDevices = enabledDeviceIds.filter(id => id && !knownDeviceIdentifiers.has(id))
-  const userAudioOrder = Array.isArray(configuration.LinlangAudioLanguageOrder)
-    ? configuration.LinlangAudioLanguageOrder
-    : []
-  const userSubtitleOrder = Array.isArray(configuration.LinlangSubtitleLanguageOrder)
-    ? configuration.LinlangSubtitleLanguageOrder
-    : []
-  const hasTrackOrderOverrides = userAudioOrder.length > 0 || userSubtitleOrder.length > 0
+  const hasTrackOrderOverrides = hasTrackOverrides(configuration)
   const isCustomSubtitleMode = !!configuration.LinlangCustomSubtitleMode
     || (configuration.LinlangCustomSubtitleMode == null
       && !!globalSubtitleMode
@@ -447,7 +447,7 @@ function EditUserModal({
                   />
                   {policy.EnableAllFolders === false && (
                     <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 pt-1">
-                      {libraries.map(library => (
+                      {assignableLibraries.map(library => (
                         <label key={library.Id} className="flex items-center gap-2 text-[13px] text-ink cursor-pointer">
                           <input
                             type="checkbox"
@@ -479,7 +479,7 @@ function EditUserModal({
               <div className="rounded-xl border border-line bg-canvas/40 px-4 py-1">
                 <SwitchRow
                   label="允许下载媒体"
-                  checked={policy.EnableContentDownloading !== false}
+                  checked={policy.EnableContentDownloading === true}
                   onCheckedChange={v => updatePolicy('EnableContentDownloading', v)}
                 />
                 <SwitchRow
@@ -694,55 +694,31 @@ function EditUserModal({
                         为此用户单独指定音轨与字幕语言优先级；留空或点击“重置为继承全局”并保存后，将恢复继承全服默认设置。
                       </p>
 
-                      <div className="space-y-1.5">
-                        <div className="flex items-center justify-between gap-2">
-                          <label className="text-[13px] font-medium text-ink">音轨语言优先级</label>
-                          {userAudioOrder.length > 0 && (
-                            <Button
-                              type="button"
-                              variant="link"
-                              size="sm"
+                      {trackOverrides.map(({ key, label, options }) => {
+                        const value = Array.isArray(configuration[key]) ? configuration[key] : []
+                        return (
+                          <div key={key} className="space-y-1.5">
+                            <div className="flex items-center justify-between gap-2">
+                              <label className="text-[13px] font-medium text-ink">{label}语言优先级</label>
+                              {value.length > 0 && (
+                                <Button type="button" variant="link" size="sm" disabled={saving}
+                                  onClick={() => setTrackOrderOverride(key, null)}
+                                >
+                                  重置为继承全局
+                                </Button>
+                              )}
+                            </div>
+                            <OrderedTrackTokenList
+                              value={value}
+                              onChange={next => setTrackOrderOverride(key, next)}
+                              options={options}
+                              emptyHint="未自定义，继承全局默认"
+                              addPlaceholder={`添加${label}语言...`}
                               disabled={saving}
-                              onClick={() => setTrackOrderOverride('LinlangAudioLanguageOrder', null)}
-                            >
-                              重置为继承全局
-                            </Button>
-                          )}
-                        </div>
-                        <OrderedTrackTokenList
-                          value={userAudioOrder}
-                          onChange={next => setTrackOrderOverride('LinlangAudioLanguageOrder', next)}
-                          options={AUDIO_TRACK_OPTIONS}
-                          emptyHint="未自定义，继承全局默认"
-                          addPlaceholder="添加音轨语言..."
-                          disabled={saving}
-                        />
-                      </div>
-
-                      <div className="space-y-1.5">
-                        <div className="flex items-center justify-between gap-2">
-                          <label className="text-[13px] font-medium text-ink">字幕语言优先级</label>
-                          {userSubtitleOrder.length > 0 && (
-                            <Button
-                              type="button"
-                              variant="link"
-                              size="sm"
-                              disabled={saving}
-                              onClick={() => setTrackOrderOverride('LinlangSubtitleLanguageOrder', null)}
-                            >
-                              重置为继承全局
-                            </Button>
-                          )}
-                        </div>
-                        <OrderedTrackTokenList
-                          value={userSubtitleOrder}
-                          onChange={next => setTrackOrderOverride('LinlangSubtitleLanguageOrder', next)}
-                          options={SUBTITLE_TRACK_OPTIONS}
-                          emptyHint="未自定义，继承全局默认"
-                          addPlaceholder="添加字幕语言..."
-                          disabled={saving}
-                        />
-                      </div>
+                            />
+                          </div>
+                        )
+                      })}
                     </div>
                   )}
                 </div>
@@ -877,7 +853,7 @@ export default function UsersPage() {
       remove: () => api.deleteUser(user.Id),
       onSuccess: () => {
         toast.success('已删除用户')
-        const nextPage = users.length === 1 && page > 0 ? page - 1 : page
+        const nextPage = pageAfterRemoval(page, users.length)
         load(nextPage)
       },
     })

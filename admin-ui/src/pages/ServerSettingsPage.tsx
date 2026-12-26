@@ -397,7 +397,7 @@ export default function ServerSettingsPage() {
       toast.success('设置已保存')
       await load({ force: editVersionRef.current === editVersionAtSubmit })
     } catch (reason) {
-      toast.error(reason instanceof Error ? reason.message : '保存失败')
+      toast.exception(reason, '保存失败')
     } finally {
       setSaving(false)
     }
@@ -422,7 +422,7 @@ export default function ServerSettingsPage() {
       toast.success('已清除凭据')
       await load({ force: editVersionRef.current === editVersionAtSubmit })
     } catch (reason) {
-      toast.error(reason instanceof Error ? reason.message : '操作失败')
+      toast.exception(reason, '操作失败')
     } finally {
       setSaving(false)
     }
@@ -446,7 +446,7 @@ export default function ServerSettingsPage() {
         toast.info('服务器正在关闭')
       }
     } catch (reason) {
-      toast.error(reason instanceof Error ? reason.message : '操作失败')
+      toast.exception(reason, '操作失败')
     } finally {
       setServerControlBusy(false)
     }
@@ -459,7 +459,7 @@ export default function ServerSettingsPage() {
       setBackups(current => (current ? { ...current, Status: status } : { Backups: [], Status: status }))
       toast.info('已开始创建备份')
     } catch (reason) {
-      toast.error(reason instanceof Error ? reason.message : '无法创建备份')
+      toast.exception(reason, '无法创建备份')
     } finally {
       setBackupBusy(false)
     }
@@ -471,7 +471,7 @@ export default function ServerSettingsPage() {
     try {
       await api.downloadBackup(name)
     } catch (reason) {
-      toast.error(reason instanceof Error ? reason.message : '下载失败')
+      toast.exception(reason, '下载失败')
     } finally {
       setDownloadingBackup(null)
     }
@@ -487,7 +487,7 @@ export default function ServerSettingsPage() {
       setBackups(await api.getBackups())
       toast.success('备份已上传')
     } catch (reason) {
-      toast.error(reason instanceof Error ? reason.message : '上传失败')
+      toast.exception(reason, '上传失败')
     } finally {
       setBackupBusy(false)
     }
@@ -509,7 +509,7 @@ export default function ServerSettingsPage() {
       toast.info('已开始恢复，完成后将自动重启')
     } catch (reason) {
       restoringBackupRef.current = false
-      toast.error(reason instanceof Error ? reason.message : '恢复失败')
+      toast.exception(reason, '恢复失败')
     } finally {
       setBackupBusy(false)
     }

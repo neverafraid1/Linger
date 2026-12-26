@@ -11,6 +11,7 @@ pub async fn list_all(pool: &PgPool) -> AppResult<Vec<SmartCollectionRow>> {
     let rows = sqlx::query_as::<_, SmartCollectionRow>(
         r#"SELECT sc.collection_id,
                   c.name,
+                  c.overview,
                   sc.collection_type,
                   sc.config,
                   sc.matched_count,
@@ -33,6 +34,7 @@ pub async fn get_by_collection_id(
     let row = sqlx::query_as::<_, SmartCollectionRow>(
         r#"SELECT sc.collection_id,
                   c.name,
+                  c.overview,
                   sc.collection_type,
                   sc.config,
                   sc.matched_count,
@@ -47,6 +49,62 @@ pub async fn get_by_collection_id(
     .fetch_optional(pool)
     .await?;
     Ok(row)
+}
+
+/// Atomically adopt an existing global collection into `smart_collections`,
+/// updating its metadata and replacing its `collection_items` in a single
+/// database transaction following the Tier 2a -> Tier 2c -> Tier 3b lock order.
+#[allow(clippy::too_many_arguments)]
+pub async fn create_adopted_atomic(
+    pool: &PgPool,
+    collection_id: i64,
+    name: &str,
+    overview: Option<&str>,
+    update_overview: bool,
+    collection_type: &str,
+    config: &Value,
+    ordered_version_ids: &[i64],
+) -> AppResult<i32> {
+    let mut tx = pool.begin().await?;
+    // Acquire Tier 2a -> Tier 2c shared locks BEFORE Tier 3b collection FOR UPDATE lock.
+    let data_keys =
+        crate::repo::collections::resolve_ordered_unique_keys_tx(&mut tx, ordered_version_ids)
+            .await?;
+    let _existing =
+        crate::repo::collections::lock_adoptable_global_collection_tx(&mut tx, collection_id)
+            .await?;
+    crate::repo::collections::update_manual_metadata_tx(
+        &mut tx,
+        collection_id,
+        Some(name),
+        overview,
+        update_overview,
+        None,
+        Some(true),
+    )
+    .await?;
+    let matched_count = i32::try_from(data_keys.len()).unwrap_or(i32::MAX);
+    sqlx::query(
+        r#"INSERT INTO smart_collections (
+               collection_id, collection_type, config, matched_count, last_synced_at,
+               created_at, updated_at
+           )
+           VALUES ($1, $2, $3, $4, NOW(), NOW(), NOW())"#,
+    )
+    .bind(collection_id)
+    .bind(collection_type)
+    .bind(config)
+    .bind(matched_count)
+    .execute(&mut *tx)
+    .await?;
+    crate::repo::collections::replace_locked_collection_items_tx(
+        &mut tx,
+        collection_id,
+        &data_keys,
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(matched_count)
 }
 
 pub async fn upsert(

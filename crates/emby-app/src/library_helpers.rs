@@ -5,6 +5,8 @@ use emby_core::{
     library_options::effective_library_options,
 };
 use serde_json::{Value, json};
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
 
 /// The options persisted by a newly-created virtual folder have a subtly
 /// different public shape from `Libraries/AvailableOptions` defaults.  In
@@ -63,6 +65,60 @@ pub fn library_paths(paths: &Value) -> Vec<String> {
                 .collect()
         })
         .unwrap_or_default()
+}
+
+/// One snapshot of the roots that authorize and limit directory pruning.
+#[derive(Default)]
+pub struct LibraryRoots {
+    owner: Vec<PathBuf>,
+    configured: HashSet<PathBuf>,
+}
+
+impl LibraryRoots {
+    pub async fn load(pool: &emby_db::PgPool, library_id: i64) -> AppResult<Self> {
+        let mut roots = Self::default();
+        for library in emby_db::repo::libraries::get_all(pool).await? {
+            for path in library_paths(&library.paths) {
+                let root = match tokio::fs::canonicalize(path).await {
+                    Ok(root) => root,
+                    // An absent root cannot be the existing directory being pruned.
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                    Err(error) => return Err(AppError::IoError(error)),
+                };
+                if library.id == library_id {
+                    roots.owner.push(root.clone());
+                }
+                roots.configured.insert(root);
+            }
+        }
+        Ok(roots)
+    }
+
+    pub fn is_prunable_subdir(&self, canon_dir: &Path) -> bool {
+        // A nested root takes precedence over any enclosing owner root.
+        !self.configured.contains(canon_dir)
+            && self.owner.iter().any(|root| canon_dir.starts_with(root))
+    }
+
+    pub async fn prune_empty_parent_dirs(&self, deleted_files: &[PathBuf]) {
+        let mut parents: Vec<PathBuf> = deleted_files
+            .iter()
+            .filter_map(|path| path.parent().map(Path::to_path_buf))
+            .collect();
+        parents.sort();
+        parents.dedup();
+
+        for parent in parents {
+            let Ok(canon_parent) = tokio::fs::canonicalize(&parent).await else {
+                continue;
+            };
+            if !self.is_prunable_subdir(&canon_parent) {
+                continue;
+            }
+            // Non-recursive `rmdir`: removes the folder only when completely empty.
+            let _ = tokio::fs::remove_dir(&canon_parent).await;
+        }
+    }
 }
 
 pub fn stored_path_info(path: &str, supplied: Option<&Value>) -> Value {
@@ -232,6 +288,66 @@ pub fn virtual_folder_library_options(
 mod tests {
     use super::*;
     use emby_db::repo::libraries::merge_library_options;
+
+    #[tokio::test]
+    async fn prune_empty_parent_dirs_removes_only_empty_subfolders_below_library_root() {
+        let tmp = tempfile::tempdir().unwrap();
+        let lib_root = tmp.path().join("movies");
+        let empty_movie_dir = lib_root.join("Movie A (1994)");
+        let nonempty_movie_dir = lib_root.join("Movie B (1995)");
+        let nested_root = lib_root.join("Other library");
+        tokio::fs::create_dir_all(&nested_root).await.unwrap();
+        tokio::fs::create_dir_all(&empty_movie_dir).await.unwrap();
+        tokio::fs::create_dir_all(&nonempty_movie_dir)
+            .await
+            .unwrap();
+        tokio::fs::write(nonempty_movie_dir.join("movie.nfo"), b"<movie/>")
+            .await
+            .unwrap();
+
+        let canon_root = tokio::fs::canonicalize(&lib_root).await.unwrap();
+        let canon_nested = tokio::fs::canonicalize(&nested_root).await.unwrap();
+        let deleted = vec![
+            empty_movie_dir.join("Movie A.mkv"),
+            nonempty_movie_dir.join("Movie B.mkv"),
+            nested_root.join("LastMovie.mkv"),
+            lib_root.join("FlatRootMovie.mkv"),
+        ];
+
+        let roots = LibraryRoots {
+            owner: vec![canon_root.clone()],
+            configured: HashSet::from([canon_root, canon_nested]),
+        };
+        roots.prune_empty_parent_dirs(&deleted).await;
+
+        assert!(!tokio::fs::try_exists(&empty_movie_dir).await.unwrap());
+        assert!(tokio::fs::try_exists(&nonempty_movie_dir).await.unwrap());
+        assert!(tokio::fs::try_exists(&nested_root).await.unwrap());
+        assert!(tokio::fs::try_exists(&lib_root).await.unwrap());
+    }
+
+    #[test]
+    fn pruning_protects_nested_roots_in_the_same_library() {
+        let owner = vec![PathBuf::from("/media"), PathBuf::from("/media/movies")];
+        let roots = LibraryRoots {
+            configured: owner.iter().cloned().collect(),
+            owner,
+        };
+        assert!(!roots.is_prunable_subdir(Path::new("/media")));
+        assert!(!roots.is_prunable_subdir(Path::new("/media/movies")));
+        assert!(roots.is_prunable_subdir(Path::new("/media/movies/Film")));
+    }
+
+    #[test]
+    fn pruning_protects_other_libraries_without_granting_access_to_their_roots() {
+        let roots = LibraryRoots {
+            owner: vec!["/media".into()],
+            configured: HashSet::from(["/media".into(), "/media/movies".into(), "/media2".into()]),
+        };
+        assert!(!roots.is_prunable_subdir(Path::new("/media/movies")));
+        assert!(!roots.is_prunable_subdir(Path::new("/media2/Film")));
+        assert!(roots.is_prunable_subdir(Path::new("/media/Film")));
+    }
 
     #[test]
     fn public_update_preserves_import_identity_and_stored_paths() {

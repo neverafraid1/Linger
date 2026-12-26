@@ -206,7 +206,7 @@ export default function EnhancementsPage() {
       invalidateViewCache(['page:libraries', 'page:media:', 'page:home'])
       toast.success('媒体增强配置已保存')
     } catch (reason) {
-      toast.error(reason instanceof Error ? reason.message : '保存失败')
+      toast.exception(reason, '保存失败')
     } finally {
       setSaving(false)
     }
@@ -222,7 +222,7 @@ export default function EnhancementsPage() {
         toast.info('搜索索引重建正在后台运行中')
       }
     } catch (reason) {
-      toast.error(reason instanceof Error ? reason.message : '重建索引失败')
+      toast.exception(reason, '重建索引失败')
     } finally {
       setRebuildingIndex(false)
     }
@@ -238,7 +238,7 @@ export default function EnhancementsPage() {
         toast.info('追更刷新任务正在运行中')
       }
     } catch (reason) {
-      toast.error(reason instanceof Error ? reason.message : '启动追更刷新失败')
+      toast.exception(reason, '启动追更刷新失败')
     } finally {
       setTriggeringCatchUp(false)
     }

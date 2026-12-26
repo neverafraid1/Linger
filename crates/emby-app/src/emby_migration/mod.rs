@@ -9,7 +9,7 @@
 use std::{
     collections::{HashMap, HashSet},
     path::Path,
-    sync::{Arc, LazyLock, Weak},
+    sync::{Arc, LazyLock},
     time::{Duration, Instant},
 };
 
@@ -29,9 +29,9 @@ use emby_core::{
     state::AppState,
 };
 use emby_db::repo::{
-    collections, import_jobs,
+    import_jobs,
     items::{self, MediaItemUpdate},
-    people::{self, PersonStub},
+    people::PersonStub,
 };
 use emby_dto::admin::{
     EmbyImportAccepted, EmbyImportAcceptedState, EmbyImportJob, EmbyImportJobLibrary,
@@ -67,46 +67,43 @@ const SOURCE_COLLECTION_FIELDS: &str =
 const SOURCE_COLLECTION_MEMBER_FIELDS: &str =
     "Path,ProviderIds,SeriesId,ParentIndexNumber,IndexNumber";
 
-mod artwork_people;
+mod artwork;
 mod client;
+mod collections;
 mod engine;
 mod mapping;
+mod media_library;
+mod people;
+mod pipeline;
+mod progress;
 mod resolver;
 mod user_sync;
+mod users;
 
-use artwork_people::*;
+use artwork::*;
 use client::*;
+use collections::*;
 use engine::*;
 use mapping::*;
+use media_library::*;
+use people::*;
+use pipeline::*;
+use progress::*;
 use resolver::*;
 use user_sync::*;
+use users::*;
 
 pub use client::SourceEmby;
 pub use mapping::{select_libraries, select_users, validate_selection};
 
-// Keep the protocol adapter's regression tests on the same implementation
-// without exposing the worker or any of its database writes.
+#[cfg(test)]
+mod regression_tests;
+
+// Only the HTTP adapter's upstream mock tests cross this boundary.
 #[doc(hidden)]
 pub mod test_support {
-    pub use super::artwork_people::{
-        has_uncached_people, image_descriptors, normalized_people, person_identity,
-        rewrite_user_library_configuration, rewrite_user_library_policy,
-    };
-    pub use super::client::{
-        DownloadedImage, JsonFetchError, LibraryImportContext, PageDecision, PageTracker,
-        PersonImportCache, SourcePage, SourcePlaybackHistoryRow, classify_source_http_status,
-    };
-    pub use super::engine::{
-        BoundedStreamPipeline, LibraryProgressBudget, PrefetchedSourcePage,
-        format_artwork_progress, format_people_progress, is_cancelled, spawn_source_page_stream,
-        until_cancelled, wait_cancelled,
-    };
-    pub use super::mapping::{
-        DirectoryPresenceCache, derive_episode_hierarchy_paths, hierarchy_target,
-        imported_library_options, imported_media_info_is_incomplete, path_is_within_roots,
-        remap_media_stream_paths, remap_path, source_library, streams_have_audio_or_video,
-        strict_value_items, validate_path_mappings,
-    };
+    pub use super::client::classify_source_http_status;
+    pub use super::pipeline::spawn_source_page_stream;
 }
 
 type ImportCancellation = tokio::sync::watch::Receiver<Option<CancelReason>>;

@@ -228,7 +228,7 @@ async fn taxonomy_values_for_query(
         return Ok(Vec::new());
     }
     let recursive = q.recursive.unwrap_or(true);
-    if let Some(scoped_ids) = resolved.scoped_entity_ids.as_deref() {
+    if state.redis.is_none() || resolved.scoped_entity_ids.is_some() {
         return emby_db::repo::taxonomy::list_values_scoped(
             &state.db,
             kind,
@@ -240,7 +240,7 @@ async fn taxonomy_values_for_query(
             resolved.access.parental_rating_limit,
             resolved.access.policy_tags(),
             resolved.access.policy_inclusive(),
-            Some(scoped_ids),
+            resolved.scoped_entity_ids.as_deref(),
         )
         .await;
     }
@@ -254,9 +254,9 @@ async fn taxonomy_values_for_query(
     // array. The resulting set is small, but the query is O(catalogue size),
     // so cache the complete scoped value set before API paging/search is
     // applied. This mirrors the existing cached People taxonomy path.
-    let cache_key = format!("taxonomy-values:{cache_kind}:{scope}");
+    let cache_key = || format!("taxonomy-values:{cache_kind}:{scope}");
     let value = state
-        .get_or_compute_media_read_json(&cache_key, Duration::from_secs(30), || async {
+        .get_or_compute_media_read_json(cache_key, Duration::from_secs(30), || async {
             let values = emby_db::repo::taxonomy::list_values(
                 &state.db,
                 kind,
@@ -650,20 +650,36 @@ fn json_string_items(value: &Value) -> Vec<String> {
         .unwrap_or_default()
 }
 
-async fn cached_fast_person_taxonomy_page(
+enum PersonTaxonomyPage {
+    FastRows {
+        rows: Vec<emby_db::repo::people::PersonRow>,
+        total: usize,
+    },
+    Names {
+        page: PagedTaxonomyValues,
+        access: crate::routes::access::UserAccessContext,
+    },
+}
+
+async fn cached_fast_person_taxonomy_rows_page(
     state: &ApiState,
-    scope: &str,
+    scope: impl FnOnce() -> String + Send + Sync,
     visible_library_ids: &[i64],
     descending: bool,
     start: i64,
     limit: i64,
     include_total: bool,
-) -> AppResult<PagedTaxonomyValues> {
-    let page_cache_key =
-        format!("person-taxonomy-page:{scope}:desc={descending}:start={start}:limit={limit}");
-    let page_value = state
-        .get_or_compute_media_read_json(&page_cache_key, PERSON_TAXONOMY_CACHE_TTL, || async {
-            let items = emby_db::repo::taxonomy::list_person_page_fast(
+) -> AppResult<PersonTaxonomyPage> {
+    let scope = std::sync::LazyLock::new(scope);
+    let page_cache_key = || {
+        format!(
+            "person-taxonomy-rows-page:{}:desc={descending}:start={start}:limit={limit}",
+            scope.as_str()
+        )
+    };
+    let mut page_value = state
+        .get_or_compute_media_read_json(page_cache_key, PERSON_TAXONOMY_CACHE_TTL, || async {
+            let rows = emby_db::repo::taxonomy::list_person_rows_page_fast(
                 &state.db,
                 visible_library_ids,
                 descending,
@@ -671,20 +687,24 @@ async fn cached_fast_person_taxonomy_page(
                 limit,
             )
             .await?;
-            Ok(json!({ "Items": items }))
+            Ok(json!({ "Items": rows }))
         })
         .await?;
-    let items = json_string_items(&page_value);
+    let rows: Vec<emby_db::repo::people::PersonRow> = page_value
+        .get_mut("Items")
+        .map(Value::take)
+        .and_then(|items| serde_json::from_value(items).ok())
+        .unwrap_or_default();
     let total = if !include_total {
         0
-    } else if start == 0 && (items.len() as i64) < limit {
+    } else if start == 0 && (rows.len() as i64) < limit {
         // Exhaustive first page: no additional visible people can exist beyond
         // what was just returned from the same canonical `people` fast path.
-        items.len()
+        rows.len()
     } else {
-        let total_cache_key = format!("person-taxonomy-total:{scope}");
+        let total_cache_key = || format!("person-taxonomy-total:{}", scope.as_str());
         let total_value = state
-            .get_or_compute_media_read_json(&total_cache_key, PERSON_TAXONOMY_CACHE_TTL, || async {
+            .get_or_compute_media_read_json(total_cache_key, PERSON_TAXONOMY_CACHE_TTL, || async {
                 let total = emby_db::repo::taxonomy::count_person_taxonomy_fast(
                     &state.db,
                     visible_library_ids,
@@ -698,7 +718,7 @@ async fn cached_fast_person_taxonomy_page(
             .and_then(Value::as_u64)
             .unwrap_or(0) as usize
     };
-    Ok(PagedTaxonomyValues { items, total })
+    Ok(PersonTaxonomyPage::FastRows { rows, total })
 }
 
 /// Page the high-cardinality People taxonomy in PostgreSQL. Other taxonomy
@@ -709,15 +729,15 @@ async fn person_taxonomy_page_for_query(
     state: &ApiState,
     q: &TaxonomyQuery,
     auth: &AuthenticatedUser,
-) -> AppResult<PagedTaxonomyValues> {
+) -> AppResult<PersonTaxonomyPage> {
     let include_types = q.include_item_types.as_deref().map(parse_csv_lowercase);
     let parent_id = parse_optional_parent_id(q.parent_id.as_deref())?;
     let user_id = taxonomy_user_id(auth, q.user_id.as_deref())?;
     let access = crate::routes::access::UserAccessContext::load(state, user_id).await?;
     let resolved = resolve_taxonomy_scope(state, access, user_id, parent_id, include_types).await?;
     if resolved.force_empty {
-        return Ok(PagedTaxonomyValues {
-            items: Vec::new(),
+        return Ok(PersonTaxonomyPage::FastRows {
+            rows: Vec::new(),
             total: 0,
         });
     }
@@ -759,14 +779,19 @@ async fn person_taxonomy_page_for_query(
             0
         };
         let items: Vec<String> = rows.into_iter().filter_map(|(name, _)| name).collect();
-        return Ok(PagedTaxonomyValues { items, total });
+        return Ok(PersonTaxonomyPage::Names {
+            page: PagedTaxonomyValues { items, total },
+            access: resolved.access,
+        });
     }
-    let scope = catalog_cache_key_fragment(
-        &resolved.access,
-        resolved.parent_id,
-        resolved.parent_id.is_none() || recursive,
-        resolved.include_types.as_deref(),
-    );
+    let scope = || {
+        catalog_cache_key_fragment(
+            &resolved.access,
+            resolved.parent_id,
+            resolved.parent_id.is_none() || recursive,
+            resolved.include_types.as_deref(),
+        )
+    };
     if emby_db::repo::taxonomy::can_use_fast_person_taxonomy(
         &video_types,
         resolved.include_types.as_deref(),
@@ -776,9 +801,9 @@ async fn person_taxonomy_page_for_query(
         resolved.scoped_entity_ids.as_deref(),
         search.as_deref(),
     ) {
-        return cached_fast_person_taxonomy_page(
+        return cached_fast_person_taxonomy_rows_page(
             state,
-            &scope,
+            scope,
             &resolved.access.visible_library_ids,
             descending,
             start,
@@ -787,15 +812,18 @@ async fn person_taxonomy_page_for_query(
         )
         .await;
     }
-    let cache_key = format!(
-        "person-taxonomy:{scope}:search={}:zh={enable_chinese_search}:desc={descending}:start={start}:limit={limit}",
-        search.as_deref().unwrap_or_default(),
-    );
+    let cache_key = || {
+        format!(
+            "person-taxonomy:{}:search={}:zh={enable_chinese_search}:desc={descending}:start={start}:limit={limit}",
+            scope(),
+            search.as_deref().unwrap_or_default(),
+        )
+    };
     // A people page can aggregate tens of thousands of credits. Coalesce a
     // cold shared-cache miss so concurrent browse clients do not all execute
     // the same DISTINCT/materialized taxonomy query.
     let value = state
-        .get_or_compute_media_read_json(&cache_key, PERSON_TAXONOMY_CACHE_TTL, || async {
+        .get_or_compute_media_read_json(cache_key, PERSON_TAXONOMY_CACHE_TTL, || async {
             let rows = emby_db::repo::taxonomy::list_person_page(
                 &state.db,
                 &video_types,
@@ -830,7 +858,10 @@ async fn person_taxonomy_page_for_query(
     } else {
         0
     };
-    Ok(PagedTaxonomyValues { items, total })
+    Ok(PersonTaxonomyPage::Names {
+        page: PagedTaxonomyValues { items, total },
+        access: resolved.access,
+    })
 }
 
 fn video_item_types() -> Vec<&'static str> {
@@ -913,95 +944,116 @@ async fn get_genre_image_by_index(
     .await
 }
 
-async fn list_persons(
-    State(state): State<ApiState>,
-    Extension(auth): Extension<AuthenticatedUser>,
-    Query(q): Query<TaxonomyQuery>,
-) -> AppResult<impl IntoResponse> {
-    let user_id = taxonomy_user_id(&auth, q.user_id.as_deref())?;
-    let favorite_filter = taxonomy_requested_is_favorite(&q);
-    if let Some(is_favorite) = favorite_filter {
-        let access = crate::routes::access::UserAccessContext::load(&state, user_id).await?;
-        let include_types = q.include_item_types.as_deref().map(parse_csv_lowercase);
-        let parent_id = parse_optional_parent_id(q.parent_id.as_deref())?;
-        let resolved =
-            resolve_taxonomy_scope(&state, access, user_id, parent_id, include_types).await?;
-        if resolved.force_empty {
-            return Ok(Json(empty_items_value()));
-        }
-        let policy = resolved.access.visibility_policy();
-        let recursive = q.recursive.unwrap_or(true);
-        let search_term = q
-            .search_term
-            .as_deref()
-            .map(str::trim)
-            .filter(|term| !term.is_empty());
-        let sort_spec = SortSpec::parse(q.sort_by.as_deref(), q.sort_order.as_deref());
-        let enable_chinese_search = state.search_sort_flags().await.enable_chinese_search;
-        let rows = emby_db::repo::people::list_page_by_favorite_in_libraries(
-            &state.db,
-            user_id,
-            is_favorite,
-            &resolved.access.visible_library_ids,
-            policy,
-            resolved.include_types.as_deref(),
-            resolved.parent_id,
-            recursive,
-            search_term,
-            enable_chinese_search,
-            sort_spec.is_primary_date_created(),
-            sort_spec.primary_direction.is_descending(),
-            q.start_index.unwrap_or(0),
-            q.limit.unwrap_or(i64::MAX),
-        )
-        .await?;
-        let total = if q.enable_total_record_count == Some(false) {
-            0
-        } else {
-            emby_db::repo::people::count_by_favorite_in_libraries(
-                &state.db,
-                user_id,
-                is_favorite,
-                &resolved.access.visible_library_ids,
-                policy,
-                resolved.include_types.as_deref(),
-                resolved.parent_id,
-                recursive,
-                search_term,
-                enable_chinese_search,
-            )
-            .await?
-        };
-        let mut items = rows
-            .into_iter()
-            .map(person_record_from_stored)
-            .map(|person| person_record_to_dto(person, Some(state.config.server_id.as_str())))
-            .map(|person| {
-                project_item_dto(person, ItemProjection::Person, q.fields.as_deref(), None)
-            })
-            .map(|mut person| {
-                if has_explicit_query_user_id(&q) {
-                    person["UserData"] = default_user_data_with_favorite(is_favorite);
-                }
-                person
-            })
-            .collect::<Vec<_>>();
-        // The page size and count are already SQL-scoped. Preserve Emby's
-        // empty-page total convention used by the other taxonomy endpoints.
-        if q.limit == Some(0) {
-            items.clear();
-        }
-        return Ok(Json(json!({
-            "Items": items,
-            "TotalRecordCount": total,
-        })));
+async fn list_favorite_persons(
+    state: &ApiState,
+    q: &TaxonomyQuery,
+    user_id: Uuid,
+    is_favorite: bool,
+) -> AppResult<Value> {
+    let access = crate::routes::access::UserAccessContext::load(state, user_id).await?;
+    let include_types = q.include_item_types.as_deref().map(parse_csv_lowercase);
+    let parent_id = parse_optional_parent_id(q.parent_id.as_deref())?;
+    let resolved = resolve_taxonomy_scope(state, access, user_id, parent_id, include_types).await?;
+    if resolved.force_empty {
+        return Ok(empty_items_value());
     }
-    let names = person_taxonomy_page_for_query(&state, &q, &auth).await?;
-    let total = names.total;
-    let access = crate::routes::access::UserAccessContext::load(&state, user_id).await?;
+    let policy = resolved.access.visibility_policy();
+    let recursive = q.recursive.unwrap_or(true);
+    let search_term = q
+        .search_term
+        .as_deref()
+        .map(str::trim)
+        .filter(|term| !term.is_empty());
+    let sort_spec = SortSpec::parse(q.sort_by.as_deref(), q.sort_order.as_deref());
+    let enable_chinese_search = state.search_sort_flags().await.enable_chinese_search;
+    let filter = emby_db::repo::people::PeopleFavoriteFilter {
+        user_id,
+        is_favorite,
+        include_item_types: resolved.include_types.as_deref(),
+        parent_id: resolved.parent_id,
+        recursive,
+        entity_ids: resolved.scoped_entity_ids.as_deref(),
+    };
+    let (rows, total) = emby_db::repo::people::people_page(
+        &state.db,
+        &resolved.access.visible_library_ids,
+        policy,
+        Some(&filter),
+        search_term,
+        enable_chinese_search,
+        sort_spec.is_primary_date_created(),
+        sort_spec.primary_direction.is_descending(),
+        false,
+        q.start_index.unwrap_or(0),
+        q.limit.unwrap_or(i64::MAX),
+        q.enable_total_record_count != Some(false),
+    )
+    .await?;
+    let include_user_data = has_explicit_query_user_id(q);
+    let mut items = rows
+        .into_iter()
+        .map(person_record_from_stored)
+        .map(|person| person_record_to_dto(person, Some(state.config.server_id.as_str())))
+        .map(|person| project_item_dto(person, ItemProjection::Person, q.fields.as_deref(), None))
+        .map(|mut person| {
+            if include_user_data {
+                person["UserData"] = default_user_data_with_favorite(is_favorite);
+            }
+            person
+        })
+        .collect::<Vec<_>>();
+    // The page size and count are already SQL-scoped. Preserve Emby's
+    // empty-page total convention used by the other taxonomy endpoints.
+    if q.limit == Some(0) {
+        items.clear();
+    }
+    Ok(json!({
+        "Items": items,
+        "TotalRecordCount": total,
+    }))
+}
+
+async fn person_rows_to_taxonomy_items(
+    state: &ApiState,
+    q: &TaxonomyQuery,
+    user_id: Uuid,
+    rows: Vec<emby_db::repo::people::PersonRow>,
+) -> AppResult<Vec<Value>> {
+    let include_user_data = has_explicit_query_user_id(q);
+    let favorite_person_ids = if include_user_data && !rows.is_empty() {
+        let person_ids: Vec<i64> = rows.iter().map(|person| person.id).collect();
+        emby_db::repo::people::favorite_ids(&state.db, user_id, &person_ids).await?
+    } else {
+        Default::default()
+    };
+    let server_id = Some(state.config.server_id.as_str());
+    let mut items = Vec::with_capacity(rows.len());
+    for row in rows {
+        let person_id = row.id;
+        let dto = person_record_to_dto(person_record_from_stored(row), server_id);
+        let mut item = project_item_dto(dto, ItemProjection::Person, q.fields.as_deref(), None);
+        if include_user_data {
+            item["UserData"] =
+                default_user_data_with_favorite(favorite_person_ids.contains(&person_id));
+        }
+        items.push(item);
+    }
+    Ok(items)
+}
+
+async fn person_names_to_taxonomy_items(
+    state: &ApiState,
+    q: &TaxonomyQuery,
+    user_id: Uuid,
+    names: &[String],
+    access: &crate::routes::access::UserAccessContext,
+) -> AppResult<Vec<Value>> {
+    if names.is_empty() {
+        return Ok(Vec::new());
+    }
     let stored_people = emby_db::repo::people::get_by_names_in_libraries(
         &state.db,
-        &names.items,
+        names,
         &access.visible_library_ids,
         access.visibility_policy(),
     )
@@ -1018,7 +1070,8 @@ async fn list_persons(
     })
     .collect::<HashMap<_, _>>();
 
-    let favorite_person_ids = if has_explicit_query_user_id(&q) {
+    let include_user_data = has_explicit_query_user_id(q);
+    let favorite_person_ids = if include_user_data {
         let person_ids = stored_people
             .values()
             .filter_map(|person| person.id.as_deref()?.parse::<i64>().ok())
@@ -1027,12 +1080,13 @@ async fn list_persons(
     } else {
         Default::default()
     };
-    let mut items = Vec::new();
-    for name in &names.items {
+
+    let mut items = Vec::with_capacity(names.len());
+    for name in names {
         if let Some(person) = stored_people.get(&name.to_lowercase()).cloned() {
             let mut item =
                 project_item_dto(person, ItemProjection::Person, q.fields.as_deref(), None);
-            if has_explicit_query_user_id(&q) {
+            if include_user_data {
                 let is_favorite = item
                     .get("Id")
                     .and_then(Value::as_str)
@@ -1050,12 +1104,36 @@ async fn list_persons(
                 "BackdropImageTags": [],
                 "ServerId": &state.config.server_id,
             });
-            if has_explicit_query_user_id(&q) {
+            if include_user_data {
                 item["UserData"] = default_user_data_json();
             }
             items.push(item);
         }
     }
+    Ok(items)
+}
+
+async fn list_persons(
+    State(state): State<ApiState>,
+    Extension(auth): Extension<AuthenticatedUser>,
+    Query(q): Query<TaxonomyQuery>,
+) -> AppResult<impl IntoResponse> {
+    let user_id = taxonomy_user_id(&auth, q.user_id.as_deref())?;
+    if let Some(is_favorite) = taxonomy_requested_is_favorite(&q) {
+        return Ok(Json(
+            list_favorite_persons(&state, &q, user_id, is_favorite).await?,
+        ));
+    }
+    let (items, total) = match person_taxonomy_page_for_query(&state, &q, &auth).await? {
+        PersonTaxonomyPage::FastRows { rows, total } => (
+            person_rows_to_taxonomy_items(&state, &q, user_id, rows).await?,
+            total,
+        ),
+        PersonTaxonomyPage::Names { page, access } => (
+            person_names_to_taxonomy_items(&state, &q, user_id, &page.items, &access).await?,
+            page.total,
+        ),
+    };
     Ok(Json(json!({
         "Items": items,
         "TotalRecordCount": total

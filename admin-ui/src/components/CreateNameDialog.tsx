@@ -4,20 +4,19 @@ import { Button } from './ui/button'
 import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from './ui/dialog'
 import { Field, Input } from './ui/input'
 
-interface CreateNameDialogProps {
+type CreateNameDialogProps = {
   open: boolean
   title: string
   label: string
   placeholder?: string
-  successMessage: string
-  create: (name: string) => Promise<unknown>
   onClose: () => void
-  onCreated: () => void
-}
+} & (
+  | { nextLabel: string; onNext: (name: string) => void }
+  | { successMessage: string; create: (name: string) => Promise<unknown>; onCreated: () => void }
+)
 
-export default function CreateNameDialog({
-  open, title, label, placeholder, successMessage, create, onClose, onCreated,
-}: CreateNameDialogProps) {
+export default function CreateNameDialog(props: CreateNameDialogProps) {
+  const { open, title, label, placeholder, onClose } = props
   const { toast } = useFeedback()
   const [name, setName] = useState('')
   const [creating, setCreating] = useState(false)
@@ -26,15 +25,19 @@ export default function CreateNameDialog({
     event.preventDefault()
     const trimmed = name.trim()
     if (!trimmed) return
+    if ('onNext' in props) {
+      props.onNext(trimmed)
+      return
+    }
     setCreating(true)
     try {
-      await create(trimmed)
+      await props.create(trimmed)
       setName('')
       onClose()
-      toast.success(successMessage)
-      void onCreated()
+      toast.success(props.successMessage)
+      void props.onCreated()
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : '创建失败')
+      toast.exception(err, '创建失败')
     } finally {
       setCreating(false)
     }
@@ -59,7 +62,7 @@ export default function CreateNameDialog({
           <DialogFooter>
             <Button variant="ghost" onClick={onClose}>取消</Button>
             <Button type="submit" variant="primary" disabled={creating || !name.trim()}>
-              {creating ? '创建中...' : '创建'}
+              {'nextLabel' in props ? props.nextLabel : creating ? '创建中...' : '创建'}
             </Button>
           </DialogFooter>
         </form>

@@ -1058,11 +1058,7 @@ impl MetadataProvider for TmdbProvider {
             .into_iter()
             .map(|item| into_search_result(item, self.name(), None))
             .collect();
-        if !results.is_empty()
-            && !results
-                .iter()
-                .any(|item| score_search_result(query, item) >= MIN_AUTO_MATCH_SCORE)
-        {
+        if !results.is_empty() && !has_confident_search_hit(query, &results) {
             self.supplement_search_aliases(
                 endpoint,
                 query,
@@ -1073,11 +1069,7 @@ impl MetadataProvider for TmdbProvider {
             )
             .await;
         }
-        results.sort_by(|left, right| {
-            score_search_result(query, right)
-                .cmp(&score_search_result(query, left))
-                .then_with(|| left.name.cmp(&right.name))
-        });
+        crate::provider::sort_search_results(query, &mut results);
         Ok(results)
     }
 

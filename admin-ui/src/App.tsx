@@ -1,36 +1,38 @@
-import { useEffect, useState, type ReactNode } from 'react'
+import { lazy, type ReactNode } from 'react'
 import { Routes, Route, Navigate } from 'react-router-dom'
 import { api } from './api'
+import { useCurrentUser } from './lib/useCurrentUser'
 import Layout from './components/Layout'
 import { LoadingState } from './components/ui/primitives'
 import HomePage from './pages/HomePage'
 import MediaPage from './pages/MediaPage'
 import LoginPage from './pages/LoginPage'
 import SetupPage from './pages/SetupPage'
-import DashboardPage from './pages/DashboardPage'
-import UsersPage from './pages/UsersPage'
-import LibrariesPage from './pages/LibrariesPage'
 import LibraryDisplayPage from './pages/LibraryDisplayPage'
-import SessionsPage from './pages/SessionsPage'
-import ScheduledTasksPage from './pages/ScheduledTasksPage'
-import LogsPage from './pages/LogsPage'
-import ApiKeysPage from './pages/ApiKeysPage'
-import DevicesPage from './pages/DevicesPage'
-import ActivityPage from './pages/ActivityPage'
-import ServerSettingsPage from './pages/ServerSettingsPage'
 import PlaylistsPage from './pages/PlaylistsPage'
 import SearchPage from './pages/SearchPage'
-import MetadataManagerPage from './pages/MetadataManagerPage'
 import CollectionsPage from './pages/CollectionsPage'
-import EnhancementsPage from './pages/EnhancementsPage'
-import SmartCurationPage from './pages/SmartCurationPage'
-import CloudDrivePage from './pages/CloudDrivePage'
-import DirectLinkPage from './pages/DirectLinkPage'
-import PosterizarrPage from './pages/PosterizarrPage'
-import WebhooksPage from './pages/WebhooksPage'
 import ScrobbleProviderPage from './pages/ScrobbleProviderPage'
-import PlaybackStatsPage from './pages/PlaybackStatsPage'
-import EmbyMigrationPage from './pages/EmbyMigrationPage'
+
+const DashboardPage = lazy(() => import('./pages/DashboardPage'))
+const UsersPage = lazy(() => import('./pages/UsersPage'))
+const LibrariesPage = lazy(() => import('./pages/LibrariesPage'))
+const SessionsPage = lazy(() => import('./pages/SessionsPage'))
+const ScheduledTasksPage = lazy(() => import('./pages/ScheduledTasksPage'))
+const LogsPage = lazy(() => import('./pages/LogsPage'))
+const ApiKeysPage = lazy(() => import('./pages/ApiKeysPage'))
+const DevicesPage = lazy(() => import('./pages/DevicesPage'))
+const ActivityPage = lazy(() => import('./pages/ActivityPage'))
+const ServerSettingsPage = lazy(() => import('./pages/ServerSettingsPage'))
+const MetadataManagerPage = lazy(() => import('./pages/MetadataManagerPage'))
+const EnhancementsPage = lazy(() => import('./pages/EnhancementsPage'))
+const SmartCurationPage = lazy(() => import('./pages/SmartCurationPage'))
+const CloudDrivePage = lazy(() => import('./pages/CloudDrivePage'))
+const DirectLinkPage = lazy(() => import('./pages/DirectLinkPage'))
+const PosterizarrPage = lazy(() => import('./pages/PosterizarrPage'))
+const WebhooksPage = lazy(() => import('./pages/WebhooksPage'))
+const PlaybackStatsPage = lazy(() => import('./pages/PlaybackStatsPage'))
+const EmbyMigrationPage = lazy(() => import('./pages/EmbyMigrationPage'))
 
 function RequireAuth({ children }: { children: ReactNode }) {
   if (!api.isLoggedIn()) return <Navigate to="/login" replace />
@@ -38,49 +40,16 @@ function RequireAuth({ children }: { children: ReactNode }) {
 }
 
 function RequireAdmin({ children }: { children: ReactNode }) {
-  const cached = api.getCachedUserSummary()
-  const [allowed, setAllowed] = useState<boolean | null>(() => (cached ? cached.isAdmin : null))
-
-  useEffect(() => {
-    if (allowed !== null) return
-    const userId = api.getCurrentUserId()
-    if (!userId) {
-      setAllowed(false)
-      return
-    }
-    let cancelled = false
-    void api.getUser(userId)
-      .then(user => { if (!cancelled) setAllowed(user.Policy?.IsAdministrator === true) })
-      .catch(() => { if (!cancelled) setAllowed(false) })
-    return () => { cancelled = true }
-  }, [allowed])
-
-  if (allowed === null) return <LoadingState />
-  if (!allowed) return <Navigate to="/home" replace />
+  const { loading, isAdmin } = useCurrentUser()
+  if (loading) return <LoadingState />
+  if (!isAdmin) return <Navigate to="/home" replace />
   return <>{children}</>
 }
 
 function DefaultLanding() {
-  const cached = api.getCachedUserSummary()
-  const [target, setTarget] = useState<string | null>(() => {
-    if (cached) return cached.isAdmin ? '/dashboard' : '/home'
-    return null
-  })
-
-  useEffect(() => {
-    if (target) return
-    const userId = api.getCurrentUserId()
-    if (!userId) {
-      setTarget('/home')
-      return
-    }
-    void api.getUser(userId)
-      .then(user => setTarget(user.Policy?.IsAdministrator ? '/dashboard' : '/home'))
-      .catch(() => setTarget('/home'))
-  }, [target])
-
-  if (!target) return <LoadingState />
-  return <Navigate to={target} replace />
+  const { loading, isAdmin } = useCurrentUser()
+  if (loading) return <LoadingState />
+  return <Navigate to={isAdmin ? '/dashboard' : '/home'} replace />
 }
 
 export default function App() {
@@ -88,7 +57,7 @@ export default function App() {
     <Routes>
       <Route path="/login" element={<LoginPage />} />
       <Route path="/setup" element={<SetupPage />} />
-      <Route path="/" element={<RequireAuth><Layout /></RequireAuth>}>
+      <Route path="/" element={<RequireAuth><Layout key={api.getCurrentUserId()} /></RequireAuth>}>
         <Route index element={<DefaultLanding />} />
         <Route path="home" element={<HomePage />} />
         <Route path="dashboard" element={<RequireAdmin><DashboardPage /></RequireAdmin>} />

@@ -83,7 +83,7 @@ pub fn default_user_policy() -> Value {
         "EnableContentDeletion": false,
         "RestrictedFeatures": [],
         "EnableContentDeletionFromFolders": [],
-        "EnableContentDownloading": true,
+        "EnableContentDownloading": false,
         "EnableSubtitleDownloading": true,
         "EnableSubtitleManagement": false,
         "EnableSyncTranscoding": true,
@@ -280,6 +280,143 @@ pub fn preserve_private_user_configuration(existing: &Value, replacement: &Value
     Value::Object(replacement)
 }
 
+struct SubtitleOverrideContext {
+    prev_effective_mode: String,
+    prev_custom: bool,
+    incoming_explicit_custom: Option<bool>,
+    incoming_subtitle_mode: Option<String>,
+}
+
+fn extract_subtitle_override_context(
+    existing: &Value,
+    incoming: &Value,
+    global_mode: &str,
+) -> SubtitleOverrideContext {
+    let prev_effective_mode = resolve_effective_subtitle_mode(existing, global_mode);
+    let prev_custom = has_explicit_custom_subtitle_mode(existing);
+    let incoming_explicit_custom = match incoming.get("LinlangCustomSubtitleMode") {
+        Some(Value::Bool(explicit)) => Some(*explicit),
+        Some(Value::Null) => Some(false),
+        _ => None,
+    };
+    let incoming_subtitle_mode = incoming
+        .get("SubtitleMode")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|mode| !mode.is_empty())
+        .map(emby_core::state::sanitize_subtitle_mode);
+    SubtitleOverrideContext {
+        prev_effective_mode,
+        prev_custom,
+        incoming_explicit_custom,
+        incoming_subtitle_mode,
+    }
+}
+
+fn apply_custom_subtitle_mode_marker(
+    obj: &mut serde_json::Map<String, Value>,
+    ctx: &SubtitleOverrideContext,
+) {
+    let custom = match ctx.incoming_explicit_custom {
+        Some(explicit) => explicit,
+        None => {
+            ctx.prev_custom
+                || ctx
+                    .incoming_subtitle_mode
+                    .as_deref()
+                    .is_some_and(|mode| !ctx.prev_effective_mode.eq_ignore_ascii_case(mode))
+        }
+    };
+    if custom {
+        obj.insert("LinlangCustomSubtitleMode".into(), Value::Bool(true));
+    } else {
+        obj.remove("LinlangCustomSubtitleMode");
+        obj.remove("SubtitleMode");
+    }
+}
+
+fn merge_user_configuration_with_subtitle_override(
+    existing: &Value,
+    incoming: &Value,
+    global_mode: &str,
+) -> Value {
+    let ctx = extract_subtitle_override_context(existing, incoming, global_mode);
+    let mut merged = preserve_private_user_configuration(existing, incoming);
+    if let Some(obj) = merged.as_object_mut() {
+        apply_custom_subtitle_mode_marker(obj, &ctx);
+    }
+    merged
+}
+
+fn apply_partial_configuration_update(config: &mut Value, body: &Value, global_mode: &str) {
+    let ctx = extract_subtitle_override_context(config, body, global_mode);
+    let Some(new_obj) = body.as_object() else {
+        return;
+    };
+    if !config.is_object() {
+        *config = json!({});
+    }
+    let Some(obj) = config.as_object_mut() else {
+        return;
+    };
+    for (k, v) in new_obj {
+        // Library display is updated atomically through
+        // /Users/{id}/Views/DisplayPreferences. Do not let an unrelated
+        // stale partial configuration overwrite it.
+        if matches!(
+            k.as_str(),
+            "OrderedViews" | "LinlangLibraryDisplayConfigured" | "LinlangLibraryDisplayOrder"
+        ) {
+            continue;
+        }
+        if v.is_null() && LINLANG_TRACK_PREFERENCE_CONFIG_KEYS.contains(&k.as_str()) {
+            obj.remove(k);
+            continue;
+        }
+        obj.insert(k.clone(), v.clone());
+    }
+    apply_custom_subtitle_mode_marker(obj, &ctx);
+}
+
+pub enum ConfigurationUpdate<'a> {
+    Replace(&'a Value),
+    Patch(&'a Value),
+}
+
+pub async fn update_configuration(
+    state: &emby_core::state::AppState,
+    uid: Uuid,
+    name: Option<&str>,
+    update: ConfigurationUpdate<'_>,
+) -> AppResult<bool> {
+    let mode = state
+        .runtime_config
+        .read()
+        .await
+        .playback_track_preferences
+        .subtitle_mode
+        .clone();
+    let updated =
+        emby_db::repo::users::update_name_and_configuration_with(&state.db, uid, name, |config| {
+            match update {
+                ConfigurationUpdate::Replace(body) => {
+                    *config = merge_user_configuration_with_subtitle_override(config, body, &mode);
+                }
+                ConfigurationUpdate::Patch(body) => {
+                    apply_partial_configuration_update(config, body, &mode)
+                }
+            }
+        })
+        .await?;
+    if updated {
+        state.invalidate_user_media_read_cache(uid).await;
+        if let Some(name) = name {
+            state.refresh_cached_user_name(uid, name).await;
+        }
+    }
+    Ok(updated)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -334,6 +471,19 @@ mod tests {
             json!(["zh-mandarin", "original"])
         );
         assert_eq!(custom["LinlangPreferExternalSubtitles"], false);
+    }
+
+    #[test]
+    fn default_user_policy_disables_content_downloading_by_default() {
+        assert_eq!(default_user_policy()["EnableContentDownloading"], false);
+        assert_eq!(
+            effective_user_policy(&json!({}))["EnableContentDownloading"],
+            false
+        );
+        assert_eq!(
+            effective_user_policy(&json!({ "EnableContentDownloading": true }))["EnableContentDownloading"],
+            true
+        );
     }
 
     #[test]

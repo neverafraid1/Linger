@@ -2,4 +2,4 @@
 import type { ExternalListOutputModeDto } from "./ExternalListOutputModeDto";
 import type { ExternalListProviderDto } from "./ExternalListProviderDto";
 
-export type CreateExternalListRequest = { Name: string, Provider: ExternalListProviderDto, SourceUrl: string, SourceListId: string, OutputMode: ExternalListOutputModeDto, ShowMissingItems: boolean, CollectionType: string, SourceLibraryIds: Array<string>, PinnedItemIds: Array<string>, MaxItems: number | null, AutoRefreshHours: number, Enabled: boolean, SyncNow: boolean, };
+export type CreateExternalListRequest = { Name: string, Provider: ExternalListProviderDto, SourceUrl: string, SourceListId: string, OutputMode: ExternalListOutputModeDto, Overview?: string | null, AdoptCollectionId?: string | null, ShowMissingItems: boolean, CollectionType: string, SourceLibraryIds: Array<string>, PinnedItemIds: Array<string>, MaxItems: number | null, AutoRefreshHours: number, Enabled: boolean, SyncNow: boolean, };

@@ -25,18 +25,18 @@ async fn save_uploaded_image(
     id: &str,
     image_type: &str,
     index: Option<i32>,
-    body: &[u8],
+    body: axum::body::Bytes,
 ) -> AppResult<StatusCode> {
     require_admin(auth)?;
     let owner = resolve_image_owner_from_str(state, id).await?;
     let body = decode_uploaded_image_body(body)?;
-    save_image_bytes(
+    save_uploaded_image_bytes(
         state,
         owner.storage_type,
         owner.storage_id,
         image_type,
         index,
-        &body,
+        body,
         None,
     )
     .await?;
@@ -73,7 +73,7 @@ pub(super) async fn upload_image(
     Path((id, image_type)): Path<(String, String)>,
     body: axum::body::Bytes,
 ) -> AppResult<impl IntoResponse> {
-    save_uploaded_image(&state, &auth, &id, &image_type, None, &body).await
+    save_uploaded_image(&state, &auth, &id, &image_type, None, body).await
 }
 
 pub(super) async fn upload_image_by_index(
@@ -82,7 +82,7 @@ pub(super) async fn upload_image_by_index(
     Path((id, image_type, index)): Path<(String, String, i32)>,
     body: axum::body::Bytes,
 ) -> AppResult<impl IntoResponse> {
-    save_uploaded_image(&state, &auth, &id, &image_type, Some(index), &body).await
+    save_uploaded_image(&state, &auth, &id, &image_type, Some(index), body).await
 }
 
 pub(super) async fn delete_image(
@@ -189,13 +189,13 @@ pub(crate) async fn save_remote_image(
         .and_then(|value| value.to_str().ok())
         .map(str::to_owned);
     let bytes = read_remote_image_bytes(response).await?;
-    save_image_bytes(
+    save_uploaded_image_bytes(
         state,
         owner_type,
         owner_id,
         &canonical_type,
         index,
-        &bytes,
+        bytes.into(),
         content_type.as_deref(),
     )
     .await

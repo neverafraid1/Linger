@@ -730,15 +730,28 @@ impl PlaybackPrefetchService {
         }
 
         // Stream only video filenames (ignoring .nfo, .srt, artwork) without buffering full file objects.
-        let mut siblings: Vec<String> = Vec::new();
+        let mut scanned = 0;
+        let mut matched_current = false;
+        let mut next: Option<String> = None;
         let stream_res = client
             .stream_sub_files(parent, false, |file| {
                 if !file.is_directory
                     && !file.name.is_empty()
                     && is_video_filename(&file.name)
-                    && siblings.len() < MAX_VIDEO_SIBLINGS_SCAN
+                    && scanned < MAX_VIDEO_SIBLINGS_SCAN
                 {
-                    siblings.push(file.name);
+                    scanned += 1;
+                    match natural_cmp(&file.name, current_name) {
+                        Ordering::Equal => matched_current = true,
+                        Ordering::Greater
+                            if next
+                                .as_ref()
+                                .is_none_or(|n| natural_cmp(&file.name, n).is_lt()) =>
+                        {
+                            next = Some(file.name);
+                        }
+                        _ => {}
+                    }
                 }
                 Ok(())
             })
@@ -749,21 +762,10 @@ impl PlaybackPrefetchService {
             return;
         }
 
-        siblings.sort_by(|a, b| natural_cmp(a, b));
-        siblings.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
-
-        let Some(pos) = siblings
-            .iter()
-            .position(|name| name.eq_ignore_ascii_case(current_name))
-        else {
+        let Some(next_name) = next.filter(|_| matched_current) else {
             finish_attempt(None);
             return;
         };
-        let Some(next_name) = siblings.get(pos + 1) else {
-            finish_attempt(None);
-            return;
-        };
-
         // Ensure instance is still active and not marked direct before issuing next-file hint.
         {
             let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());

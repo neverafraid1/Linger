@@ -9,6 +9,11 @@ import sys
 from collections.abc import Iterator
 from pathlib import Path
 
+try:
+    from rust_lex import arguments, attributes, delimiter_pairs, item_boundary, skip_test_item, test_only, tokens
+except ModuleNotFoundError:  # Loaded from the repository root by unittest.
+    from scripts.rust_lex import arguments, attributes, delimiter_pairs, item_boundary, skip_test_item, test_only, tokens
+
 ROOT = Path(__file__).resolve().parents[1]
 SKIP_FILES = {"tests.rs", "test_mock.rs", "build.rs"}
 MARKER = re.compile(r"//\s*runtime-guard:\s*allow-blocking\(\s*[^()\s][^()]*\)\s*")
@@ -22,126 +27,26 @@ BLOCKING = re.compile(
 )
 FS_TYPES = {"std::fs::Metadata", "std::fs::FileType", "std::fs::Permissions"}
 LINT = re.compile(r"\bclippy :: (unwrap_used|expect_used|cognitive_complexity)\b")
-COMMENT_DELIMITER = re.compile(r"/\*|\*/")
-
-# Keep literals as one opaque token. In particular, .canonicalize("route")
-# must not become a zero-argument call, and 'a lifetimes aren't characters.
-TOKEN = re.compile(
-    r"""//[^\n]* | /\*
-    | (?P<literal>
-        [bc]?r(?P<hashes>\#*)".*?"(?P=hashes)
-        | [bc]?"(?:[^"\\]|\\.)*"
-        | b?'(?:[^'\\\n]|\\(?:x\w{2}|u\{[\da-fA-F_]+\}|.))'
-      )
-    | (?:r\#)?\w+ | :: | \S
-    """,
-    re.VERBOSE | re.DOTALL,
-)
-
-
-def comment_end(source: str, start: int) -> int:
-    """Rust block comments can nest, even inside doc comments."""
-    depth = 1
-    for delimiter in COMMENT_DELIMITER.finditer(source, start):
-        depth += 1 if delimiter[0] == "/*" else -1
-        if not depth:
-            return delimiter.end()
-    return len(source)
 
 
 def lex(source: str) -> tuple[list[str], list[int], dict[int, int]]:
     words, lines, markers = [], [], {}
-    pos, line = 0, 1
-    while match := TOKEN.search(source, pos):
-        line += source.count("\n", pos, match.start())
-        word = match[0]
-        pos = match.end()
-        if word == "/*":
-            pos = comment_end(source, pos)
-        elif word.startswith("//"):
+    for word, line, offset, literal in tokens(source):
+        if word.startswith("//"):
             if MARKER.fullmatch(word):
                 # Record the token position to distinguish a marker on a
                 # signature from one trailing the first statement.
-                start = source.rfind("\n", 0, match.start()) + 1
-                inline = source[start:match.start()].strip()
+                start = source.rfind("\n", 0, offset) + 1
+                inline = source[start:offset].strip()
                 markers[line if inline else line + 1] = len(words)
         else:
-            if match["literal"]:
+            if literal:
                 # A lint reason needs an actual, nonempty string literal.
                 value = word.partition('"')[2].rpartition('"')[0]
                 word = '""' if word.startswith(('"', 'r')) and value.strip() else "<literal>"
-            words.append(word.removeprefix("r#"))
+            words.append(word)
             lines.append(line)
-        line += source.count("\n", match.start(), pos)
     return words, lines, markers
-
-
-def delimiter_pairs(words: list[str]) -> dict[int, int]:
-    stack, pairs = [], {}
-    for i, word in enumerate(words):
-        if word in ("(", "[", "{"):
-            stack.append(i)
-        elif word in (")", "]", "}") and stack:
-            pairs[stack.pop()] = i
-    return pairs
-
-
-def item_boundary(words: list[str], pairs: dict[int, int], i: int) -> int:
-    """Find the item's opening brace or semicolon, skipping e.g. array types."""
-    while i < len(words) and words[i] not in ("{", ";", "}"):
-        i = pairs.get(i, i) + 1
-    return i
-
-
-def arguments(attr: list[str]) -> Iterator[list[str]]:
-    """Split an attribute or cfg predicate at top-level commas."""
-    depth, start = 0, 2
-    for i in range(start, len(attr)):
-        if depth == 0 and attr[i] in (",", ")"):
-            if start < i:
-                yield attr[start:i]
-            start = i + 1
-        elif attr[i] == "(":
-            depth += 1
-        elif attr[i] == ")":
-            depth -= 1
-
-
-def test_only(expr: list[str]) -> bool:
-    """Skip only predicates that require test, never not(test) or any(test, unix)."""
-    if expr[:2] in (["cfg", "("], ["all", "("]):
-        return any(map(test_only, arguments(expr)))
-    if expr[:2] == ["any", "("]:
-        return all(map(test_only, arguments(expr)))
-    return expr == ["test"]
-
-
-def attributes(
-    words: list[str], pairs: dict[int, int], i: int
-) -> tuple[int, list[tuple[int, bool, list[str]]]]:
-    """Read all attributes together so cfg(test) applies regardless of order."""
-    attrs = []
-    while words[i:i + 1] == ["#"]:
-        inner = words[i + 1:i + 2] == ["!"]
-        bracket = i + 1 + inner
-        if words[bracket:bracket + 1] != ["["] or bracket not in pairs:
-            break
-        end = pairs[bracket]
-        attr = words[bracket + 1:end]
-        attrs.append((i, inner, attr))
-        i = end + 1
-        if inner:
-            break  # An inner attribute belongs to the enclosing module.
-    return i, attrs
-
-
-def skip_test_item(words: list[str], pairs: dict[int, int], start: int, inner: bool) -> int:
-    if inner:  # #![cfg(test)] covers the rest of the enclosing scope.
-        while start < len(words) and words[start] != "}":
-            start = pairs.get(start, start) + 1
-        return start
-    body = item_boundary(words, pairs, start)
-    return pairs.get(body, body) + 1
 
 
 def forbidden_lints(attr: list[str], module: bool) -> Iterator[str]:
@@ -195,7 +100,7 @@ def module_imports(
     i = start
     while i < end:
         if words[i] == "#":
-            item, attrs = attributes(words, pairs, i)
+            item, attrs = attributes(words, pairs, i, group_inner=False)
             if any(test_only(attr) for _, _, attr in attrs):
                 i = skip_test_item(words, pairs, item, attrs[0][1])
                 continue
@@ -376,7 +281,7 @@ def check_source(source: str) -> Iterator[tuple[int, str, str]]:
             outer = imports[-1][1]
             imports.append((pairs[i], outer | local if local else outer))
         if words[i] == "#":
-            start, attrs = attributes(words, pairs, i)
+            start, attrs = attributes(words, pairs, i, group_inner=False)
             if attrs:
                 if any(test_only(attr) for _, _, attr in attrs):
                     i = skip_test_item(words, pairs, start, attrs[0][1])

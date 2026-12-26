@@ -14,14 +14,14 @@ use super::projection::{ItemProjection, project_item_dto_with_image_options, pro
 use super::user_data::{default_user_data_json, user_data_json};
 pub(super) use crate::routes::library::stable_tag;
 use crate::state::ApiState;
-pub(crate) use emby_app::item_dto::display_media_source_name;
 #[cfg(test)]
 pub(super) use emby_app::item_dto::{
     canonical_parent_thumb, is_emby_hd_width, movie_entity_unique_key,
 };
 pub(super) use emby_app::item_dto::{decode_jsonb_or_default, media_protocol_for_path};
 pub use emby_app::item_dto::{
-    normalize_media_sources, normalize_media_streams, row_to_dto, row_to_dto_with_server_id,
+    display_media_source_name, normalize_media_sources, normalize_media_streams, row_to_dto,
+    row_to_dto_with_server_id,
 };
 
 /// Builds a playable-item detail DTO from every physical version in its
@@ -31,13 +31,29 @@ pub(super) fn playable_item_dto_with_server_id(
     representative: emby_db::models::MediaItemRow,
     mut versions: Vec<emby_db::models::MediaItemRow>,
     server_id: Option<&str>,
-) -> Option<BaseItemDto> {
-    versions.sort_by_key(|row| row.id);
+) -> BaseItemDto {
     if versions.is_empty() {
-        return None;
+        return row_to_dto_with_server_id(representative, server_id);
     }
-    let mut dto = row_to_dto_with_server_id(representative, server_id);
-    let media_sources = media_sources_for_version_rows(&versions);
+    versions.sort_by_key(|row| row.id);
+    let position = versions
+        .binary_search_by_key(&representative.id, |row| row.id)
+        .ok();
+    let row = match position {
+        Some(index) => versions.remove(index),
+        None => representative,
+    };
+    let mut dto = row_to_dto_with_server_id(row, server_id);
+    let (before, after) = versions.split_at(position.unwrap_or(versions.len()));
+    let mut media_sources = media_sources_for_version_rows(before);
+    if position.is_some() {
+        media_sources.append(&mut dto.media_sources);
+    }
+    media_sources.extend(
+        after
+            .iter()
+            .flat_map(emby_app::item_dto::row_to_media_sources),
+    );
     let has_subtitles = media_sources.iter().any(|source| {
         source
             .media_streams
@@ -47,7 +63,7 @@ pub(super) fn playable_item_dto_with_server_id(
     dto.media_source_count = (!media_sources.is_empty()).then_some(media_sources.len() as i32);
     dto.has_subtitles = Some(has_subtitles);
     dto.media_sources = media_sources;
-    Some(dto)
+    dto
 }
 
 /// Normalize all physical media sources while preserving their version-level
@@ -57,8 +73,7 @@ pub(crate) fn media_sources_for_version_rows(
     rows: &[emby_db::models::MediaItemRow],
 ) -> Vec<MediaSourceInfo> {
     rows.iter()
-        .cloned()
-        .flat_map(|row| row_to_dto(row).media_sources)
+        .flat_map(emby_app::item_dto::row_to_media_sources)
         .collect()
 }
 
@@ -175,24 +190,15 @@ pub(super) async fn dto_with_playable_versions(
     row: emby_db::models::MediaItemRow,
     server_id: Option<&str>,
 ) -> AppResult<BaseItemDto> {
-    let versions = match row.r#type.as_str() {
-        "Movie" => emby_db::repo::items::get_by_entity_ids(&state.db, &[row.entity_id]).await?,
-        "Episode" => emby_db::repo::items::get_by_entity_ids(&state.db, &[row.entity_id]).await?,
-        _ => return Ok(row_to_dto_with_server_id(row, server_id)),
-    };
+    if !matches!(row.r#type.as_str(), "Movie" | "Episode") {
+        return Ok(row_to_dto_with_server_id(row, server_id));
+    }
+    let versions = emby_db::repo::items::get_by_entity_ids(&state.db, &[row.entity_id]).await?;
     // Do not make a detail view wait for cloud-drive I/O. Missing probe facts
     // are filled in the background; the next detail or PlaybackInfo request
     // observes the persisted result.
-    crate::routes::media_info::queue_missing_playback_media_info(state, &versions).await;
-    let representative = versions
-        .iter()
-        .find(|version| version.id == row.id)
-        .cloned()
-        .unwrap_or(row);
-    Ok(
-        playable_item_dto_with_server_id(representative.clone(), versions, server_id)
-            .unwrap_or_else(|| row_to_dto_with_server_id(representative, server_id)),
-    )
+    crate::routes::media_info::queue_missing_playback_media_info(state, &versions);
+    Ok(playable_item_dto_with_server_id(row, versions, server_id))
 }
 
 pub(super) const ITEM_DETAIL_SHARED_CACHE_TTL: Duration = Duration::from_secs(120);
@@ -228,20 +234,18 @@ async fn cached_shared_item_detail(
         value
     } else {
         let value = state.cached_media_read_json(cache_key).await?;
-        if state.media_read_cache_epoch() == cache_epoch {
-            state.cache_item_detail_locally(
-                cache_key.to_owned(),
-                value.clone(),
-                ITEM_DETAIL_USER_CACHE_TTL,
-            );
-        }
+        state.cache_item_detail_locally_if_current(
+            cache_key.to_owned(),
+            value.clone(),
+            ITEM_DETAIL_USER_CACHE_TTL,
+            cache_epoch,
+        );
         value
     };
     // A cached metadata projection must not suppress a later retry of an
     // incomplete technical probe. The queue is single-flight, so this is only
     // bookkeeping while another probe is already active.
-    crate::routes::media_info::queue_missing_playback_media_info(state, std::slice::from_ref(row))
-        .await;
+    crate::routes::media_info::queue_missing_playback_media_info(state, std::slice::from_ref(row));
     Some(value)
 }
 
@@ -269,9 +273,12 @@ pub(super) async fn item_detail_payload(
             .cache_item_detail_json(row_id, &cache_key, &value, ITEM_DETAIL_SHARED_CACHE_TTL)
             .await;
     }
-    if state.media_read_cache_epoch() == cache_epoch {
-        state.cache_item_detail_locally(cache_key, value.clone(), ITEM_DETAIL_SHARED_CACHE_TTL);
-    }
+    state.cache_item_detail_locally_if_current(
+        cache_key,
+        value.clone(),
+        ITEM_DETAIL_SHARED_CACHE_TTL,
+        cache_epoch,
+    );
     Ok(value)
 }
 
@@ -282,7 +289,7 @@ pub(super) async fn build_item_detail_payload(
     let mut dto =
         dto_with_playable_versions(state, row, Some(state.config.server_id.as_str())).await?;
     attach_tv_folder_metadata(state, std::slice::from_mut(&mut dto)).await?;
-    serde_json::to_value(project_item_dto_with_image_options(
+    Ok(project_item_dto_with_image_options(
         dto,
         ItemProjection::Detail,
         None,
@@ -290,7 +297,6 @@ pub(super) async fn build_item_detail_payload(
         None,
         None,
     ))
-    .map_err(|error| AppError::InternalError(format!("Cannot encode item detail: {error}")))
 }
 
 pub(super) async fn attach_user_data_to_detail_payload(

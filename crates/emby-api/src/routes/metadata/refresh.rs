@@ -1,5 +1,6 @@
 use super::*;
 use emby_app::metadata_scrape::ScrapeRequest;
+use emby_scanner::scanner::CompanionIndex;
 
 /// 手动触发单个媒体项的刮削
 pub(super) async fn refresh_item_metadata(
@@ -169,7 +170,7 @@ async fn refresh_one_item_metadata(
         return Ok(());
     }
 
-    let mut scrape_opts = scrape_options_from_library_options(lib_opts, &item_type);
+    let mut scrape_opts = ScrapeOptions::from_library_options(lib_opts, &item_type);
     if replace_metadata {
         scrape_opts.read_local_metadata = false;
     }
@@ -182,7 +183,7 @@ async fn refresh_one_item_metadata(
         .providers
         .has_effective_sources_for_options(&scrape_opts);
     let sources = if has_effective_remote {
-        provider_cfg.sources(&scrape_opts)
+        provider_cfg.providers.manual_sources()
     } else {
         Vec::new()
     };
@@ -206,8 +207,7 @@ async fn refresh_one_item_metadata(
         return Ok(());
     }
 
-    let shutdown = state.subscribe_job_shutdown();
-    let outcome = ScrapeRequest {
+    let request = ScrapeRequest {
         item_id,
         name: &name,
         year,
@@ -219,14 +219,8 @@ async fn refresh_one_item_metadata(
         language: &provider_cfg.language,
         proxy_url: provider_cfg.proxy_url.as_deref(),
         options: &scrape_opts,
-    }
-    .run(
-        state,
-        emby_app::metadata_scrape::ScrapeMode::Manual,
-        Some(&shutdown),
-    )
-    .await?
-    .ok_or_else(|| AppError::ServiceUnavailable("Metadata refresh cancelled".into()))?;
+    };
+    let outcome = emby_app::metadata_scrape::manual(request, state, None).await?;
     if matches!(
         outcome,
         emby_metadata::scraper::ScrapeOutcome::Updated { .. }
@@ -281,8 +275,7 @@ async fn refresh_item_media_info(
     else {
         return Ok(false);
     };
-    emby_db::repo::items::persist_probed_media(&state.db, row.id, &resolved.result.to_db_fields())
-        .await?;
+    emby_db::repo::items::persist_probed_media(&state.db, row.id, &resolved.to_db_fields()).await?;
     tracing::info!("Probed media info for '{}'", row.name);
     Ok(true)
 }
@@ -352,23 +345,6 @@ pub(super) struct MetadataProviderConfig {
     pub(super) language: String,
     prefer_mediainfo_sidecar: bool,
     persist_media_info_mode: emby_core::state::MediaInfoPersistMode,
-}
-
-impl MetadataProviderConfig {
-    pub(super) fn sources(
-        &self,
-        opts: &emby_metadata::scraper::ScrapeOptions,
-    ) -> Vec<emby_metadata::scraper::ScrapeSource<'_>> {
-        let mut sources = self.providers.scrape_sources();
-        for source in &mut sources {
-            source.priority = configured_source_priority(
-                source.name,
-                &opts.metadata_fetcher_order,
-                source.provider.priority(),
-            );
-        }
-        sources
-    }
 }
 
 pub(super) async fn refresh_library_config(
@@ -441,19 +417,11 @@ pub(super) async fn item_library_options(
         .unwrap_or_else(|| json!({})))
 }
 
-pub(super) fn scrape_options_from_library_options(
-    lib_opts: &serde_json::Value,
-    item_type: &str,
-) -> emby_metadata::scraper::ScrapeOptions {
-    emby_metadata::scraper::ScrapeOptions::from_library_options(lib_opts, item_type)
-}
-
 pub(super) type DirCompanionCache =
     Arc<tokio::sync::Mutex<std::collections::HashMap<PathBuf, Arc<CachedDirCompanions>>>>;
 
 pub(super) struct CachedDirCompanions {
-    nfo_by_stem: std::collections::HashMap<String, PathBuf>,
-    images: Vec<(String, PathBuf)>,
+    index: CompanionIndex,
     media_file_count: usize,
 }
 
@@ -465,16 +433,14 @@ async fn load_dir_companions(
         return Ok(existing);
     }
 
-    let mut nfo_by_stem = std::collections::HashMap::new();
-    let mut images = Vec::new();
+    let mut paths = Vec::new();
     let mut media_file_count = 0usize;
 
     let mut entries = match tokio::fs::read_dir(dir).await {
         Ok(entries) => entries,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             let empty = Arc::new(CachedDirCompanions {
-                nfo_by_stem,
-                images,
+                index: CompanionIndex::new(paths),
                 media_file_count,
             });
             cache
@@ -522,21 +488,14 @@ async fn load_dir_companions(
             media_file_count += 1;
             continue;
         }
-        let stem = path
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or_default()
-            .to_ascii_lowercase();
-        if emby_scanner::formats::is_nfo_file(&path) {
-            nfo_by_stem.entry(stem).or_insert(path);
-        } else if emby_scanner::formats::is_image_file(&path) {
-            images.push((stem, path));
+        if emby_scanner::formats::is_nfo_file(&path) || emby_scanner::formats::is_image_file(&path)
+        {
+            paths.push(path);
         }
     }
 
     let listing = Arc::new(CachedDirCompanions {
-        nfo_by_stem,
-        images,
+        index: CompanionIndex::new(paths),
         media_file_count,
     });
     cache
@@ -588,12 +547,12 @@ pub(super) async fn companion_metadata_files_cached(
         // Episodes MUST ONLY consume their own episode-stem NFO; binding
         // `tvshow.nfo` or `season.nfo` would corrupt episode metadata and
         // collapse multiple episodes onto one entity.
-        "Episode" => listing.nfo_by_stem.get(&media_stem).cloned(),
-        "Series" => listing.nfo_by_stem.get("tvshow").cloned(),
-        "Season" => listing.nfo_by_stem.get("season").cloned(),
-        _ => listing.nfo_by_stem.get(&media_stem).cloned().or_else(|| {
+        "Episode" => listing.index.nfo(&media_stem),
+        "Series" => listing.index.nfo("tvshow"),
+        "Season" => listing.index.nfo("season"),
+        _ => listing.index.nfo(&media_stem).or_else(|| {
             (listing.media_file_count <= 1)
-                .then(|| listing.nfo_by_stem.get("movie").cloned())
+                .then(|| listing.index.nfo("movie"))
                 .flatten()
         }),
     };
@@ -604,39 +563,8 @@ pub(super) async fn companion_metadata_files_cached(
         _ => listing.media_file_count <= 1,
     };
     let image_paths = listing
-        .images
-        .iter()
-        .filter_map(|(stem, path)| {
-            let matches_stem = !media_stem.is_empty()
-                && (stem == &media_stem
-                    || stem
-                        .strip_prefix(&media_stem)
-                        .is_some_and(|rest| rest.starts_with('-') || rest.starts_with('.')));
-            let matches_shared = allow_shared_dir_images
-                && matches!(
-                    stem.as_str(),
-                    "poster"
-                        | "folder"
-                        | "cover"
-                        | "tvshow"
-                        | "season"
-                        | "fanart"
-                        | "backdrop"
-                        | "background"
-                        | "banner"
-                        | "thumb"
-                        | "thumbnail"
-                        | "landscape"
-                        | "logo"
-                        | "clearlogo"
-                        | "disc"
-                        | "art"
-                        | "clearart"
-                );
-            (matches_stem || matches_shared).then(|| path.clone())
-        })
-        .collect();
-
+        .index
+        .refresh_images(&media_stem, allow_shared_dir_images);
     Ok((nfo_path, image_paths))
 }
 

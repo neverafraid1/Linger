@@ -8,7 +8,7 @@ use std::sync::{
 use std::time::{Duration, Instant};
 
 use anyhow::{Result, anyhow, bail};
-use emby_core::concurrency::{lock_unpoisoned, until_cancelled};
+use emby_core::concurrency::lock_unpoisoned;
 use emby_core::state::AppState;
 use emby_db::{
     models::MediaItemRow,
@@ -219,13 +219,9 @@ pub async fn extract_video_preview_thumbnails(state: &AppState, task_key: &str) 
                             }
                         }
                         let done = processed.fetch_add(1, Ordering::Relaxed) + 1;
-                        let progress = (done as f32 * 100.0 / total as f32).min(100.0);
-                        if progress_throttle.should_report(progress, done >= total)
-                            && let Err(error) =
-                                tasks::set_progress_by_key(&state.db, task_key, progress).await
-                        {
-                            warn!(task_key = %task_key, %error, "Failed to update preview task progress");
-                        }
+                        crate::media_analysis::report_progress(
+                            &state.db, task_key, done, total, Some(progress_throttle),
+                        ).await;
                     }
                 })
                 .await;
@@ -376,37 +372,19 @@ async fn extract_item_preview(
         return Ok(false);
     }
 
-    // Acquire analysis concurrency gate BEFORE io_semaphore so waiting preview
-    // workers do not monopolize foreground/scanner I/O permits.
-    let analysis_permit = state.analysis_gate.acquire().await;
-    if cancel_rx.is_some_and(|rx| *rx.borrow()) {
-        return Ok(false);
-    }
-    let permit = state
-        .io_semaphore
-        .acquire()
-        .await
-        .map_err(|_| anyhow!("media I/O limiter is unavailable"))?;
-    if cancel_rx.is_some_and(|rx| *rx.borrow()) {
-        return Ok(false);
-    }
-    if is_remote {
-        state
-            .remote_strm_throttle
-            .pace(remote_strm_interval_ms)
-            .await;
-    }
-    if cancel_rx.is_some_and(|rx| *rx.borrow()) {
-        return Ok(false);
-    }
-    let Some(cpu_permit) = until_cancelled(cancel_rx, state.background_cpu_budget.acquire()).await
+    let Some(permits) = crate::media_analysis::acquire(
+        &state.analysis_gate,
+        &state.io_semaphore,
+        &state.background_cpu_budget,
+        &state.remote_strm_throttle,
+        is_remote.then_some(remote_strm_interval_ms),
+        cancel_rx,
+    )
+    .await
+    .map_err(|error| anyhow!(error))?
     else {
         return Ok(false);
     };
-    let cpu_permit = cpu_permit.map_err(|_| anyhow!("background CPU budget closed"))?;
-    if cancel_rx.is_some_and(|rx| *rx.borrow()) {
-        return Ok(false);
-    }
     let result = async {
         match mode {
             PreviewMode::Bif => emby_media::bif::ensure_bif_asset_for_item(BifGenerateParams {
@@ -430,9 +408,7 @@ async fn extract_item_preview(
         }
     }
     .await;
-    drop(cpu_permit);
-    drop(permit);
-    drop(analysis_permit);
+    drop(permits);
     result
 }
 

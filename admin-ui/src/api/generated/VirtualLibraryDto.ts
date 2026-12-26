@@ -2,4 +2,4 @@
 import type { VirtualLibraryConfigDto } from "./VirtualLibraryConfigDto";
 import type { VirtualOutputModeDto } from "./VirtualOutputModeDto";
 
-export type VirtualLibraryDto = { Id: string, Name: string, CollectionType: string, OutputMode: VirtualOutputModeDto, PrimaryImageTag: string | null, CreatedAt: string, MatchedCount?: number | null, LastSyncedAt?: string | null, Config: VirtualLibraryConfigDto, };
+export type VirtualLibraryDto = { Id: string, Name: string, CollectionType: string, OutputMode: VirtualOutputModeDto, PrimaryImageTag: string | null, Overview?: string | null, CreatedAt: string, MatchedCount?: number | null, LastSyncedAt?: string | null, Config: VirtualLibraryConfigDto, };

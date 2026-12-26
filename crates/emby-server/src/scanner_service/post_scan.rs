@@ -8,7 +8,7 @@ use std::sync::{
 };
 
 use emby_app::metadata_scrape::{ScrapeMode, ScrapeRequest};
-use emby_core::concurrency::until_cancelled;
+use emby_core::concurrency::{lock_unpoisoned, until_cancelled};
 use emby_db::models::MediaItemRow;
 use emby_db::repo::items;
 use emby_metadata::scraper::ScrapeOutcome;
@@ -18,7 +18,7 @@ use tracing::{debug, info, warn};
 
 use super::{LibraryScan, ScanChanges, scan_is_cancelled};
 use crate::media_parser::media_info_requires_background_probe;
-use crate::metadata_queue::{MetadataWork, QueuedMetadataItem, scrape_options_for_item};
+use crate::metadata_queue::{MetadataWork, QueuedMetadataItem};
 use crate::mount_guard::library_option_bool;
 use crate::{intro_detection, video_previews};
 
@@ -214,16 +214,22 @@ async fn run_two_phase_media<O: MediaPhaseOps>(
     Ok(())
 }
 
-fn claim_new_entity_notification(
-    new_entity_ids: &HashSet<i64>,
-    notified_new_entities: &std::sync::Mutex<HashSet<i64>>,
-    final_entity_id: i64,
-) -> bool {
-    new_entity_ids.contains(&final_entity_id)
-        && notified_new_entities
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .insert(final_entity_id)
+struct PostScanState {
+    pending_new_entities: HashSet<i64>,
+    scrape_guard: Option<tokio::sync::OwnedMutexGuard<()>>,
+}
+
+impl PostScanState {
+    fn shared(pending_new_entities: HashSet<i64>) -> std::sync::Mutex<Self> {
+        std::sync::Mutex::new(Self {
+            pending_new_entities,
+            scrape_guard: None,
+        })
+    }
+
+    fn claim_notification(&mut self, entity_id: i64) -> bool {
+        self.pending_new_entities.remove(&entity_id)
+    }
 }
 
 struct PostScan {
@@ -231,10 +237,7 @@ struct PostScan {
     defer_movie_collection_sync: bool,
     touched_tmdb_collections: tokio::sync::Mutex<HashMap<String, Option<String>>>,
     metadata_updated: AtomicBool,
-    new_entity_ids: HashSet<i64>,
-    notified_new_entities: std::sync::Mutex<HashSet<i64>>,
-    scrape_guard: std::sync::Mutex<Option<tokio::sync::OwnedMutexGuard<()>>>,
-    persisted_scrapes: AtomicBool,
+    tracking: std::sync::Mutex<PostScanState>,
 }
 
 impl LibraryScan {
@@ -261,10 +264,7 @@ impl LibraryScan {
             defer_movie_collection_sync,
             touched_tmdb_collections: Default::default(),
             metadata_updated: AtomicBool::new(false),
-            new_entity_ids: changes.new_entity_ids,
-            notified_new_entities: Default::default(),
-            scrape_guard: Default::default(),
-            persisted_scrapes: AtomicBool::new(false),
+            tracking: PostScanState::shared(changes.new_entity_ids),
         });
         post.process_work(work).await?;
         post.scan.detect_markers(&changes.touched_series_ids).await;
@@ -279,7 +279,7 @@ impl LibraryScan {
             return;
         }
         if let Err(error) =
-            emby_api::routes::virtual_libraries::refresh_all_smart_collections(&self.state).await
+            emby_app::smart_collections::refresh_all_smart_collections(&self.state).await
         {
             warn!(%error, "Failed to refresh smart collections after library scan");
         }
@@ -337,13 +337,9 @@ impl MediaPhaseOps for PostScan {
 
 impl PostScan {
     fn release_scrape_guard(&self) {
-        let guard = self
-            .scrape_guard
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .take();
-        drop(guard);
-        if self.persisted_scrapes.swap(false, Ordering::AcqRel) {
+        let guard = lock_unpoisoned(&self.tracking).scrape_guard.take();
+        if let Some(guard) = guard {
+            drop(guard);
             // Wake the event-driven resume worker AFTER releasing `LIBRARY_SCRAPES`
             // so any remaining queued items are resumed immediately without hitting
             // the lock and sleeping through a busy-retry interval.
@@ -378,8 +374,7 @@ impl PostScan {
                 cancel_rx.as_ref(),
             )
             .await?;
-            *self.scrape_guard.lock().unwrap_or_else(|p| p.into_inner()) = Some(guard);
-            self.persisted_scrapes.store(true, Ordering::Release);
+            lock_unpoisoned(&self.tracking).scrape_guard = Some(guard);
         }
         self.process_hierarchy(&work.hierarchy_items).await;
         let media_result = self.process_media(work.media_items, work.spool).await;
@@ -572,14 +567,14 @@ impl PostScan {
         name: &str,
         path: &str,
         is_remote: bool,
-        outcome: emby_core::error::AppResult<Option<emby_media::probe::ResolvedProbe>>,
+        outcome: emby_core::error::AppResult<Option<emby_media::probe::ProbeResult>>,
     ) {
         match outcome {
             Ok(Some(resolved)) => {
                 if let Err(e) = items::persist_probed_media(
                     &self.scan.state.db,
                     item_id,
-                    &resolved.result.to_db_fields(),
+                    &resolved.to_db_fields(),
                 )
                 .await
                 {
@@ -605,7 +600,8 @@ impl PostScan {
         let name = &queued.name;
         let item_type = &queued.item_type;
         let defer_movie_collection_sync = self.defer_movie_collection_sync;
-        let mut scrape_opts = scrape_options_for_item(&self.scan.opts, item_type);
+        let mut scrape_opts =
+            emby_metadata::scraper::ScrapeOptions::from_library_options(&self.scan.opts, item_type);
         scrape_opts.library_name = Some(self.scan.lib.name.clone());
         scrape_opts.force_title_search = queued.force_title_search;
         scrape_opts.defer_collection_sync =
@@ -630,6 +626,7 @@ impl PostScan {
             .as_deref()
             .or_else(|| stored_row.path.as_deref().map(Path::new));
         let scrape_mode = if queued.local_sidecar_only {
+            scrape_opts.local_sidecar_only = true;
             scrape_opts.reuse_existing_canonical = false;
             scrape_opts.save_local_metadata = false;
             // Keep `replace_metadata = false` so partial NFO edits update present
@@ -638,7 +635,7 @@ impl PostScan {
             if queued.nfo_path.is_none() {
                 scrape_opts.read_local_metadata = false;
             }
-            ScrapeMode::Manual
+            ScrapeMode::LocalSidecarOnly
         } else {
             scrape_opts.reuse_existing_canonical = true;
             ScrapeMode::Queued
@@ -657,9 +654,13 @@ impl PostScan {
             proxy_url: self.scan.proxy_url.as_deref(),
             options: &scrape_opts,
         };
-        match request
-            .run(state, scrape_mode, self.scan.cancel_rx.as_ref())
-            .await
+        match emby_app::metadata_scrape::run(
+            request,
+            state,
+            scrape_mode,
+            self.scan.cancel_rx.as_ref(),
+        )
+        .await
         {
             Ok(Some(ScrapeOutcome::Updated {
                 tmdb_collection_id,
@@ -719,11 +720,7 @@ impl PostScan {
                 return;
             }
         };
-        if claim_new_entity_notification(
-            &self.new_entity_ids,
-            &self.notified_new_entities,
-            final_entity_id,
-        ) {
+        if lock_unpoisoned(&self.tracking).claim_notification(final_entity_id) {
             if want_webhook {
                 state.emit_webhook(emby_core::webhook::WebhookEvent::LibraryNew {
                     library_id,
@@ -805,8 +802,7 @@ mod tests {
     struct MockPostScan {
         refresh_metadata: bool,
         rows: std::sync::Mutex<HashMap<i64, MockRow>>,
-        new_entity_ids: HashSet<i64>,
-        notified_new_entities: std::sync::Mutex<HashSet<i64>>,
+        tracking: std::sync::Mutex<PostScanState>,
         notified_events: std::sync::Mutex<Vec<(i64, &'static str)>>,
         timeline: std::sync::Mutex<Vec<&'static str>>,
         scraped_ids: std::sync::Mutex<Vec<i64>>,
@@ -840,8 +836,7 @@ mod tests {
             Self {
                 refresh_metadata,
                 rows: std::sync::Mutex::new(rows),
-                new_entity_ids: new_entities.iter().copied().collect(),
-                notified_new_entities: Default::default(),
+                tracking: PostScanState::shared(new_entities.iter().copied().collect()),
                 notified_events: Default::default(),
                 timeline: Default::default(),
                 scraped_ids: Default::default(),
@@ -870,11 +865,7 @@ mod tests {
                 .get(&queued.id)
                 .map(|row| row.entity_id);
             if let Some(entity_id) = entity_id
-                && claim_new_entity_notification(
-                    &self.new_entity_ids,
-                    &self.notified_new_entities,
-                    entity_id,
-                )
+                && lock_unpoisoned(&self.tracking).claim_notification(entity_id)
             {
                 self.notified_events
                     .lock()

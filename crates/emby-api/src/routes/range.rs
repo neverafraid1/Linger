@@ -4,6 +4,12 @@
 //! `0-N`, and ignores malformed or reversed ranges. Keep those observable
 //! quirks shared by download, direct stream, and BIF file responses.
 
+use axum::{
+    body::Body,
+    http::{HeaderMap, StatusCode, header},
+    response::{IntoResponse, Response},
+};
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum RangeRequest {
     Ignore,
@@ -63,6 +69,61 @@ fn is_syntactically_valid_range(value: &str) -> bool {
 }
 
 pub(crate) const OUT_OF_RANGE_MESSAGE: &str = "Exception of type 'MediaBrowser.Common.Extensions.RangeRequestOutOfRangeException' was thrown.";
+
+pub(crate) struct RangePlan {
+    file_size: u64,
+    // An explicit range starting at zero still needs a 206 and a bounded read.
+    pub(crate) start: Option<u64>,
+    pub(crate) length: u64,
+}
+
+impl RangePlan {
+    pub(crate) fn from_headers(
+        headers: &HeaderMap,
+        file_size: u64,
+    ) -> Result<Self, impl IntoResponse> {
+        let request = headers
+            .get(header::RANGE)
+            .and_then(|value| value.to_str().ok())
+            .map(|value| parse_range_request(value, file_size))
+            .unwrap_or(RangeRequest::Ignore);
+        let (start, length) = match request {
+            RangeRequest::Ignore => (None, file_size),
+            RangeRequest::Valid { start, end } => (Some(start), end - start + 1),
+            RangeRequest::OutOfRange => {
+                return Err((
+                    StatusCode::RANGE_NOT_SATISFIABLE,
+                    [(header::CONTENT_TYPE, "text/plain")],
+                    OUT_OF_RANGE_MESSAGE,
+                ));
+            }
+        };
+        Ok(Self {
+            file_size,
+            start,
+            length,
+        })
+    }
+
+    pub(crate) fn response(self, content_type: &str, body: Body) -> Response {
+        let builder = Response::builder()
+            .header(header::CONTENT_TYPE, content_type)
+            .header(header::CONTENT_LENGTH, self.length.to_string());
+        let builder = if let Some(start) = self.start {
+            let end = start + self.length - 1;
+            builder.status(StatusCode::PARTIAL_CONTENT).header(
+                header::CONTENT_RANGE,
+                format!("bytes {start}-{end}/{}", self.file_size),
+            )
+        } else {
+            builder.status(StatusCode::OK)
+        };
+        builder
+            .header(header::ACCEPT_RANGES, "bytes")
+            .body(body)
+            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+    }
+}
 
 #[cfg(test)]
 mod tests {

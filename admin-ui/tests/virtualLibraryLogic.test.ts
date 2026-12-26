@@ -6,8 +6,10 @@ import {
   createVirtualLibraryDraft,
   DEFAULT_VIRTUAL_LIBRARY_CONFIG,
   formatVirtualLibrarySummary,
+  normalizeExternalIdToken,
   normalizeVirtualOutputMode,
   parseCsvTokens,
+  parseExternalIdTokens,
   parseIdTokens,
   parseOptionalFloat,
   parseOptionalInt,
@@ -181,15 +183,15 @@ test('createVirtualLibraryDraft and buildVirtualLibraryConfig round-trip and val
   assert.equal(built.config?.MaxRuntimeMinutes, 120)
   assert.deepEqual(built.config?.PinnedItemIds, ['101', '202'])
 
-  assert.ok(buildVirtualLibraryConfig({ ...draft, minYear: '1869' }).error)
+  assert.equal(buildVirtualLibraryConfig({ ...draft, minYear: '1869' }).error, '起始年份须为 1870 至 2150 的整数')
   assert.ok(buildVirtualLibraryConfig({ ...draft, maxYear: '2151' }).error)
   assert.ok(buildVirtualLibraryConfig({ ...draft, minYear: '2025', maxYear: '2020' }).error)
-  assert.ok(buildVirtualLibraryConfig({ ...draft, minCommunityRating: '10.5' }).error)
+  assert.equal(buildVirtualLibraryConfig({ ...draft, minCommunityRating: '10.5' }).error, '最低评分须为 0 至 10 的数字')
   assert.ok(buildVirtualLibraryConfig({ ...draft, maxItems: '501' }).error)
   assert.ok(buildVirtualLibraryConfig({ ...draft, mode: 'taste_recommend', tasteSeedDays: '0' }).error)
   assert.equal(buildVirtualLibraryConfig({ ...draft, mode: 'rules', tasteSeedDays: '0' }).config?.TasteSeedDays, 90)
   assert.ok(buildVirtualLibraryConfig({ ...draft, minRuntimeMinutes: '0' }).error)
-  assert.ok(buildVirtualLibraryConfig({ ...draft, maxRuntimeMinutes: '1441' }).error)
+  assert.equal(buildVirtualLibraryConfig({ ...draft, maxRuntimeMinutes: '1441' }).error, '最大时长须为 1 至 1440 分钟的整数')
   assert.ok(buildVirtualLibraryConfig({ ...draft, minRuntimeMinutes: '90', maxRuntimeMinutes: '60' }).error)
 })
 
@@ -247,4 +249,62 @@ test('OutputMode normalization enforces global BoxSet constraints for smart coll
   assert.equal(built.config?.WatchedFilter, 'any')
   assert.deepEqual(built.config?.Genres, ['科幻'])
   assert.equal(built.config?.MinCommunityRating, 8.2)
+})
+
+test('ExternalIds normalize IMDb/TMDB/TVDB tokens, validate errors, summarize, and round-trip', () => {
+  assert.equal(normalizeExternalIdToken('tt0029583'), 'imdb:tt0029583')
+  assert.equal(normalizeExternalIdToken('IMDB:TT0120762'), 'imdb:tt0120762')
+  assert.equal(normalizeExternalIdToken('imdb:0120762'), 'imdb:tt0120762')
+  assert.equal(normalizeExternalIdToken('441705'), 'tmdb:441705')
+  assert.equal(normalizeExternalIdToken('tmdb:441705'), 'tmdb:441705')
+  assert.equal(normalizeExternalIdToken('TVDB:199360'), 'tvdb:199360')
+  assert.equal(normalizeExternalIdToken('0'), null)
+  assert.equal(normalizeExternalIdToken('tmdb:0'), null)
+  assert.equal(normalizeExternalIdToken('tvdb:abc'), null)
+  assert.equal(normalizeExternalIdToken('foo:123'), null)
+  assert.equal(normalizeExternalIdToken('ttxyz'), null)
+
+  const parsed = parseExternalIdTokens(
+    'tt0029583, imdb:tt0029583\n441705 tmdb:441705，tvdb:199360、tt0120762',
+  )
+  assert.deepEqual(parsed.invalidTokens, [])
+  assert.deepEqual(parsed.ids, [
+    'imdb:tt0029583',
+    'tmdb:441705',
+    'tvdb:199360',
+    'imdb:tt0120762',
+  ])
+
+  const draft = createVirtualLibraryDraft({
+    Name: '迪士尼经典合集',
+    Overview: '按 IMDb / TMDB 指定片单自动维护',
+    CollectionType: 'movies',
+    OutputMode: 'collection',
+    Config: {
+      ...DEFAULT_VIRTUAL_LIBRARY_CONFIG,
+      ExternalIds: ['imdb:tt0029583', 'tmdb:441705'],
+    },
+  })
+  assert.equal(draft.overview, '按 IMDb / TMDB 指定片单自动维护')
+  assert.equal(draft.externalIdsText, 'imdb:tt0029583, tmdb:441705')
+
+  const built = buildVirtualLibraryConfig({
+    ...draft,
+    externalIdsText: 'tt0029583, tt0120762\ntmdb:441705 tvdb:199360',
+  })
+  assert.equal(built.error, undefined)
+  assert.deepEqual(built.config?.ExternalIds, [
+    'imdb:tt0029583',
+    'imdb:tt0120762',
+    'tmdb:441705',
+    'tvdb:199360',
+  ])
+  assert.deepEqual(formatVirtualLibrarySummary(built.config, {}), ['指定 ID 4 项'])
+
+  const invalidResult = buildVirtualLibraryConfig({
+    ...draft,
+    externalIdsText: 'tt0029583, bad-token',
+  })
+  assert.equal(invalidResult.config, undefined)
+  assert.ok(invalidResult.error?.includes('bad-token'))
 })

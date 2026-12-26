@@ -705,8 +705,10 @@ async fn download_and_file_respect_access_head_download_policy_and_scope() {
         let hidden = f
             .restricted_user("hidden", json!({"EnableAllFolders": false}))
             .await;
-        let denied = f
-            .restricted_user("no-download", json!({"EnableContentDownloading": false}))
+        // Default user policy now disables media downloading unless explicitly granted.
+        let denied = f.restricted_user("no-download", json!({})).await;
+        let downloader = f
+            .restricted_user("downloader", json!({"EnableContentDownloading": true}))
             .await;
         let mut folder = empty_media_insert("Series".into(), "Series", f.library_id);
         folder.is_folder = true;
@@ -714,12 +716,12 @@ async fn download_and_file_respect_access_head_download_policy_and_scope() {
         let folder_id = items::insert(&f.pool, &folder).await.unwrap();
         for endpoint in ["Download", "File"] {
             let path = format!("/Items/{folder_id}/{endpoint}");
-            let request = f.request(Method::GET, &path, &f.viewer, WAN);
+            let request = f.request(Method::GET, &path, &downloader, WAN);
             send(request, StatusCode::NOT_FOUND).await;
         }
         for path in [&download, &file] {
             send(
-                f.request(Method::HEAD, path, &f.viewer, WAN),
+                f.request(Method::HEAD, path, &downloader, WAN),
                 StatusCode::OK,
             )
             .await;
@@ -730,18 +732,18 @@ async fn download_and_file_respect_access_head_download_policy_and_scope() {
         let blocked = send(request, StatusCode::FORBIDDEN).await;
         assert!(blocked.text().await.unwrap().contains("DownloadContent"));
         assert_eq!(f.resolver.count(), 0);
-        assert_redirect(f.request(Method::GET, &download, &f.viewer, WAN)).await;
+        assert_redirect(f.request(Method::GET, &download, &downloader, WAN)).await;
         let body = f.resolver.call(0).body;
         assert_eq!(body["request_type"], "download");
         assert_eq!(body["path"], f.path);
-        assert_eq!(body["username"], "viewer");
+        assert_eq!(body["username"], "downloader");
         assert!(body["play_session_id"].is_null());
         // File is a content URL and remains accessible with downloads disabled.
         assert_redirect(f.request(Method::GET, &file, &denied, WAN)).await;
         assert_eq!(f.resolver.count(), 2);
         assert_eq!(f.resolver.call(1).body["username"], "no-download");
         assert_ne!(f.resolver.call(1).body["user_id"], body["user_id"]);
-        assert_redirect(f.request(Method::GET, &download, &f.viewer, WAN)).await;
+        assert_redirect(f.request(Method::GET, &download, &downloader, WAN)).await;
         assert_redirect(f.request(Method::GET, &file, &denied, WAN)).await;
         assert_eq!(f.resolver.count(), 2);
         assert_eq!(f.admin_get(CONFIG).await["CacheEntryCount"], 2);
@@ -751,7 +753,7 @@ async fn download_and_file_respect_access_head_download_policy_and_scope() {
             "ResolverUrl": f.resolver.url("empty"), "AllowFallback": false
         }))
         .await;
-        let request = f.request(Method::GET, &download, &f.viewer, WAN);
+        let request = f.request(Method::GET, &download, &downloader, WAN);
         let blocked = send(request, StatusCode::BAD_GATEWAY).await;
         assert_eq!(
             blocked.text().await.unwrap(),
@@ -760,8 +762,30 @@ async fn download_and_file_respect_access_head_download_policy_and_scope() {
         assert_eq!(f.resolver.count(), 3);
 
         f.configure(json!({"EnableForDownload": false})).await;
-        assert_local(f.request(Method::GET, &download, &f.viewer, WAN)).await;
+        assert_local(f.request(Method::GET, &download, &downloader, WAN)).await;
         assert_local(f.request(Method::GET, &file, &denied, WAN)).await;
+        assert_eq!(f.resolver.count(), 3);
+
+        // When both playback and downloading are disabled, /Items/{id}/File must return 403.
+        let double_denied = f
+            .restricted_user(
+                "no-play-no-download",
+                json!({
+                    "EnableMediaPlayback": false,
+                    "EnableContentDownloading": false
+                }),
+            )
+            .await;
+        send(
+            f.request(Method::GET, &file, &double_denied, WAN),
+            StatusCode::FORBIDDEN,
+        )
+        .await;
+        send(
+            f.request(Method::HEAD, &file, &double_denied, WAN),
+            StatusCode::FORBIDDEN,
+        )
+        .await;
         assert_eq!(f.resolver.count(), 3);
     })
     .await;

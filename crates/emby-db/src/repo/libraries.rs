@@ -8,6 +8,23 @@ use crate::models::LibraryRow;
 
 const SELECT_COLS: &str = r#"id, name, type as "type", paths, options, created_at, last_scan_at"#;
 
+pub const SYSTEM_BOXSETS_OPTION_KEY: &str = "LinlangSystemBoxsets";
+const SYSTEM_BOXSETS_ADVISORY_LOCK_KEY: i64 = 781_920_451;
+
+pub fn is_boxsets_library(lib: &LibraryRow) -> bool {
+    lib.r#type.eq_ignore_ascii_case("boxsets")
+}
+
+pub fn is_system_boxsets_library(lib: &LibraryRow) -> bool {
+    is_boxsets_library(lib)
+        && lib
+            .options
+            .get(SYSTEM_BOXSETS_OPTION_KEY)
+            .and_then(JsonValue::as_bool)
+            == Some(true)
+        && lib.paths.as_array().is_some_and(Vec::is_empty)
+}
+
 pub async fn get_all(pool: &PgPool) -> AppResult<Vec<LibraryRow>> {
     let rows = sqlx::query_as::<_, LibraryRow>(trusted_sql!(
         "SELECT {SELECT_COLS} FROM libraries ORDER BY name"
@@ -22,6 +39,85 @@ pub async fn list_ids(pool: &PgPool) -> AppResult<Vec<i64>> {
         .fetch_all(pool)
         .await?;
     Ok(ids)
+}
+
+pub async fn list_ids_and_types(pool: &PgPool) -> AppResult<Vec<(i64, bool)>> {
+    let rows = sqlx::query_as::<_, (i64, bool)>(
+        r#"SELECT id,
+                  (LOWER(type) = 'boxsets'
+                   AND (CASE WHEN jsonb_typeof(options->'LinlangSystemBoxsets') = 'boolean'
+                             THEN (options->>'LinlangSystemBoxsets')::boolean
+                             ELSE FALSE END) IS TRUE
+                   AND (CASE WHEN jsonb_typeof(paths) = 'array'
+                             THEN jsonb_array_length(paths) = 0
+                             ELSE FALSE END)) AS is_system_boxsets
+             FROM libraries
+            ORDER BY name"#,
+    )
+    .fetch_all(pool)
+    .await?;
+    Ok(rows)
+}
+
+/// Lazily materializes the top-level Emby `CollectionType: "boxsets"` ("合集")
+/// library row once at least one collection exists in `collections`.
+///
+/// Returns `(Some(row), created)` when a `boxsets` library exists or was newly
+/// inserted, or `(None, false)` when `collections` is empty so empty databases
+/// remain clean.
+pub async fn ensure_system_boxsets_library(pool: &PgPool) -> AppResult<(Option<LibraryRow>, bool)> {
+    let existing = sqlx::query_as::<_, LibraryRow>(trusted_sql!(
+        "SELECT {SELECT_COLS} FROM libraries WHERE LOWER(type) = 'boxsets' ORDER BY id ASC LIMIT 1"
+    ))
+    .fetch_optional(pool)
+    .await?;
+    let has_collections: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM collections)")
+        .fetch_one(pool)
+        .await?;
+    if let Some(row) = existing {
+        if !has_collections && is_system_boxsets_library(&row) {
+            return Ok((None, false));
+        }
+        return Ok((Some(row), false));
+    }
+    if !has_collections {
+        return Ok((None, false));
+    }
+
+    let mut tx = pool.begin().await?;
+    sqlx::query("SELECT pg_advisory_xact_lock($1)")
+        .bind(SYSTEM_BOXSETS_ADVISORY_LOCK_KEY)
+        .execute(&mut *tx)
+        .await?;
+
+    if let Some(row) = sqlx::query_as::<_, LibraryRow>(trusted_sql!(
+        "SELECT {SELECT_COLS} FROM libraries WHERE LOWER(type) = 'boxsets' ORDER BY id ASC LIMIT 1"
+    ))
+    .fetch_optional(&mut *tx)
+    .await?
+    {
+        tx.commit().await?;
+        return Ok((Some(row), false));
+    }
+
+    let still_has_collections: bool =
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM collections)")
+            .fetch_one(&mut *tx)
+            .await?;
+    if !still_has_collections {
+        tx.commit().await?;
+        return Ok((None, false));
+    }
+
+    let system_options = serde_json::json!({ SYSTEM_BOXSETS_OPTION_KEY: true });
+    let created = sqlx::query_as::<_, LibraryRow>(trusted_sql!(
+        "INSERT INTO libraries (name, type, paths, options) VALUES ('合集', 'boxsets', '[]'::jsonb, $1) RETURNING {SELECT_COLS}"
+    ))
+    .bind(&system_options)
+    .fetch_one(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok((Some(created), true))
 }
 
 pub async fn get_by_id(pool: &PgPool, id: i64) -> AppResult<Option<LibraryRow>> {
@@ -111,6 +207,11 @@ pub fn merge_library_options(previous: &JsonValue, mut replacement: JsonValue) -
         options.insert("LinlangEmbyImport".into(), marker.clone());
     } else {
         options.remove("LinlangEmbyImport");
+    }
+    if let Some(system_boxsets) = previous.get(SYSTEM_BOXSETS_OPTION_KEY) {
+        options.insert(SYSTEM_BOXSETS_OPTION_KEY.into(), system_boxsets.clone());
+    } else {
+        options.remove(SYSTEM_BOXSETS_OPTION_KEY);
     }
     let virtual_key = emby_core::virtual_library::VIRTUAL_LIBRARY_OPTION_KEY;
     if let Some(virtual_config) = previous.get(virtual_key) {

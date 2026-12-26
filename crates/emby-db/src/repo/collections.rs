@@ -1,6 +1,6 @@
 //! Repository for collections and collection_items tables.
 
-use emby_core::error::AppResult;
+use emby_core::error::{AppError, AppResult};
 use serde_json::Value;
 use sqlx::{FromRow, PgPool, Postgres, QueryBuilder, Row};
 use uuid::Uuid;
@@ -31,6 +31,53 @@ pub async fn get_all(pool: &PgPool) -> AppResult<Vec<CollectionRow>> {
     .fetch_all(pool)
     .await?;
     Ok(rows)
+}
+
+pub async fn exists_any(pool: &PgPool) -> AppResult<bool> {
+    let exists: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM collections)")
+        .fetch_one(pool)
+        .await?;
+    Ok(exists)
+}
+
+/// Fast existence check for whether a user has at least one visible collection
+/// (used to decide whether the top-level `"合集"` view should be shown).
+pub async fn has_any_visible_collection(
+    pool: &PgPool,
+    viewer_user_id: Uuid,
+    is_admin: bool,
+    visible_library_ids: &[i64],
+    policy: VisibilityPolicy<'_>,
+) -> AppResult<bool> {
+    if is_admin {
+        return exists_any(pool).await;
+    }
+    if visible_library_ids.is_empty() {
+        return Ok(false);
+    }
+    let mut qb = QueryBuilder::<Postgres>::new("");
+    let visibility = push_collection_policy(&mut qb, policy);
+    qb.push(
+        "SELECT EXISTS (
+                SELECT 1
+                FROM collections c
+                JOIN collection_items member ON member.collection_id = c.id
+                JOIN media_entities entity ON entity.user_data_key = member.data_key
+                CROSS JOIN policy
+                WHERE (c.user_id IS NULL OR c.user_id = ",
+    )
+    .push_bind(viewer_user_id)
+    .push(
+        ")
+                  AND entity.primary_version_id IS NOT NULL
+                  AND entity.library_id = ANY(",
+    )
+    .push_bind(visible_library_ids.to_vec())
+    .push(") AND (")
+    .push(visibility)
+    .push("))");
+    let has_any: bool = qb.build_query_scalar().fetch_one(pool).await?;
+    Ok(has_any)
 }
 
 pub async fn list_filtered(
@@ -139,6 +186,16 @@ pub async fn insert(
     user_id: Option<Uuid>,
     is_locked: bool,
 ) -> AppResult<i64> {
+    let mut conn = pool.acquire().await?;
+    insert_on(&mut conn, name, user_id, is_locked).await
+}
+
+pub(crate) async fn insert_on(
+    pool: &mut sqlx::PgConnection,
+    name: &str,
+    user_id: Option<Uuid>,
+    is_locked: bool,
+) -> AppResult<i64> {
     let (search_text, pinyin_sort_name) =
         crate::repo::search_index::collection_search_and_sort_keys(name);
     let id: i64 = sqlx::query_scalar(
@@ -154,7 +211,7 @@ pub async fn insert(
     Ok(id)
 }
 
-async fn resolve_ordered_unique_keys_tx(
+pub(crate) async fn resolve_ordered_unique_keys_tx(
     tx: &mut sqlx::Transaction<'_, Postgres>,
     item_ids: &[i64],
 ) -> AppResult<Vec<String>> {
@@ -241,6 +298,9 @@ pub enum CollectionUpsertOutcome {
     PreservedIncomplete {
         id: i64,
     },
+    PreservedManaged {
+        id: i64,
+    },
 }
 
 impl CollectionUpsertOutcome {
@@ -248,7 +308,8 @@ impl CollectionUpsertOutcome {
         match self {
             Self::Created { id, .. }
             | Self::Replaced { id, .. }
-            | Self::PreservedIncomplete { id } => id,
+            | Self::PreservedIncomplete { id }
+            | Self::PreservedManaged { id } => id,
         }
     }
 }
@@ -287,6 +348,12 @@ pub async fn upsert_imported_with_refs(
     .fetch_optional(&mut *transaction)
     .await?;
     let existed = existing_id.is_some();
+    if let Some(id) = existing_id
+        && is_collection_managed_tx(&mut transaction, id).await?
+    {
+        transaction.commit().await?;
+        return Ok(CollectionUpsertOutcome::PreservedManaged { id });
+    }
 
     let id: i64 = sqlx::query_scalar(
         r#"INSERT INTO collections (
@@ -386,8 +453,50 @@ pub async fn refresh_tmdb_metadata(
     Ok(result.rows_affected() != 0)
 }
 
-pub async fn update_manual_metadata(
-    pool: &PgPool,
+/// Call after locking the collection so adoption and ordinary writes serialize.
+pub(crate) async fn is_collection_managed_tx(
+    tx: &mut sqlx::Transaction<'_, Postgres>,
+    collection_id: i64,
+) -> AppResult<bool> {
+    let managed: bool = sqlx::query_scalar(
+        r#"SELECT EXISTS (SELECT 1 FROM smart_collections WHERE collection_id = $1)
+               OR EXISTS (SELECT 1 FROM external_lists WHERE target_collection_id = $1)"#,
+    )
+    .bind(collection_id)
+    .fetch_one(&mut **tx)
+    .await?;
+    Ok(managed)
+}
+
+/// Lock an existing collection row `FOR UPDATE` inside `tx` and verify it is a
+/// global (non-private) collection not yet managed by `smart_collections` or
+/// `external_lists`.
+pub async fn lock_adoptable_global_collection_tx(
+    tx: &mut sqlx::Transaction<'_, Postgres>,
+    collection_id: i64,
+) -> AppResult<CollectionRow> {
+    let existing_col = sqlx::query_as::<_, CollectionRow>(trusted_sql!(
+        "SELECT {COLLECTION_SELECT} FROM collections WHERE id = $1 FOR UPDATE"
+    ))
+    .bind(collection_id)
+    .fetch_optional(&mut **tx)
+    .await?
+    .ok_or_else(|| AppError::NotFound(format!("Collection {collection_id} not found")))?;
+    if existing_col.user_id.is_some() {
+        return Err(AppError::ValidationError(
+            "仅支持接管全局共享合集，不支持接管个人私有合集".into(),
+        ));
+    }
+    if is_collection_managed_tx(tx, collection_id).await? {
+        return Err(AppError::ValidationError(
+            "该合集已绑定智能编排规则或外部榜单".into(),
+        ));
+    }
+    Ok(existing_col)
+}
+
+pub(crate) async fn update_manual_metadata_tx(
+    tx: &mut sqlx::Transaction<'_, Postgres>,
     id: i64,
     name: Option<&str>,
     overview: Option<&str>,
@@ -417,27 +526,205 @@ pub async fn update_manual_metadata(
     .bind(is_locked)
     .bind(search_text)
     .bind(pinyin_sort_name)
-    .execute(pool)
+    .execute(&mut **tx)
     .await?;
     Ok(())
 }
 
-/// Atomically delete a collection and its polymorphic `images` rows, returning
-/// removed paths for post-commit file cleanup.
+pub async fn update_manual_metadata(
+    pool: &PgPool,
+    id: i64,
+    name: Option<&str>,
+    overview: Option<&str>,
+    update_overview: bool,
+    provider_ids: Option<&serde_json::Value>,
+    is_locked: Option<bool>,
+) -> AppResult<()> {
+    let mut tx = pool.begin().await?;
+    update_manual_metadata_tx(
+        &mut tx,
+        id,
+        name,
+        overview,
+        update_overview,
+        provider_ids,
+        is_locked,
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum DeleteCollectionOutcome {
+    Deleted(Vec<String>),
+    Managed,
+    NotFound,
+}
+
+/// Serialize ordinary deletion with both kinds of adoption. The separate
+/// statement after FOR UPDATE sees any binding committed while we waited.
+pub async fn delete_if_unmanaged(pool: &PgPool, id: i64) -> AppResult<DeleteCollectionOutcome> {
+    let mut tx = pool.begin().await?;
+    let locked =
+        sqlx::query_scalar::<_, i64>("SELECT id FROM collections WHERE id = $1 FOR UPDATE")
+            .bind(id)
+            .fetch_optional(&mut *tx)
+            .await?;
+    let outcome = if locked.is_none() {
+        DeleteCollectionOutcome::NotFound
+    } else if is_collection_managed_tx(&mut tx, id).await? {
+        DeleteCollectionOutcome::Managed
+    } else {
+        DeleteCollectionOutcome::Deleted(delete_tx(&mut tx, id).await?)
+    };
+    tx.commit().await?;
+    Ok(outcome)
+}
+
+/// Unconditional removal for curation-owned targets and rollback.
 pub async fn delete(pool: &PgPool, id: i64) -> AppResult<Vec<String>> {
     let mut tx = pool.begin().await?;
+    let removed_images = delete_tx(&mut tx, id).await?;
+    tx.commit().await?;
+    Ok(removed_images)
+}
+
+pub(crate) async fn delete_tx(
+    tx: &mut sqlx::Transaction<'_, Postgres>,
+    id: i64,
+) -> AppResult<Vec<String>> {
     let removed_images: Vec<String> = sqlx::query_scalar(
         "DELETE FROM images WHERE owner_type = 'Collection' AND owner_id = $1 RETURNING path",
     )
     .bind(id)
-    .fetch_all(&mut *tx)
+    .fetch_all(&mut **tx)
     .await?;
     sqlx::query("DELETE FROM collections WHERE id = $1")
         .bind(id)
-        .execute(&mut *tx)
+        .execute(&mut **tx)
         .await?;
-    tx.commit().await?;
     Ok(removed_images)
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct PublicCollectionSampleScope<'a> {
+    pub allowed_library_ids: Option<&'a [i64]>,
+    pub max_parental_rating: Option<i32>,
+    pub exclude_unrated: bool,
+    pub blocked_tags: &'a [String],
+    pub inclusive_tag_allowlists: &'a [Vec<String>],
+}
+
+fn push_public_sample_entity_predicates(
+    qb: &mut QueryBuilder<Postgres>,
+    scope: &PublicCollectionSampleScope<'_>,
+) {
+    qb.push(" AND entity.primary_version_id IS NOT NULL");
+    if let Some(lib_ids) = scope.allowed_library_ids {
+        qb.push(" AND entity.library_id = ANY(")
+            .push_bind(lib_ids.to_vec())
+            .push(")");
+    }
+    if let Some(limit) = scope.max_parental_rating {
+        qb.push(" AND (")
+            .push(crate::repo::items::inherited_parental_rating_value_sql(
+                "entity",
+            ))
+            .push(") <= ")
+            .push_bind(limit);
+    }
+    if scope.exclude_unrated {
+        qb.push(" AND (")
+            .push(crate::repo::items::inherited_official_rating_sql("entity"))
+            .push(") IS NOT NULL");
+    }
+    if let Some(blocked) = normalize_policy_tags(Some(scope.blocked_tags)) {
+        qb.push(" AND NOT (linlang_normalized_text_array(entity.tags) ?| ")
+            .push_bind(blocked)
+            .push(")");
+    }
+    for allow_list in scope.inclusive_tag_allowlists {
+        if let Some(normalized_allow) = normalize_policy_tags(Some(allow_list.as_slice())) {
+            qb.push(
+                " AND jsonb_typeof(entity.tags) = 'array' AND entity.tags <> '[]'::jsonb \
+                 AND linlang_normalized_text_array(entity.tags) ?| ",
+            )
+            .push_bind(normalized_allow);
+        } else {
+            qb.push(" AND FALSE");
+        }
+    }
+}
+
+/// Fetch ordered member `primary_version_id` lists for up to `max_collections`
+/// non-empty public global collections (`user_id IS NULL`) whose members satisfy
+/// `scope`, skipping empty or out-of-scope collections before applying `LIMIT`.
+pub async fn list_non_empty_public_collection_item_ids(
+    pool: &PgPool,
+    scope: &PublicCollectionSampleScope<'_>,
+    max_collections: usize,
+) -> AppResult<Vec<(i64, Vec<i64>)>> {
+    if max_collections == 0
+        || scope.allowed_library_ids.is_some_and(|ids| ids.is_empty())
+        || scope.max_parental_rating.is_some_and(|limit| limit < 0)
+        || scope
+            .inclusive_tag_allowlists
+            .iter()
+            .any(|allow_list| normalize_policy_tags(Some(allow_list.as_slice())).is_none())
+    {
+        return Ok(Vec::new());
+    }
+
+    let limit = i64::try_from(max_collections).unwrap_or(i64::MAX);
+    let mut qb = QueryBuilder::<Postgres>::new(
+        "WITH sampled_collections AS (
+            SELECT c.id, c.name
+              FROM collections c
+             WHERE c.user_id IS NULL
+               AND EXISTS (
+                   SELECT 1
+                     FROM collection_items member
+                     JOIN media_entities entity ON entity.user_data_key = member.data_key
+                    WHERE member.collection_id = c.id",
+    );
+    push_public_sample_entity_predicates(&mut qb, scope);
+    qb.push(
+        "      )
+             ORDER BY c.name ASC, c.id ASC
+             LIMIT ",
+    )
+    .push_bind(limit)
+    .push(
+        ")
+        SELECT sc.id AS collection_id, resolved.primary_version_id
+          FROM sampled_collections sc
+          JOIN collection_items member ON member.collection_id = sc.id
+          JOIN LATERAL (
+              SELECT entity.primary_version_id
+                FROM media_entities entity
+               WHERE entity.user_data_key = member.data_key",
+    );
+    push_public_sample_entity_predicates(&mut qb, scope);
+    qb.push(
+        "      ORDER BY entity.date_created ASC, entity.id ASC
+               LIMIT 1
+          ) resolved ON TRUE
+         ORDER BY sc.name ASC, sc.id ASC, member.sort_order ASC, member.added_at ASC, member.data_key ASC",
+    );
+
+    let rows: Vec<(i64, i64)> = qb.build_query_as().fetch_all(pool).await?;
+    let mut grouped: Vec<(i64, Vec<i64>)> = Vec::new();
+    for (collection_id, version_id) in rows {
+        if let Some((last_id, items)) = grouped.last_mut()
+            && *last_id == collection_id
+        {
+            items.push(version_id);
+        } else {
+            grouped.push((collection_id, vec![version_id]));
+        }
+    }
+    Ok(grouped)
 }
 
 pub async fn get_item_ids(pool: &PgPool, collection_id: i64) -> AppResult<Vec<i64>> {
@@ -547,31 +834,14 @@ pub async fn remove_items(pool: &PgPool, collection_id: i64, item_ids: &[i64]) -
     Ok(())
 }
 
-/// Atomically replace all members of a collection with `item_ids` in exact
-/// order (deduplicating by resolved `user_data_key`), updating
-/// `collections.date_modified` and returning the number of inserted entries.
-pub async fn replace_items_ordered(
-    pool: &PgPool,
+pub(crate) async fn replace_locked_collection_items_tx(
+    tx: &mut sqlx::Transaction<'_, Postgres>,
     collection_id: i64,
-    item_ids: &[i64],
-) -> AppResult<usize> {
-    let mut transaction = pool.begin().await?;
-    // Acquire Tier 2a -> Tier 2c shared locks BEFORE Tier 3b collection lock.
-    let data_keys = resolve_ordered_unique_keys_tx(&mut transaction, item_ids).await?;
-
-    let exists: Option<i64> =
-        sqlx::query_scalar("SELECT id FROM collections WHERE id = $1 FOR UPDATE")
-            .bind(collection_id)
-            .fetch_optional(&mut *transaction)
-            .await?;
-    if exists.is_none() {
-        transaction.rollback().await?;
-        return Ok(0);
-    }
-
+    data_keys: &[String],
+) -> AppResult<()> {
     sqlx::query("DELETE FROM collection_items WHERE collection_id = $1")
         .bind(collection_id)
-        .execute(&mut *transaction)
+        .execute(&mut **tx)
         .await?;
 
     if !data_keys.is_empty() {
@@ -582,17 +852,55 @@ pub async fn replace_items_ordered(
                ON CONFLICT (collection_id, data_key) DO NOTHING"#,
         )
         .bind(collection_id)
-        .bind(&data_keys)
-        .execute(&mut *transaction)
+        .bind(data_keys)
+        .execute(&mut **tx)
         .await?;
     }
 
     sqlx::query("UPDATE collections SET date_modified = NOW() WHERE id = $1")
         .bind(collection_id)
-        .execute(&mut *transaction)
+        .execute(&mut **tx)
         .await?;
+    Ok(())
+}
+
+/// Atomically replace all members of a collection with `item_ids` in exact
+/// order (deduplicating by resolved `user_data_key`), updating
+/// `collections.date_modified` and returning the number of inserted entries.
+pub async fn replace_items_ordered(
+    pool: &PgPool,
+    collection_id: i64,
+    item_ids: &[i64],
+) -> AppResult<usize> {
+    let mut transaction = pool.begin().await?;
+    let Some(count) = replace_items_ordered_tx(&mut transaction, collection_id, item_ids).await?
+    else {
+        transaction.rollback().await?;
+        return Ok(0);
+    };
     transaction.commit().await?;
-    Ok(data_keys.len())
+    Ok(count)
+}
+
+pub(crate) async fn replace_items_ordered_tx(
+    transaction: &mut sqlx::Transaction<'_, Postgres>,
+    collection_id: i64,
+    item_ids: &[i64],
+) -> AppResult<Option<usize>> {
+    // Acquire Tier 2a -> Tier 2c shared locks BEFORE Tier 3b collection lock.
+    let data_keys = resolve_ordered_unique_keys_tx(transaction, item_ids).await?;
+
+    let exists: Option<i64> =
+        sqlx::query_scalar("SELECT id FROM collections WHERE id = $1 FOR UPDATE")
+            .bind(collection_id)
+            .fetch_optional(&mut **transaction)
+            .await?;
+    if exists.is_none() {
+        return Ok(None);
+    }
+
+    replace_locked_collection_items_tx(transaction, collection_id, &data_keys).await?;
+    Ok(Some(data_keys.len()))
 }
 
 pub struct CollectionBrowseQuery<'a> {
@@ -654,38 +962,59 @@ fn browse_order(q: &CollectionBrowseQuery<'_>) -> String {
 // A data key counts once even when several visible entities resolve to it.
 // Inline this relation so both the eligibility test and page-only count can
 // use the collection_items index without materializing every member.
-fn push_visible_members(qb: &mut QueryBuilder<Postgres>, q: &CollectionBrowseQuery<'_>) {
-    let tags = normalize_policy_tags(q.policy.blocked_tags);
+fn push_collection_policy(qb: &mut QueryBuilder<Postgres>, policy: VisibilityPolicy<'_>) -> String {
+    let tags = normalize_policy_tags(policy.blocked_tags);
     let visibility = policy_filter_sql(
         "entity",
         "policy.rating",
         "policy.tags",
         "policy.inclusive",
         tags.is_some(),
-        q.policy.tag_blocking_mode_inclusive,
+        policy.tag_blocking_mode_inclusive,
     );
     qb.push("WITH policy AS (SELECT ")
-        .push_bind(q.policy.parental_rating_limit)
+        .push_bind(policy.parental_rating_limit)
         .push("::integer AS rating, ")
         .push_bind(tags)
         .push("::text[] AS tags, ")
-        .push_bind(q.policy.tag_blocking_mode_inclusive)
-        .push(
-            "::boolean AS inclusive), visible_members AS NOT MATERIALIZED (
+        .push_bind(policy.tag_blocking_mode_inclusive)
+        .push("::boolean AS inclusive)");
+    visibility
+}
+
+fn push_visible_members(
+    qb: &mut QueryBuilder<Postgres>,
+    q: &CollectionBrowseQuery<'_>,
+    effective_library_ids: &[i64],
+    scoped_entity_ids: Option<&[i64]>,
+) {
+    let visibility = push_collection_policy(qb, q.policy);
+    qb.push(
+        ", visible_members AS NOT MATERIALIZED (
             SELECT member.collection_id, member.data_key FROM collection_items member
             WHERE EXISTS (
                 SELECT 1 FROM media_entities entity CROSS JOIN policy
                 WHERE entity.user_data_key = member.data_key
                   AND entity.primary_version_id IS NOT NULL
                   AND entity.library_id = ANY(",
-        )
-        .push_bind(q.visible_library_ids.to_vec())
-        .push(") AND (")
-        .push(visibility)
-        .push("))), ");
+    )
+    .push_bind(effective_library_ids.to_vec())
+    .push(") AND (")
+    .push(visibility)
+    .push(")");
+    if let Some(entity_ids) = scoped_entity_ids {
+        qb.push(" AND entity.id = ANY(")
+            .push_bind(entity_ids.to_vec())
+            .push(")");
+    }
+    qb.push(")), ");
 }
 
-fn push_collection_filters(qb: &mut QueryBuilder<Postgres>, q: &CollectionBrowseQuery<'_>) {
+fn push_collection_filters(
+    qb: &mut QueryBuilder<Postgres>,
+    q: &CollectionBrowseQuery<'_>,
+    require_visible_member: bool,
+) {
     if !q.is_admin {
         qb.push(" AND (c.user_id IS NULL OR c.user_id = ")
             .push_bind(q.viewer_user_id)
@@ -709,7 +1038,7 @@ fn push_collection_filters(qb: &mut QueryBuilder<Postgres>, q: &CollectionBrowse
         qb.push(" AND ");
         push_search_predicate(qb, term, q.enable_chinese_search);
     }
-    if !q.is_admin || !q.requested_item_ids.is_empty() {
+    if require_visible_member {
         qb.push(" AND EXISTS (SELECT 1 FROM visible_members vm WHERE vm.collection_id = c.id");
         if !q.requested_item_ids.is_empty() {
             qb.push(
@@ -746,8 +1075,47 @@ pub async fn browse_page(
     pool: &PgPool,
     q: &CollectionBrowseQuery<'_>,
 ) -> AppResult<PagedResult<CollectionBrowseRow>> {
+    browse_page_in_scope(pool, q, None, None).await
+}
+
+/// Like [`browse_page`], optionally scoping collections to those that contain at
+/// least one visible member item belonging to `scope_library_ids` (intersected
+/// with `q.visible_library_ids`) and/or `scoped_entity_ids`. When either scope
+/// filter is `Some(...)`, even administrators see only collections that have at
+/// least one member in scope.
+pub async fn browse_page_in_scope(
+    pool: &PgPool,
+    q: &CollectionBrowseQuery<'_>,
+    scope_library_ids: Option<&[i64]>,
+    scoped_entity_ids: Option<&[i64]>,
+) -> AppResult<PagedResult<CollectionBrowseRow>> {
+    if scoped_entity_ids.is_some_and(|ids| ids.is_empty()) {
+        return Ok(PagedResult {
+            items: Vec::new(),
+            total_count: 0,
+        });
+    }
+    let require_visible_member = scope_library_ids.is_some()
+        || scoped_entity_ids.is_some()
+        || !q.is_admin
+        || !q.requested_item_ids.is_empty();
+    let effective_library_ids: Vec<i64> = match scope_library_ids {
+        Some(scope_ids) => scope_ids
+            .iter()
+            .copied()
+            .filter(|id| q.visible_library_ids.contains(id))
+            .collect(),
+        None => q.visible_library_ids.to_vec(),
+    };
+    if require_visible_member && effective_library_ids.is_empty() {
+        return Ok(PagedResult {
+            items: Vec::new(),
+            total_count: 0,
+        });
+    }
+
     let mut qb = QueryBuilder::<Postgres>::new("");
-    push_visible_members(&mut qb, q);
+    push_visible_members(&mut qb, q, &effective_library_ids, scoped_entity_ids);
     qb.push(
         "candidates AS (
             SELECT c.id, c.name, c.created_at, c.date_modified,
@@ -766,7 +1134,7 @@ pub async fn browse_page(
     )
     .push_bind(favorite_user)
     .push(" WHERE TRUE");
-    push_collection_filters(&mut qb, q);
+    push_collection_filters(&mut qb, q, require_visible_member);
     qb.push("), matches AS (SELECT * FROM candidates WHERE TRUE");
     push_name_filters(&mut qb, q);
     let order = browse_order(q);

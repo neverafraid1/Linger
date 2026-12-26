@@ -21,6 +21,7 @@ import {
   type UserNotificationInfo,
   type WebhookDeliveryRecord,
 } from '../api'
+import { collectAllPages } from '../lib/pagination'
 import { useFeedback } from '../components/Feedback'
 import { Button, RefreshButton } from '../components/ui/button'
 import {
@@ -204,20 +205,6 @@ function buildNotificationPayload(form: EditorFormState): { payload?: UserNotifi
   return { payload }
 }
 
-async function fetchAllUsers(): Promise<User[]> {
-  const pageSize = 200
-  const first = await api.getUsers(0, pageSize)
-  const items = [...(first.Items || [])]
-  let offset = items.length
-  while (offset < (first.TotalRecordCount || 0) && first.Items.length > 0) {
-    const next = await api.getUsers(offset, pageSize)
-    if (!next.Items || next.Items.length === 0) break
-    items.push(...next.Items)
-    offset += next.Items.length
-  }
-  return items
-}
-
 export default function WebhooksPage() {
   const { toast, confirm } = useFeedback()
   const [loading, setLoading] = useState(true)
@@ -249,7 +236,7 @@ export default function WebhooksPage() {
       const [configured, types, userList, libList, deliveryList] = await Promise.all([
         api.getConfiguredNotifications(),
         api.getNotificationTypes(),
-        fetchAllUsers(),
+        collectAllPages(api.getUsers, 200),
         api.getLibraries(),
         api.getWebhookDeliveries(),
       ])
@@ -364,7 +351,7 @@ export default function WebhooksPage() {
       toast.success('已删除 Webhook')
       await loadAll()
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : '删除失败')
+      toast.exception(err, '删除失败')
     } finally {
       finish(entry.Id)
     }
@@ -380,7 +367,7 @@ export default function WebhooksPage() {
       toast.success(entry.Enabled ? '已停用 Webhook' : '已启用 Webhook')
       await loadAll()
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : '切换状态失败')
+      toast.exception(err, '切换状态失败')
     } finally {
       finish(entry.Id)
     }
@@ -399,7 +386,7 @@ export default function WebhooksPage() {
       const deliveryList = await api.getWebhookDeliveries()
       setDeliveries(deliveryList)
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : '测试发送失败')
+      toast.exception(err, '测试发送失败')
     } finally {
       finish(key)
     }
@@ -439,7 +426,7 @@ export default function WebhooksPage() {
       const data = await api.getWebhookSample(multipart)
       setSampleData(data)
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : '获取示例 Payload 失败')
+      toast.exception(err, '获取示例 Payload 失败')
     } finally {
       setSampleLoading(false)
     }
@@ -450,7 +437,7 @@ export default function WebhooksPage() {
       const list = await api.getWebhookDeliveries()
       setDeliveries(list)
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : '刷新投递记录失败')
+      toast.exception(err, '刷新投递记录失败')
     }
   }
 
@@ -460,7 +447,7 @@ export default function WebhooksPage() {
       setDeliveries([])
       toast.success('已清空投递记录')
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : '清空记录失败')
+      toast.exception(err, '清空记录失败')
     }
   }
 

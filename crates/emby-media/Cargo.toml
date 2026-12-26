@@ -12,7 +12,6 @@ emby-core = { path = "../emby-core" }
 emby-dto = { path = "../emby-dto" }
 tokio = { workspace = true }
 tokio-util = { workspace = true }
-axum = { workspace = true }
 dashmap = { workspace = true }
 reqwest = { workspace = true }
 bytes = { workspace = true }
@@ -26,7 +25,7 @@ chrono = { workspace = true }
 image = { workspace = true }
 fast_image_resize = { workspace = true }
 tiny-skia = { workspace = true }
-fontdue = { workspace = true }
+ttf-parser = { workspace = true }
 
 # In-process probing only reads containers and codec descriptors. Transcoding,
 # filtering, scaling, resampling, and screenshots use the bundled ffmpeg CLI.

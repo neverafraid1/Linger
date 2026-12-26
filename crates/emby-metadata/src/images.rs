@@ -231,65 +231,95 @@ pub async fn store_image_blob(
     content_type: Option<&str>,
     format_hint: Option<&str>,
 ) -> AppResult<StoredImageBlob> {
-    let tag = image_content_tag(bytes);
-    let format = normalized_image_format(content_type, format_hint, bytes).to_string();
-    let directory = cache_dir.join("images").join("blobs").join(&tag[..2]);
-    tokio::fs::create_dir_all(&directory)
+    TaggedImage::new(bytes)
+        .store(cache_dir, content_type, format_hint)
         .await
-        .map_err(|error| {
-            AppError::IoError(std::io::Error::new(
-                error.kind(),
-                format!("Cannot create image blob directory: {error}"),
-            ))
-        })?;
-    let path = directory.join(format!("{tag}.{format}"));
-    let already_existed = tokio::fs::metadata(&path)
-        .await
-        .is_ok_and(|metadata| metadata.is_file());
-    if already_existed {
-        // Refresh mtime when reusing an existing blob so the daily orphan
-        // pruner's grace window never unlinks a blob that was just re-referenced
-        // after its snapshot query completed.
-        let touch_path = path.clone();
-        let _ = tokio::task::spawn_blocking(move || {
-            // runtime-guard: allow-blocking(spawn_blocking-blob-mtime)
-            if let Ok(file) = std::fs::OpenOptions::new().write(true).open(&touch_path) {
-                let _ = file.set_modified(std::time::SystemTime::now());
-            }
-        })
-        .await;
-    } else {
-        let temporary = directory.join(format!(".{tag}.{}.tmp", Uuid::new_v4()));
-        tokio::fs::write(&temporary, bytes).await.map_err(|error| {
-            AppError::IoError(std::io::Error::new(
-                error.kind(),
-                format!("Cannot write image blob: {error}"),
-            ))
-        })?;
-        if let Err(error) = tokio::fs::rename(&temporary, &path).await {
-            let _ = tokio::fs::remove_file(&temporary).await;
-            // A concurrent writer can publish the same content first.
-            if !tokio::fs::metadata(&path)
-                .await
-                .is_ok_and(|metadata| metadata.is_file())
-            {
-                return Err(AppError::IoError(std::io::Error::new(
-                    error.kind(),
-                    format!("Cannot publish image blob: {error}"),
-                )));
-            }
+}
+
+/// Keep the SHA-256 tied to the exact bytes that will be published.
+pub struct TaggedImage<'a> {
+    bytes: &'a [u8],
+    tag: String,
+}
+
+impl<'a> TaggedImage<'a> {
+    pub fn new(bytes: &'a [u8]) -> Self {
+        Self {
+            bytes,
+            tag: image_content_tag(bytes),
         }
     }
-    Ok(StoredImageBlob {
-        path,
-        tag,
-        width: None,
-        height: None,
-        size: i64::try_from(bytes.len())
-            .map_err(|_| AppError::ValidationError("Image is too large".into()))?,
-        format,
-        already_existed,
-    })
+
+    pub fn tag(&self) -> &str {
+        &self.tag
+    }
+
+    pub async fn store(
+        self,
+        cache_dir: &Path,
+        content_type: Option<&str>,
+        format_hint: Option<&str>,
+    ) -> AppResult<StoredImageBlob> {
+        let Self { bytes, tag } = self;
+        let format = normalized_image_format(content_type, format_hint, bytes).to_string();
+        let directory = cache_dir.join("images").join("blobs").join(&tag[..2]);
+        tokio::fs::create_dir_all(&directory)
+            .await
+            .map_err(|error| {
+                AppError::IoError(std::io::Error::new(
+                    error.kind(),
+                    format!("Cannot create image blob directory: {error}"),
+                ))
+            })?;
+        let path = directory.join(format!("{tag}.{format}"));
+        let already_existed = tokio::fs::metadata(&path)
+            .await
+            .is_ok_and(|metadata| metadata.is_file());
+        if already_existed {
+            // Refresh mtime when reusing an existing blob so the daily orphan
+            // pruner's grace window never unlinks a blob that was just re-referenced
+            // after its snapshot query completed.
+            let touch_path = path.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                // runtime-guard: allow-blocking(spawn_blocking-blob-mtime)
+                if let Ok(file) = std::fs::OpenOptions::new().write(true).open(&touch_path) {
+                    let _ = file.set_modified(std::time::SystemTime::now());
+                }
+            })
+            .await;
+        } else {
+            let temporary = directory.join(format!(".{tag}.{}.tmp", Uuid::new_v4()));
+            tokio::fs::write(&temporary, bytes).await.map_err(|error| {
+                AppError::IoError(std::io::Error::new(
+                    error.kind(),
+                    format!("Cannot write image blob: {error}"),
+                ))
+            })?;
+            if let Err(error) = tokio::fs::rename(&temporary, &path).await {
+                let _ = tokio::fs::remove_file(&temporary).await;
+                // A concurrent writer can publish the same content first.
+                if !tokio::fs::metadata(&path)
+                    .await
+                    .is_ok_and(|metadata| metadata.is_file())
+                {
+                    return Err(AppError::IoError(std::io::Error::new(
+                        error.kind(),
+                        format!("Cannot publish image blob: {error}"),
+                    )));
+                }
+            }
+        }
+        Ok(StoredImageBlob {
+            path,
+            tag,
+            width: None,
+            height: None,
+            size: i64::try_from(bytes.len())
+                .map_err(|_| AppError::ValidationError("Image is too large".into()))?,
+            format,
+            already_existed,
+        })
+    }
 }
 
 /// Remove managed cache files after all database owners release their paths.
@@ -303,25 +333,7 @@ pub async fn remove_unreferenced_image_paths(
     if paths.is_empty() {
         return Ok(0);
     }
-    let unreferenced: Vec<String> = sqlx::query_scalar(
-        r#"SELECT DISTINCT candidate.path
-           FROM UNNEST($1::text[]) AS candidate(path)
-           WHERE NULLIF(candidate.path, '') IS NOT NULL
-             AND NOT EXISTS (SELECT 1 FROM images image WHERE image.path = candidate.path)
-             AND NOT EXISTS (
-                 SELECT 1 FROM user_images user_image
-                  WHERE user_image.path = candidate.path
-             )
-             AND NOT EXISTS (
-                 SELECT 1 FROM people person
-                  WHERE person.image_path = candidate.path
-                    AND person.image_path IS NOT NULL
-                    AND person.image_path <> ''
-             )"#,
-    )
-    .bind(paths)
-    .fetch_all(pool)
-    .await?;
+    let unreferenced = emby_db::repo::images::unreferenced_paths(pool, paths).await?;
     let cache_root = match tokio::fs::canonicalize(cache_dir).await {
         Ok(root) => root,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(0),

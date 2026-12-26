@@ -369,6 +369,39 @@ pub(super) enum PlaceholderImage {
     Person(String),
 }
 
+pub(super) struct PreparedImageVariant {
+    pub plan: RenderPlan,
+    pub key: Option<String>,
+    pub etag_tag: String,
+    pub cache_control: &'static str,
+}
+
+impl PreparedImageVariant {
+    pub fn prepare(
+        dims: Option<(u32, u32)>,
+        mime: &str,
+        tag: &str,
+        q: &ImageQuery,
+        headers: &HeaderMap,
+    ) -> Result<Self, Box<Response>> {
+        let plan = plan_render(dims, mime, q).unwrap_or(RenderPlan::Original);
+        let key = canonical_v2_cache_key(tag, plan);
+        let etag_tag = etag_for_key(tag, key.as_deref());
+        let cache_control = image_cache_control_for_query(q, tag);
+        if let Some(response) =
+            not_modified_image_response_with_cache_control(headers, &etag_tag, cache_control)
+        {
+            return Err(Box::new(response));
+        }
+        Ok(Self {
+            plan,
+            key,
+            etag_tag,
+            cache_control,
+        })
+    }
+}
+
 pub(super) async fn render_cached_placeholder_image(
     state: &ApiState,
     user_id: Uuid,
@@ -382,15 +415,16 @@ pub(super) async fn render_cached_placeholder_image(
         PlaceholderImage::Library(_) => (512, 288),
         PlaceholderImage::Person(_) => (300, 450),
     };
-    let plan = plan_render(Some(dims), "image/png", q).unwrap_or(RenderPlan::Original);
-    let etag_tag = effective_etag_tag(tag, plan);
-    let cache_control = image_cache_control_for_query(q, tag);
-    if let Some(response) =
-        not_modified_image_response_with_cache_control(request_headers, &etag_tag, cache_control)
-    {
-        return response;
-    }
-    let key = canonical_placeholder_v2_cache_key(tag, plan);
+    let PreparedImageVariant {
+        plan,
+        key,
+        etag_tag,
+        cache_control,
+    } = match PreparedImageVariant::prepare(Some(dims), "image/png", tag, q, request_headers) {
+        Ok(variant) => variant,
+        Err(response) => return *response,
+    };
+    let key = placeholder_key(tag, key);
     let mime = plan.output_mime("image/png");
     let result =
         render_or_fetch_cached_variant(state, user_id, key, mime, include_body, None, move || {
@@ -415,14 +449,14 @@ pub(super) fn has_image_signature(body: &[u8]) -> bool {
         || body.starts_with(b"BM")
 }
 
-pub(super) fn decode_uploaded_image_body(body: &[u8]) -> AppResult<Vec<u8>> {
+pub(super) fn decode_uploaded_image_body(body: bytes::Bytes) -> AppResult<bytes::Bytes> {
     if body.is_empty() {
         return Err(AppError::ValidationError("Image payload is empty".into()));
     }
-    if has_image_signature(body) {
-        return Ok(body.to_vec());
+    if has_image_signature(&body) {
+        return Ok(body);
     }
-    let text = std::str::from_utf8(body)
+    let text = std::str::from_utf8(&body)
         .map_err(|_| AppError::ValidationError("Invalid or unsupported image payload".into()))?;
     let mut encoded = text.trim();
     if let Some((_, payload)) = encoded.split_once(',')
@@ -434,7 +468,7 @@ pub(super) fn decode_uploaded_image_body(body: &[u8]) -> AppResult<Vec<u8>> {
     }
     let normalized: String = encoded.chars().filter(|c| !c.is_whitespace()).collect();
     match general_purpose::STANDARD.decode(normalized.as_bytes()) {
-        Ok(decoded) if has_image_signature(&decoded) => Ok(decoded),
+        Ok(decoded) if has_image_signature(&decoded) => Ok(decoded.into()),
         _ => Err(AppError::ValidationError(
             "Invalid or unsupported image payload".into(),
         )),

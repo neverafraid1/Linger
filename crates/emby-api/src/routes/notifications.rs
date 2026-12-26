@@ -16,7 +16,7 @@ use emby_core::{
 };
 use emby_db::models::UserNotificationRow;
 use emby_db::repo::notifications::UpsertUserNotification;
-use emby_dto::admin::{self, WebhookDeliveryRecord, WebhookTestResult};
+use emby_dto::admin::{WebhookDeliveryRecord, WebhookTestResult};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -178,31 +178,9 @@ async fn test_notification_service(
 async fn admin_test_webhook(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
-    Json(body): Json<admin::UserNotificationInfo>,
+    Json(body): Json<UserNotificationInfo>,
 ) -> AppResult<Json<WebhookTestResult>> {
     require_admin(&auth)?;
-    // Pass write-only headers directly to the shared Emby validation path.
-    let body = UserNotificationInfo {
-        notifier_key: body.notifier_key,
-        setup_module_url: body.setup_module_url,
-        service_name: body.service_name,
-        plugin_id: body.plugin_id,
-        friendly_name: body.friendly_name,
-        id: body.id,
-        enabled: body.enabled,
-        user_ids: body.user_ids,
-        device_ids: body.device_ids,
-        library_ids: body.library_ids,
-        event_ids: body.event_ids,
-        user_id: body.user_id,
-        is_self_notification: body.is_self_notification,
-        group_items: body.group_items,
-        options: body.options,
-        custom_headers: body.custom_headers,
-        clear_custom_headers: body.clear_custom_headers,
-        has_custom_headers: body.has_custom_headers,
-        custom_header_names: body.custom_header_names,
-    };
     let config = build_test_config(&state, &auth, &body).await?;
     let result = state.webhooks.send_test(&state.inner, &config).await;
     Ok(Json(result))

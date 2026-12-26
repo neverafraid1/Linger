@@ -17,8 +17,9 @@ use crate::middleware::auth::AuthenticatedUser;
 use crate::resource_ids::{is_well_formed_media_id, parse_media_id};
 use crate::routes::access::{emby_guid_format_error, emby_object_ref_error, visible_library_ids};
 use crate::routes::items::{
-    ItemProjection, attach_tv_folder_metadata_for_projection, attach_user_data_to_items,
-    get_instant_mix, project_item_dto_with_image_options, row_to_dto_with_server_id,
+    ItemProjection, apply_download_capability, attach_tv_folder_metadata_for_projection,
+    attach_user_data_with_access, get_instant_mix, project_item_dto_with_image_options,
+    row_to_dto_with_server_id,
 };
 use crate::state::ApiState;
 use emby_dto::misc::{AddToPlaylistResult, PlaylistCreationResult};
@@ -119,7 +120,7 @@ async fn create_playlist(
     let item_ids = expand_playlist_item_ids(
         &state,
         auth.user_id,
-        &parse_playlist_item_ids(&state, ids.as_deref()).await?,
+        &parse_playlist_item_ids(ids.as_deref())?,
     )
     .await?;
     let media_type = query.media_type.or(body.media_type);
@@ -219,18 +220,16 @@ async fn get_playlist_items(
         .map(|row| (row.id, row))
         .collect();
     let server_id = state.config.server_id.as_str();
-    let mut entry_dtos = entries
+    let (entry_ids, mut dtos): (Vec<_>, Vec<_>) = entries
         .into_iter()
         .filter_map(|entry| {
             rows_by_id.get(&entry.item_id).cloned().map(|row| {
-                (
-                    entry.entry_id.to_string(),
-                    row_to_dto_with_server_id(row, Some(server_id)),
-                )
+                let mut dto = row_to_dto_with_server_id(row, Some(server_id));
+                apply_download_capability(&mut dto, access.can_download);
+                (entry.entry_id.to_string(), dto)
             })
         })
-        .collect::<Vec<_>>();
-    let mut dtos: Vec<_> = entry_dtos.iter().map(|(_, dto)| dto.clone()).collect();
+        .unzip();
     attach_tv_folder_metadata_for_projection(
         &state,
         &mut dtos,
@@ -242,12 +241,12 @@ async fn get_playlist_items(
     if q.enable_user_data != Some(false)
         && let Some(user_id) = requested_user_id
     {
-        attach_user_data_to_items(&state, &mut dtos, user_id).await?;
+        attach_user_data_with_access(&state, &mut dtos, user_id, access.can_download, None).await?;
     }
-    let dtos: Vec<Value> = entry_dtos
-        .drain(..)
+    let dtos: Vec<Value> = entry_ids
+        .into_iter()
         .zip(dtos)
-        .map(|((entry_id, _), dto)| {
+        .map(|(entry_id, dto)| {
             let run_time_ticks = dto.run_time_ticks;
             let container = dto.container.clone();
             let mut projected = project_item_dto_with_image_options(
@@ -295,7 +294,7 @@ async fn add_playlist_items(
         let item_ids = expand_playlist_item_ids(
             &state,
             auth.user_id,
-            &parse_playlist_item_ids(&state, Some(ids_str)).await?,
+            &parse_playlist_item_ids(Some(ids_str))?,
         )
         .await?;
         let added = emby_db::repo::playlists::add_items(&state.db, uid, &item_ids).await?;
@@ -326,48 +325,23 @@ async fn expand_playlist_item_ids(
     // batch with one item lookup and one visibility lookup instead of doing
     // the same two reads for every requested ID.  Keep input order and the
     // single-item NotFound wording exactly as before.
-    let rows = emby_db::repo::items::get_by_ids(&state.db, item_ids).await?;
-    let rows_by_id: HashMap<i64, _> = rows.into_iter().map(|row| (row.id, row)).collect();
+    let rows_by_id = emby_db::repo::items::playlist_targets(&state.db, item_ids).await?;
+    if rows_by_id.is_empty() {
+        return Ok(Vec::new());
+    }
     let visible_libraries: HashSet<i64> = visible_library_ids(state, user_id)
         .await?
         .into_iter()
         .collect();
-    let mut requested_items = Vec::with_capacity(item_ids.len());
+    let mut expanded = Vec::with_capacity(item_ids.len());
     for item_id in item_ids {
-        let item = rows_by_id
-            .get(item_id)
-            .cloned()
-            .filter(|item| visible_libraries.contains(&item.library_id))
-            .ok_or_else(|| AppError::NotFound(format!("Item {item_id} not found")))?;
-        requested_items.push(item);
-    }
-
-    let series_ids: Vec<i64> = requested_items
-        .iter()
-        .filter(|item| item.r#type == "Series")
-        .map(|item| item.id)
-        .collect();
-    let season_ids: Vec<i64> = requested_items
-        .iter()
-        .filter(|item| item.r#type == "Season")
-        .map(|item| item.id)
-        .collect();
-    let series_children =
-        emby_db::repo::items::get_episode_ids_by_series(&state.db, &series_ids).await?;
-    let season_children =
-        emby_db::repo::items::get_episode_ids_by_seasons(&state.db, &season_ids).await?;
-
-    let mut expanded = Vec::new();
-    for item in requested_items {
-        match item.r#type.as_str() {
-            "Series" => {
-                expanded.extend(series_children.get(&item.id).into_iter().flatten().copied())
-            }
-            "Season" => {
-                expanded.extend(season_children.get(&item.id).into_iter().flatten().copied())
-            }
-            _ => expanded.push(item.id),
+        let Some(item) = rows_by_id.get(item_id) else {
+            continue;
         };
+        if !visible_libraries.contains(&item.library_id) {
+            return Err(AppError::NotFound(format!("Item {item_id} not found")));
+        }
+        expanded.extend_from_slice(&item.item_ids);
     }
     Ok(expanded)
 }
@@ -527,7 +501,7 @@ async fn move_playlist_item(
     Ok(StatusCode::NO_CONTENT)
 }
 
-async fn parse_playlist_item_ids(state: &ApiState, value: Option<&str>) -> AppResult<Vec<i64>> {
+fn parse_playlist_item_ids(value: Option<&str>) -> AppResult<Vec<i64>> {
     let mut requested = Vec::new();
     for raw in value
         .unwrap_or_default()
@@ -542,25 +516,7 @@ async fn parse_playlist_item_ids(state: &ApiState, value: Option<&str>) -> AppRe
             requested.push(id);
         }
     }
-    if requested.is_empty() {
-        return Ok(Vec::new());
-    }
-
-    // Playlist items must be playable media. Filtering against existing
-    // `media_versions` avoids probing unrelated namespaces and preserves
-    // Emby's unknown-ID no-op behavior.
-    let mut unique = requested.clone();
-    unique.sort_unstable();
-    unique.dedup();
-    let existing: HashSet<i64> = emby_db::repo::items::get_by_ids(&state.db, &unique)
-        .await?
-        .into_iter()
-        .map(|item| item.id)
-        .collect();
-    Ok(requested
-        .into_iter()
-        .filter(|id| existing.contains(id))
-        .collect())
+    Ok(requested)
 }
 
 fn parse_entry_id_list(value: Option<&str>) -> AppResult<Vec<i64>> {
@@ -589,7 +545,7 @@ async fn get_add_to_playlist_info(
     let entries = emby_db::repo::playlists::get_items(&state.db, playlist_id).await?;
     let existing_keys: std::collections::HashSet<String> =
         entries.into_iter().map(|entry| entry.data_key).collect();
-    let requested_item_ids = parse_playlist_item_ids(&state, query.ids.as_deref()).await?;
+    let requested_item_ids = parse_playlist_item_ids(query.ids.as_deref())?;
     let expanded_item_ids =
         expand_playlist_item_ids(&state, auth.user_id, &requested_item_ids).await?;
     let key_map =
@@ -622,9 +578,37 @@ fn add_to_playlist_info(
 
 #[cfg(test)]
 mod tests {
-    use super::{add_to_playlist_info, parse_entry_id_list, reorder_visible_playlist_entries};
+    use super::{
+        add_to_playlist_info, apply_download_capability, parse_entry_id_list,
+        reorder_visible_playlist_entries,
+    };
+    use emby_dto::base_item::BaseItemDto;
     use serde_json::json;
     use std::collections::HashSet;
+
+    #[test]
+    fn playlist_items_respect_user_download_policy() {
+        let mut playable = BaseItemDto {
+            can_download: Some(true),
+            ..Default::default()
+        };
+        apply_download_capability(&mut playable, false);
+        assert_eq!(playable.can_download, Some(false));
+
+        let mut allowed_playable = BaseItemDto {
+            can_download: Some(true),
+            ..Default::default()
+        };
+        apply_download_capability(&mut allowed_playable, true);
+        assert_eq!(allowed_playable.can_download, Some(true));
+
+        let mut non_downloadable = BaseItemDto {
+            can_download: Some(false),
+            ..Default::default()
+        };
+        apply_download_capability(&mut non_downloadable, true);
+        assert_eq!(non_downloadable.can_download, Some(false));
+    }
 
     #[test]
     fn playlist_entry_ids_are_numeric_and_keep_occurrences_distinct() {

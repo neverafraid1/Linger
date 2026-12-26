@@ -149,14 +149,15 @@ async fn scrape_backoff_skips_automatic_work_but_allows_manual_refresh() -> Resu
         options: &options,
     };
     let (_tx, cancel) = tokio::sync::watch::channel(true);
-    let cancelled = request()
-        .run(&app.state, ScrapeMode::Queued, Some(&cancel))
-        .await?;
+    let cancelled =
+        emby_app::metadata_scrape::run(request(), &app.state, ScrapeMode::Queued, Some(&cancel))
+            .await?;
     assert!(cancelled.is_none());
     assert!(tracking::scrape_queue_item_due(pool, id).await?);
     assert!(history(pool, id).await?.attempted_at.is_none());
 
-    let result = request().run(&app.state, ScrapeMode::Queued, None).await?;
+    let result =
+        emby_app::metadata_scrape::run(request(), &app.state, ScrapeMode::Queued, None).await?;
     assert_eq!(result, Some(ScrapeOutcome::NoMatch));
     let miss = history(pool, id).await?;
     assert_eq!(miss.status.as_deref(), Some("no_match"));
@@ -168,7 +169,11 @@ async fn scrape_backoff_skips_automatic_work_but_allows_manual_refresh() -> Resu
     assert_eq!(tracking::scrape_counts(pool, Some(lib)).await?, (0, 0, 1));
     assert_eq!(tracking::enqueue_scrape_queue_items(pool, jobs).await?, 0);
     for mode in [ScrapeMode::Queued, ScrapeMode::CatchUp] {
-        assert!(request().run(&app.state, mode, None).await?.is_none());
+        assert!(
+            emby_app::metadata_scrape::run(request(), &app.state, mode, None)
+                .await?
+                .is_none()
+        );
     }
     assert_eq!(history(pool, id).await?.attempted_at, miss.attempted_at);
 
@@ -181,7 +186,11 @@ async fn scrape_backoff_skips_automatic_work_but_allows_manual_refresh() -> Resu
         sources: &sources,
         ..request()
     };
-    assert!(failing.manual(&app.state).await.is_err());
+    assert!(
+        emby_app::metadata_scrape::manual(failing, &app.state, None)
+            .await
+            .is_err()
+    );
     let failed = history(pool, id).await?;
     assert_eq!(failed.status.as_deref(), Some("failed"));
     assert_eq!(

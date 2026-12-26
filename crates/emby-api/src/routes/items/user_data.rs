@@ -18,7 +18,9 @@ use crate::middleware::auth::AuthenticatedUser;
 use crate::resource_ids::{
     is_well_formed_media_id, parse_media_id, resolve_media_resource_kind_cached,
 };
-use crate::routes::access::{emby_guid_format_error, emby_object_ref_error, require_item_access};
+use crate::routes::access::{
+    emby_guid_format_error, emby_object_ref_error, require_item_access, require_item_row_access,
+};
 use crate::routes::library::emby_date;
 use crate::state::ApiState;
 use emby_core::state::MediaResourceKind;
@@ -70,9 +72,7 @@ pub async fn attach_user_data(
     user_id: Uuid,
 ) -> AppResult<()> {
     let downloads_allowed =
-        crate::routes::access::policy_denied_user_name(state, user_id, "EnableContentDownloading")
-            .await?
-            .is_none();
+        crate::routes::access::policy_allows(state, user_id, "EnableContentDownloading").await?;
     attach_user_data_with_capabilities(state, dto, user_id, downloads_allowed).await
 }
 
@@ -120,18 +120,31 @@ pub async fn attach_user_data_to_items(
     user_id: Uuid,
 ) -> AppResult<()> {
     let downloads_allowed =
-        crate::routes::access::policy_denied_user_name(state, user_id, "EnableContentDownloading")
-            .await?
-            .is_none();
+        crate::routes::access::policy_allows(state, user_id, "EnableContentDownloading").await?;
 
+    attach_user_data_with_access(state, items, user_id, downloads_allowed, None).await
+}
+
+pub(crate) async fn attach_user_data_with_access(
+    state: &ApiState,
+    items: &mut [BaseItemDto],
+    user_id: Uuid,
+    downloads_allowed: bool,
+    preloaded: Option<&super::hierarchy::ListUserData>,
+) -> AppResult<()> {
     let mut ids: Vec<i64> = items
         .iter()
         .filter_map(|item| item.id.as_deref().and_then(parse_media_id))
         .collect();
     ids.sort_unstable();
     ids.dedup();
-    let user_data =
-        emby_db::repo::playstate::get_for_user_and_ids(&state.db, user_id, &ids).await?;
+    let loaded;
+    let user_data = if let Some(data) = preloaded {
+        &data.user_data
+    } else {
+        loaded = emby_db::repo::playstate::get_for_user_and_ids(&state.db, user_id, &ids).await?;
+        &loaded
+    };
     let has_people = items
         .iter()
         .any(|item| item.item_type.as_deref() == Some("Person"));
@@ -175,16 +188,14 @@ pub async fn apply_user_download_policy_to_items(
     user_id: Uuid,
 ) -> AppResult<()> {
     let downloads_allowed =
-        crate::routes::access::policy_denied_user_name(state, user_id, "EnableContentDownloading")
-            .await?
-            .is_none();
+        crate::routes::access::policy_allows(state, user_id, "EnableContentDownloading").await?;
     for item in items {
         apply_download_capability(item, downloads_allowed);
     }
     Ok(())
 }
 
-pub(super) fn apply_download_capability(dto: &mut BaseItemDto, downloads_allowed: bool) {
+pub(crate) fn apply_download_capability(dto: &mut BaseItemDto, downloads_allowed: bool) {
     if !downloads_allowed {
         dto.can_download = Some(false);
     }
@@ -374,15 +385,12 @@ pub(super) async fn hide_from_resume(
     if !is_well_formed_media_id(&id_str) {
         return Err(emby_guid_format_error());
     }
-    let item_id = parse_media_id(&id_str).ok_or_else(emby_object_ref_error)?;
+    let item_id = parse_media_id(&id_str)
+        .ok_or_else(|| AppError::NotFound(format!("Item {id_str} not found")))?;
     let item = emby_db::repo::items::get_by_id(&state.db, item_id)
         .await?
-        .ok_or_else(emby_object_ref_error)?;
-    if !auth.is_admin
-        && !crate::routes::access::can_access_library(&state, user_id, item.library_id).await?
-    {
-        return Err(AppError::NotFound(format!("Item {item_id} not found")));
-    }
+        .ok_or_else(|| AppError::NotFound(format!("Item {item_id} not found")))?;
+    require_item_row_access(&state, user_id, &item).await?;
     emby_db::repo::playstate::set_hide_from_resume(&state.db, user_id, item_id, hide).await?;
     state.invalidate_user_media_read_cache(user_id).await;
     Ok(Json(

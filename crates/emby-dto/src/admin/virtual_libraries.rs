@@ -77,6 +77,8 @@ pub struct VirtualLibraryConfigDto {
     pub studios: Vec<String>,
     #[serde(default)]
     pub people: Vec<String>,
+    #[serde(default)]
+    pub external_ids: Vec<String>,
     pub resolution: VirtualResolutionFilterDto,
     pub hdr_mode: VirtualHdrFilterDto,
     pub added_within_days: Option<i32>,
@@ -111,6 +113,7 @@ impl Default for VirtualLibraryConfigDto {
             production_locations: Vec::new(),
             studios: Vec::new(),
             people: Vec::new(),
+            external_ids: Vec::new(),
             resolution: VirtualResolutionFilterDto::Any,
             hdr_mode: VirtualHdrFilterDto::Any,
             added_within_days: None,
@@ -145,6 +148,9 @@ pub struct VirtualLibraryDto {
     #[serde(default)]
     pub output_mode: VirtualOutputModeDto,
     pub primary_image_tag: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts-bindings", ts(optional = nullable))]
+    pub overview: Option<String>,
     pub created_at: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "ts-bindings", ts(optional = nullable))]
@@ -168,9 +174,15 @@ pub struct VirtualLibraryListResponse {
 pub struct UpsertVirtualLibraryRequest {
     pub name: String,
     pub collection_type: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts-bindings", ts(optional = nullable))]
+    pub output_mode: Option<VirtualOutputModeDto>,
     #[serde(default)]
-    #[cfg_attr(feature = "ts-bindings", ts(as = "Option<_>", optional))]
-    pub output_mode: VirtualOutputModeDto,
+    #[cfg_attr(feature = "ts-bindings", ts(optional = nullable))]
+    pub overview: Option<String>,
+    #[serde(default, deserialize_with = "super::deserialize_opt_media_id_str")]
+    #[cfg_attr(feature = "ts-bindings", ts(optional = nullable))]
+    pub adopt_collection_id: Option<String>,
     #[serde(default)]
     pub config: VirtualLibraryConfigDto,
 }
@@ -258,6 +270,7 @@ mod tests {
             "ProductionLocations": [],
             "Studios": [],
             "People": [],
+            "ExternalIds": [],
             "Resolution": "any",
             "HdrMode": "any",
             "AddedWithinDays": null,
@@ -318,6 +331,30 @@ mod tests {
                 "CollectionType": "movies",
                 "Config": to_value(VirtualLibraryConfigDto::default())?
             }]
-        }))
+        }))?;
+
+        let omitted: UpsertVirtualLibraryRequest = from_value(json!({
+            "Name": "智能合集",
+            "CollectionType": "movies"
+        }))?;
+        assert_eq!(omitted.output_mode, None);
+
+        let explicit_null: UpsertVirtualLibraryRequest = from_value(json!({
+            "Name": "智能合集",
+            "CollectionType": "movies",
+            "OutputMode": null
+        }))?;
+        assert_eq!(explicit_null.output_mode, None);
+
+        let explicit_col: UpsertVirtualLibraryRequest = from_value(json!({
+            "Name": "智能合集",
+            "CollectionType": "movies",
+            "OutputMode": "collection"
+        }))?;
+        assert_eq!(
+            explicit_col.output_mode,
+            Some(VirtualOutputModeDto::Collection)
+        );
+        Ok(())
     }
 }

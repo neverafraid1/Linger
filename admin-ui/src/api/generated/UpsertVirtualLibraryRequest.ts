@@ -2,4 +2,4 @@
 import type { VirtualLibraryConfigDto } from "./VirtualLibraryConfigDto";
 import type { VirtualOutputModeDto } from "./VirtualOutputModeDto";
 
-export type UpsertVirtualLibraryRequest = { Name: string, CollectionType: string, OutputMode?: VirtualOutputModeDto, Config: VirtualLibraryConfigDto, };
+export type UpsertVirtualLibraryRequest = { Name: string, CollectionType: string, OutputMode?: VirtualOutputModeDto | null, Overview?: string | null, AdoptCollectionId?: string | null, Config: VirtualLibraryConfigDto, };

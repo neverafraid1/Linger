@@ -289,10 +289,41 @@ async fn offline_tv_directory_rename_preserves_series_season_episode_state_and_c
         None,
         0,
         10,
+        true,
     )
     .await
     .unwrap();
     assert_eq!(next_up.first().map(|r| r.id), Some(ep2_ids[1]));
+
+    let (without_total, total) = emby_db::repo::items::get_next_up_for_series(
+        &pool,
+        user_id,
+        series2_id,
+        &[lib_id],
+        None,
+        false,
+        None,
+        0,
+        10,
+        false,
+    )
+    .await
+    .unwrap();
+    assert_eq!(total, 0);
+    assert_eq!(without_total.first().map(|row| row.id), Some(ep2_ids[1]));
+
+    let context = emby_db::repo::playback_reporting::get_playback_context(
+        &pool,
+        ep2_ids[1],
+        Uuid::nil(),
+        "  ",
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(context.series_id, Some(series2_id));
+    assert!(!context.user_exists);
+    assert!(context.user_name.is_none() && context.session_client_name.is_none());
 
     // Collections & Playlists automatically reconnect to the renamed versions!
     assert_eq!(
@@ -426,16 +457,18 @@ async fn movie_quality_upgrade_and_cross_library_preserve_user_state_collections
             .unwrap(),
         vec![id_4k]
     );
-    let col_query = emby_db::repo::items::query_items(
-        &pool,
-        &emby_db::repo::items::ItemQuery {
-            collection_id: Some(col_id),
-            library_ids: Some(vec![lib_1080, lib_4k]),
-            ..Default::default()
-        },
-    )
-    .await
-    .unwrap();
+    let query = emby_db::repo::items::ItemQuery {
+        collection_id: Some(col_id),
+        library_ids: Some(vec![lib_1080, lib_4k]),
+        ..Default::default()
+    };
+    let col_query = emby_db::repo::items::query_items(&pool, &query)
+        .await
+        .unwrap();
+    let ordered_ids = emby_db::repo::items::query_ordered_version_ids(&pool, &query)
+        .await
+        .unwrap();
+    assert_eq!(ordered_ids, vec![id_4k]);
     assert_eq!(col_query.total_count, 1);
     assert_eq!(col_query.items[0].id, id_4k);
 
@@ -916,18 +949,20 @@ async fn multi_version_scrape_deduplication_and_single_flight() {
 
     let out1 = scrape_item_full(
         &pool,
-        v1_id,
-        "Inception",
-        Some(2010),
-        "Movie",
-        &sources,
-        v1_in.path.as_deref().map(Path::new),
-        None,
-        &[],
         cache_dir.path(),
-        Some("zh-CN"),
-        None,
-        &scrape_opts,
+        emby_metadata::scraper::ScrapeRequest {
+            item_id: v1_id,
+            name: "Inception",
+            year: Some(2010),
+            item_type: "Movie",
+            sources: &sources,
+            media_path: v1_in.path.as_deref().map(Path::new),
+            nfo_path: None,
+            image_paths: &[],
+            language: "zh-CN",
+            proxy_url: None,
+            options: &scrape_opts,
+        },
     )
     .await
     .unwrap();
@@ -948,18 +983,20 @@ async fn multi_version_scrape_deduplication_and_single_flight() {
 
     let out2 = scrape_item_full(
         &pool,
-        v2_id,
-        "Inception",
-        Some(2010),
-        "Movie",
-        &sources,
-        v2_in.path.as_deref().map(Path::new),
-        None,
-        &[],
         cache_dir.path(),
-        Some("zh-CN"),
-        None,
-        &scrape_opts,
+        emby_metadata::scraper::ScrapeRequest {
+            item_id: v2_id,
+            name: "Inception",
+            year: Some(2010),
+            item_type: "Movie",
+            sources: &sources,
+            media_path: v2_in.path.as_deref().map(Path::new),
+            nfo_path: None,
+            image_paths: &[],
+            language: "zh-CN",
+            proxy_url: None,
+            options: &scrape_opts,
+        },
     )
     .await
     .unwrap();
@@ -987,18 +1024,20 @@ async fn multi_version_scrape_deduplication_and_single_flight() {
 
     let out3 = scrape_item_full(
         &pool,
-        v3_id,
-        "Interstellar",
-        Some(2014),
-        "Movie",
-        &sources,
-        v3_in.path.as_deref().map(Path::new),
-        Some(&nfo_path),
-        &[],
         cache_dir.path(),
-        Some("zh-CN"),
-        None,
-        &scrape_opts,
+        emby_metadata::scraper::ScrapeRequest {
+            item_id: v3_id,
+            name: "Interstellar",
+            year: Some(2014),
+            item_type: "Movie",
+            sources: &sources,
+            media_path: v3_in.path.as_deref().map(Path::new),
+            nfo_path: Some(&nfo_path),
+            image_paths: &[],
+            language: "zh-CN",
+            proxy_url: None,
+            options: &scrape_opts,
+        },
     )
     .await
     .unwrap();
@@ -1023,18 +1062,20 @@ async fn multi_version_scrape_deduplication_and_single_flight() {
 
     let out4 = scrape_item_full(
         &pool,
-        v4_id,
-        "Inception",
-        Some(2010),
-        "Movie",
-        &sources,
-        v4_in.path.as_deref().map(Path::new),
-        None,
-        &[],
         cache_dir.path(),
-        Some("zh-CN"),
-        None,
-        &scrape_opts,
+        emby_metadata::scraper::ScrapeRequest {
+            item_id: v4_id,
+            name: "Inception",
+            year: Some(2010),
+            item_type: "Movie",
+            sources: &sources,
+            media_path: v4_in.path.as_deref().map(Path::new),
+            nfo_path: None,
+            image_paths: &[],
+            language: "zh-CN",
+            proxy_url: None,
+            options: &scrape_opts,
+        },
     )
     .await
     .unwrap();
@@ -1060,18 +1101,20 @@ async fn multi_version_scrape_deduplication_and_single_flight() {
 
     let out5 = scrape_item_full(
         &pool,
-        v5_id,
-        "Inception",
-        Some(2010),
-        "Movie",
-        &sources,
-        v5_in.path.as_deref().map(Path::new),
-        None,
-        &[],
         cache_dir.path(),
-        Some("zh-CN"),
-        None,
-        &scrape_opts,
+        emby_metadata::scraper::ScrapeRequest {
+            item_id: v5_id,
+            name: "Inception",
+            year: Some(2010),
+            item_type: "Movie",
+            sources: &sources,
+            media_path: v5_in.path.as_deref().map(Path::new),
+            nfo_path: None,
+            image_paths: &[],
+            language: "zh-CN",
+            proxy_url: None,
+            options: &scrape_opts,
+        },
     )
     .await
     .unwrap();
@@ -1116,18 +1159,20 @@ async fn multi_version_scrape_deduplication_and_single_flight() {
 
     let ep1_out = scrape_item_full(
         &pool,
-        ep1_id,
-        "S01E01",
-        None,
-        "Episode",
-        &sources,
-        ep1_in.path.as_deref().map(Path::new),
-        None,
-        &[],
         cache_dir.path(),
-        Some("zh-CN"),
-        None,
-        &scrape_opts,
+        emby_metadata::scraper::ScrapeRequest {
+            item_id: ep1_id,
+            name: "S01E01",
+            year: None,
+            item_type: "Episode",
+            sources: &sources,
+            media_path: ep1_in.path.as_deref().map(Path::new),
+            nfo_path: None,
+            image_paths: &[],
+            language: "zh-CN",
+            proxy_url: None,
+            options: &scrape_opts,
+        },
     )
     .await
     .unwrap();
@@ -1150,18 +1195,20 @@ async fn multi_version_scrape_deduplication_and_single_flight() {
 
     let ep2_out = scrape_item_full(
         &pool,
-        ep2_id,
-        "S01E01",
-        None,
-        "Episode",
-        &sources,
-        ep2_in.path.as_deref().map(Path::new),
-        None,
-        &[],
         cache_dir.path(),
-        Some("zh-CN"),
-        None,
-        &scrape_opts,
+        emby_metadata::scraper::ScrapeRequest {
+            item_id: ep2_id,
+            name: "S01E01",
+            year: None,
+            item_type: "Episode",
+            sources: &sources,
+            media_path: ep2_in.path.as_deref().map(Path::new),
+            nfo_path: None,
+            image_paths: &[],
+            language: "zh-CN",
+            proxy_url: None,
+            options: &scrape_opts,
+        },
     )
     .await
     .unwrap();
@@ -1197,33 +1244,37 @@ async fn multi_version_scrape_deduplication_and_single_flight() {
     let (res_p1, res_p2) = tokio::join!(
         scrape_item_full(
             &pool,
-            p1_id,
-            "Parallel Film",
-            Some(2010),
-            "Movie",
-            &sources,
-            p1_in.path.as_deref().map(Path::new),
-            None,
-            &[],
             cache_dir.path(),
-            Some("zh-CN"),
-            None,
-            &scrape_opts,
+            emby_metadata::scraper::ScrapeRequest {
+                item_id: p1_id,
+                name: "Parallel Film",
+                year: Some(2010),
+                item_type: "Movie",
+                sources: &sources,
+                media_path: p1_in.path.as_deref().map(Path::new),
+                nfo_path: None,
+                image_paths: &[],
+                language: "zh-CN",
+                proxy_url: None,
+                options: &scrape_opts,
+            },
         ),
         scrape_item_full(
             &pool,
-            p2_id,
-            "Parallel Film",
-            Some(2010),
-            "Movie",
-            &sources,
-            p2_in.path.as_deref().map(Path::new),
-            None,
-            &[],
             cache_dir.path(),
-            Some("zh-CN"),
-            None,
-            &scrape_opts,
+            emby_metadata::scraper::ScrapeRequest {
+                item_id: p2_id,
+                name: "Parallel Film",
+                year: Some(2010),
+                item_type: "Movie",
+                sources: &sources,
+                media_path: p2_in.path.as_deref().map(Path::new),
+                nfo_path: None,
+                image_paths: &[],
+                language: "zh-CN",
+                proxy_url: None,
+                options: &scrape_opts,
+            },
         ),
     );
     let out_p1 = res_p1.unwrap();
@@ -1906,6 +1957,21 @@ async fn dual_library_dedup_visibility_season_expansion_and_offline_playlist_mov
         "get_episode_ids_by_seasons must emit 1 primary version per logical Episode"
     );
 
+    let file = expanded_series[&series_ids[0]][0];
+    let targets =
+        emby_db::repo::items::playlist_targets(&pool, &[series_ids[0], season_ids[0], file])
+            .await
+            .unwrap();
+    assert_eq!(
+        targets[&series_ids[0]].item_ids,
+        expanded_series[&series_ids[0]]
+    );
+    assert_eq!(
+        targets[&season_ids[0]].item_ids,
+        expanded_season[&season_ids[0]]
+    );
+    assert_eq!(targets[&file].item_ids, vec![file]);
+
     // 4. Playlist move across leading offline entry (#14)
     let mut off_m = empty_media_insert("Offline X".into(), "Movie", lib_a);
     off_m.path = Some(format!("/tmp/dual-a/{suffix}/offline-x.mkv"));
@@ -2069,18 +2135,20 @@ async fn scraper_safety_conflict_guard_manual_identify_misplaced_movie_and_nfo_r
     };
     scrape_item_full(
         &pool,
-        m_a_id,
-        "Movie A",
-        Some(2020),
-        "Movie",
-        &sources,
-        m_a.path.as_deref().map(Path::new),
-        Some(&a_nfo),
-        &[],
         cache_dir.path(),
-        Some("zh-CN"),
-        None,
-        &scan_opts,
+        emby_metadata::scraper::ScrapeRequest {
+            item_id: m_a_id,
+            name: "Movie A",
+            year: Some(2020),
+            item_type: "Movie",
+            sources: &sources,
+            media_path: m_a.path.as_deref().map(Path::new),
+            nfo_path: Some(&a_nfo),
+            image_paths: &[],
+            language: "zh-CN",
+            proxy_url: None,
+            options: &scan_opts,
+        },
     )
     .await
     .unwrap();
@@ -2102,18 +2170,20 @@ async fn scraper_safety_conflict_guard_manual_identify_misplaced_movie_and_nfo_r
     .unwrap();
     let out_b = scrape_item_full(
         &pool,
-        m_b_id,
-        "Movie B",
-        Some(2021),
-        "Movie",
-        &sources,
-        m_b.path.as_deref().map(Path::new),
-        Some(&b_nfo),
-        &[],
         cache_dir.path(),
-        Some("zh-CN"),
-        None,
-        &scan_opts,
+        emby_metadata::scraper::ScrapeRequest {
+            item_id: m_b_id,
+            name: "Movie B",
+            year: Some(2021),
+            item_type: "Movie",
+            sources: &sources,
+            media_path: m_b.path.as_deref().map(Path::new),
+            nfo_path: Some(&b_nfo),
+            image_paths: &[],
+            language: "zh-CN",
+            proxy_url: None,
+            options: &scan_opts,
+        },
     )
     .await
     .unwrap();
@@ -2188,18 +2258,20 @@ async fn scraper_safety_conflict_guard_manual_identify_misplaced_movie_and_nfo_r
     };
     scrape_item_full(
         &pool,
-        manual_id,
-        "Film",
-        Some(2020),
-        "Movie",
-        &sources,
-        manual_m.path.as_deref().map(Path::new),
-        None,
-        &[],
         cache_dir.path(),
-        Some("zh-CN"),
-        None,
-        &identify_opts,
+        emby_metadata::scraper::ScrapeRequest {
+            item_id: manual_id,
+            name: "Film",
+            year: Some(2020),
+            item_type: "Movie",
+            sources: &sources,
+            media_path: manual_m.path.as_deref().map(Path::new),
+            nfo_path: None,
+            image_paths: &[],
+            language: "zh-CN",
+            proxy_url: None,
+            options: &identify_opts,
+        },
     )
     .await
     .unwrap();
@@ -2224,18 +2296,20 @@ async fn scraper_safety_conflict_guard_manual_identify_misplaced_movie_and_nfo_r
     };
     scrape_item_full(
         &pool,
-        manual_id,
-        "Film",
-        Some(2020),
-        "Movie",
-        &sources,
-        manual_m.path.as_deref().map(Path::new),
-        None,
-        &[],
         cache_dir.path(),
-        Some("zh-CN"),
-        None,
-        &normal_refresh_opts,
+        emby_metadata::scraper::ScrapeRequest {
+            item_id: manual_id,
+            name: "Film",
+            year: Some(2020),
+            item_type: "Movie",
+            sources: &sources,
+            media_path: manual_m.path.as_deref().map(Path::new),
+            nfo_path: None,
+            image_paths: &[],
+            language: "zh-CN",
+            proxy_url: None,
+            options: &normal_refresh_opts,
+        },
     )
     .await
     .unwrap();
@@ -2260,18 +2334,20 @@ async fn scraper_safety_conflict_guard_manual_identify_misplaced_movie_and_nfo_r
     let evan_id = emby_db::repo::items::insert(&pool, &evan).await.unwrap();
     scrape_item_full(
         &pool,
-        evan_id,
-        "Evan Almighty",
-        Some(2007),
-        "Movie",
-        &sources,
-        evan.path.as_deref().map(Path::new),
-        None,
-        &[],
         cache_dir.path(),
-        Some("zh-CN"),
-        None,
-        &scan_opts,
+        emby_metadata::scraper::ScrapeRequest {
+            item_id: evan_id,
+            name: "Evan Almighty",
+            year: Some(2007),
+            item_type: "Movie",
+            sources: &sources,
+            media_path: evan.path.as_deref().map(Path::new),
+            nfo_path: None,
+            image_paths: &[],
+            language: "zh-CN",
+            proxy_url: None,
+            options: &scan_opts,
+        },
     )
     .await
     .unwrap();
@@ -2288,18 +2364,20 @@ async fn scraper_safety_conflict_guard_manual_identify_misplaced_movie_and_nfo_r
     let bruce_id = emby_db::repo::items::insert(&pool, &bruce).await.unwrap();
     let bruce_out = scrape_item_full(
         &pool,
-        bruce_id,
-        "Bruce Almighty",
-        Some(2003),
-        "Movie",
-        &sources,
-        bruce.path.as_deref().map(Path::new),
-        None,
-        &[],
         cache_dir.path(),
-        Some("zh-CN"),
-        None,
-        &scan_opts,
+        emby_metadata::scraper::ScrapeRequest {
+            item_id: bruce_id,
+            name: "Bruce Almighty",
+            year: Some(2003),
+            item_type: "Movie",
+            sources: &sources,
+            media_path: bruce.path.as_deref().map(Path::new),
+            nfo_path: None,
+            image_paths: &[],
+            language: "zh-CN",
+            proxy_url: None,
+            options: &scan_opts,
+        },
     )
     .await
     .unwrap();
@@ -2324,18 +2402,20 @@ async fn scraper_safety_conflict_guard_manual_identify_misplaced_movie_and_nfo_r
     .unwrap();
     let nfo_refresh_out = scrape_item_full(
         &pool,
-        m_a_id,
-        "Movie A",
-        Some(2020),
-        "Movie",
-        &sources,
-        m_a.path.as_deref().map(Path::new),
-        Some(&a_nfo),
-        &[],
         cache_dir.path(),
-        Some("zh-CN"),
-        None,
-        &normal_refresh_opts,
+        emby_metadata::scraper::ScrapeRequest {
+            item_id: m_a_id,
+            name: "Movie A",
+            year: Some(2020),
+            item_type: "Movie",
+            sources: &sources,
+            media_path: m_a.path.as_deref().map(Path::new),
+            nfo_path: Some(&a_nfo),
+            image_paths: &[],
+            language: "zh-CN",
+            proxy_url: None,
+            options: &normal_refresh_opts,
+        },
     )
     .await
     .unwrap();
@@ -2912,18 +2992,20 @@ async fn round2_identity_absorption_protection_series_reset_and_single_episode_r
         .unwrap();
     scrape_item_full(
         &pool,
-        id_111,
-        "Real 111",
-        Some(2020),
-        "Movie",
-        &sources,
-        existing_111.path.as_deref().map(Path::new),
-        None,
-        &[],
         cache_dir.path(),
-        Some("zh-CN"),
-        None,
-        &scan_reuse_opts,
+        emby_metadata::scraper::ScrapeRequest {
+            item_id: id_111,
+            name: "Real 111",
+            year: Some(2020),
+            item_type: "Movie",
+            sources: &sources,
+            media_path: existing_111.path.as_deref().map(Path::new),
+            nfo_path: None,
+            image_paths: &[],
+            language: "zh-CN",
+            proxy_url: None,
+            options: &scan_reuse_opts,
+        },
     )
     .await
     .unwrap();
@@ -2956,18 +3038,20 @@ async fn round2_identity_absorption_protection_series_reset_and_single_episode_r
     // Scanner re-enqueues with `reuse_existing_canonical = true`!
     scrape_item_full(
         &pool,
-        id_222,
-        "Manual 222",
-        Some(2020),
-        "Movie",
-        &sources,
-        manual_222.path.as_deref().map(Path::new),
-        None,
-        &[],
         cache_dir.path(),
-        Some("zh-CN"),
-        None,
-        &scan_reuse_opts,
+        emby_metadata::scraper::ScrapeRequest {
+            item_id: id_222,
+            name: "Manual 222",
+            year: Some(2020),
+            item_type: "Movie",
+            sources: &sources,
+            media_path: manual_222.path.as_deref().map(Path::new),
+            nfo_path: None,
+            image_paths: &[],
+            language: "zh-CN",
+            proxy_url: None,
+            options: &scan_reuse_opts,
+        },
     )
     .await
     .unwrap();
@@ -3274,7 +3358,8 @@ async fn round2_identity_absorption_protection_series_reset_and_single_episode_r
         Some(user_id),
     )
     .await
-    .unwrap();
+    .unwrap()
+    .id;
     let (src_ts, dst_ts): (
         Option<chrono::DateTime<Utc>>,
         Option<chrono::DateTime<Utc>>,
@@ -4499,18 +4584,20 @@ async fn round3_all_p1a_through_p1h_barriers_and_catalog_protection() {
         let ma_id = emby_db::repo::items::insert(&pool, &ma).await.unwrap();
         scrape_item_full(
             &pool,
-            ma_id,
-            "Movie Path A",
-            Some(2020),
-            "Movie",
-            &sources,
-            ma.path.as_deref().map(Path::new),
-            None,
-            &[],
             cache_dir.path(),
-            Some("zh-CN"),
-            None,
-            &scan_opts,
+            emby_metadata::scraper::ScrapeRequest {
+                item_id: ma_id,
+                name: "Movie Path A",
+                year: Some(2020),
+                item_type: "Movie",
+                sources: &sources,
+                media_path: ma.path.as_deref().map(Path::new),
+                nfo_path: None,
+                image_paths: &[],
+                language: "zh-CN",
+                proxy_url: None,
+                options: &scan_opts,
+            },
         )
         .await
         .unwrap();
@@ -4555,18 +4642,20 @@ async fn round3_all_p1a_through_p1h_barriers_and_catalog_protection() {
         let mc_id = emby_db::repo::items::insert(&pool, &mc).await.unwrap();
         let out_c = scrape_item_full(
             &pool,
-            mc_id,
-            "New Copy",
-            Some(2020),
-            "Movie",
-            &sources,
-            mc.path.as_deref().map(Path::new),
-            Some(&nfo_path),
-            &[],
             cache_dir.path(),
-            Some("zh-CN"),
-            None,
-            &scan_opts,
+            emby_metadata::scraper::ScrapeRequest {
+                item_id: mc_id,
+                name: "New Copy",
+                year: Some(2020),
+                item_type: "Movie",
+                sources: &sources,
+                media_path: mc.path.as_deref().map(Path::new),
+                nfo_path: Some(&nfo_path),
+                image_paths: &[],
+                language: "zh-CN",
+                proxy_url: None,
+                options: &scan_opts,
+            },
         )
         .await
         .unwrap();

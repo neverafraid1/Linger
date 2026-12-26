@@ -8,4 +8,5 @@ pub mod probe;
 pub mod process;
 pub mod strm;
 pub mod subtitle;
+mod thumbnail;
 pub mod transcode;

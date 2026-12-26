@@ -170,10 +170,10 @@ export default function PlaybackStatsPage() {
     setSummaryError('')
     try {
       const data = await api.getPlaybackStatsSummary({
-        days,
-        userId: userId || undefined,
-        itemType: itemType || undefined,
-        tzOffsetMinutes,
+        Days: days,
+        UserId: userId,
+        ItemType: itemType,
+        TzOffsetMinutes: tzOffsetMinutes,
       })
       if (seq === summarySeqRef.current) {
         setSummary(data)
@@ -195,16 +195,16 @@ export default function PlaybackStatsPage() {
     setHistoryError('')
     try {
       const data = await api.getPlaybackStatsHistory({
-        days,
-        userId: userId || undefined,
-        itemType: itemType || undefined,
-        search: debouncedHistoryFilters.search || undefined,
-        client: debouncedHistoryFilters.client || undefined,
-        device: debouncedHistoryFilters.device || undefined,
-        remoteAddress: debouncedHistoryFilters.ip || undefined,
-        tzOffsetMinutes,
-        startIndex: historyPage * PAGE_SIZE,
-        limit: PAGE_SIZE,
+        Days: days,
+        UserId: userId,
+        ItemType: itemType,
+        Search: debouncedHistoryFilters.search,
+        Client: debouncedHistoryFilters.client,
+        Device: debouncedHistoryFilters.device,
+        RemoteAddress: debouncedHistoryFilters.ip,
+        TzOffsetMinutes: tzOffsetMinutes,
+        StartIndex: historyPage * PAGE_SIZE,
+        Limit: PAGE_SIZE,
       })
       if (seq === historySeqRef.current) {
         const maxPage = Math.max(0, Math.ceil(data.TotalRecordCount / PAGE_SIZE) - 1)
@@ -292,7 +292,7 @@ export default function PlaybackStatsPage() {
       feedback.toast.success('统计设置已保存')
       setRefreshTick(t => t + 1)
     } catch (err) {
-      feedback.toast.error(err instanceof Error ? err.message : '保存设置失败')
+      feedback.toast.exception(err, '保存设置失败')
     } finally {
       setSettingsOperation(null)
     }
@@ -327,7 +327,7 @@ export default function PlaybackStatsPage() {
       feedback.toast.success(`已清理 ${res.DeletedCount} 条记录`)
       setRefreshTick(t => t + 1)
     } catch (err) {
-      feedback.toast.error(err instanceof Error ? err.message : '清理失败')
+      feedback.toast.exception(err, '清理失败')
     } finally {
       setSettingsOperation(null)
     }

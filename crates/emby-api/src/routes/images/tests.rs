@@ -834,7 +834,7 @@ fn cancelled_validation_keeps_permit_until_blocking_decode_finishes() {
             paused.blocking_recv().unwrap();
         });
         entered.await.unwrap();
-        let mut validation = Box::pin(state.validate_image(&body));
+        let mut validation = Box::pin(state.validate_image(body.into()));
         assert!(futures_util::poll!(validation.as_mut()).is_pending());
         drop(validation);
 

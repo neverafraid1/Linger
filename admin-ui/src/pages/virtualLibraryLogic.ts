@@ -33,6 +33,7 @@ export const DEFAULT_VIRTUAL_LIBRARY_CONFIG: VirtualLibraryConfig = {
   ProductionLocations: [],
   Studios: [],
   People: [],
+  ExternalIds: [],
   Resolution: 'any',
   HdrMode: 'any',
   AddedWithinDays: null,
@@ -179,6 +180,7 @@ export function normalizeVirtualLibraryConfig(
     ProductionLocations: [...(config?.ProductionLocations ?? [])],
     Studios: [...(config?.Studios ?? [])],
     People: [...(config?.People ?? [])],
+    ExternalIds: [...(config?.ExternalIds ?? [])],
     PinnedItemIds: [...(config?.PinnedItemIds ?? [])],
     ExternalListId: config?.ExternalListId ?? null,
   }
@@ -226,6 +228,76 @@ export function parseIdTokens(raw: string): string[] {
     result.push(token)
   }
   return result
+}
+
+const MAX_EXTERNAL_IDS_LEN = 250
+
+export function normalizeExternalIdToken(raw: string): string | null {
+  const trimmed = raw.trim()
+  if (!trimmed) return null
+
+  const colonIdx = trimmed.indexOf(':')
+  if (colonIdx !== -1) {
+    const provider = trimmed.slice(0, colonIdx).trim().toLowerCase()
+    const val = trimmed.slice(colonIdx + 1).trim()
+    if (!val) return null
+    if (provider === 'imdb') {
+      const lower = val.toLowerCase()
+      const digits = lower.startsWith('tt') ? lower.slice(2) : lower
+      if (/^\d+$/.test(digits)) {
+        return `imdb:tt${digits}`
+      }
+      return null
+    }
+    if (provider === 'tmdb') {
+      if (/^[1-9]\d*$/.test(val)) {
+        return `tmdb:${val}`
+      }
+      return null
+    }
+    if (provider === 'tvdb') {
+      if (/^[1-9]\d*$/.test(val)) {
+        return `tvdb:${val}`
+      }
+      return null
+    }
+    return null
+  }
+
+  const lower = trimmed.toLowerCase()
+  if (lower.startsWith('tt')) {
+    const digits = lower.slice(2)
+    if (/^\d+$/.test(digits)) {
+      return `imdb:tt${digits}`
+    }
+    return null
+  }
+  if (/^[1-9]\d*$/.test(trimmed)) {
+    return `tmdb:${trimmed}`
+  }
+  return null
+}
+
+export function parseExternalIdTokens(raw: string): {
+  ids: string[]
+  invalidTokens: string[]
+} {
+  const seen = new Set<string>()
+  const ids: string[] = []
+  const invalidTokens: string[] = []
+  for (const part of raw.split(/[,，、;；\s]+/)) {
+    const token = part.trim()
+    if (!token) continue
+    const normalized = normalizeExternalIdToken(token)
+    if (!normalized) {
+      invalidTokens.push(token)
+      continue
+    }
+    if (seen.has(normalized)) continue
+    seen.add(normalized)
+    ids.push(normalized)
+  }
+  return { ids, invalidTokens }
 }
 
 export function parseOptionalInt(raw: string): number | null {
@@ -305,6 +377,10 @@ export function formatVirtualLibrarySummary(
     tags.push(`人物：${config.People.join(' / ')}`)
   }
 
+  if (config.ExternalIds && config.ExternalIds.length > 0) {
+    tags.push(`指定 ID ${config.ExternalIds.length} 项`)
+  }
+
   const minRating = config.MinCommunityRating ?? null
   const maxRating = config.MaxCommunityRating ?? null
   if (minRating !== null && maxRating !== null) {
@@ -380,6 +456,7 @@ export function formatVirtualLibrarySummary(
 
 export interface VirtualLibraryFormDraft {
   name: string
+  overview: string
   collectionType: VirtualCollectionType
   outputMode: VirtualOutputMode
   mode: VirtualLibraryMode
@@ -391,6 +468,7 @@ export interface VirtualLibraryFormDraft {
   productionLocationsText: string
   studiosText: string
   peopleText: string
+  externalIdsText: string
   minYear: string
   maxYear: string
   minCommunityRating: string
@@ -434,6 +512,7 @@ export function applyVirtualOutputModeConstraints(
 
 export function createVirtualLibraryDraft(initial?: {
   Name?: string
+  Overview?: string | null
   CollectionType?: string
   OutputMode?: VirtualOutputMode | string | null
   Config?: Partial<VirtualLibraryConfig> | null
@@ -442,6 +521,7 @@ export function createVirtualLibraryDraft(initial?: {
   const outputMode = normalizeVirtualOutputMode(initial?.OutputMode)
   const baseDraft: VirtualLibraryFormDraft = {
     name: initial?.Name ?? '',
+    overview: initial?.Overview ?? '',
     collectionType: normalizeVirtualCollectionType(initial?.CollectionType),
     outputMode,
     mode: config.Mode,
@@ -453,6 +533,7 @@ export function createVirtualLibraryDraft(initial?: {
     productionLocationsText: config.ProductionLocations.join(', '),
     studiosText: config.Studios.join(', '),
     peopleText: config.People.join(', '),
+    externalIdsText: (config.ExternalIds ?? []).join(', '),
     minYear: optionalNumberToText(config.MinYear),
     maxYear: optionalNumberToText(config.MaxYear),
     minCommunityRating: optionalNumberToText(config.MinCommunityRating),
@@ -473,45 +554,45 @@ export function createVirtualLibraryDraft(initial?: {
   return applyVirtualOutputModeConstraints(baseDraft, outputMode)
 }
 
+export const RULE_RANGES = {
+  year: { min: 1870, max: 2150, step: 1 },
+  rating: { min: 0, max: 10, step: 0.1 },
+  runtime: { min: 1, max: 1440, step: 1 },
+}
+
+function parseRange(
+  lower: string, upper: string, { min, max, step }: typeof RULE_RANGES.year,
+  lowerLabel: string, upperLabel: string, orderError: string, unit = '',
+) {
+  const parse = step === 1 ? parseOptionalInt : parseOptionalFloat
+  const low = parse(lower)
+  const high = parse(upper)
+  const requirement = `须为 ${min} 至 ${max} ${unit}的${step === 1 ? '整数' : '数字'}`
+  if (lower.trim() && (low === null || low < min || low > max)) return { error: lowerLabel + requirement }
+  if (upper.trim() && (high === null || high < min || high > max)) return { error: upperLabel + requirement }
+  if (low !== null && high !== null && low > high) return { error: orderError }
+  return { low, high }
+}
+
+export function parseItemLimit(raw: string) {
+  const value = parseOptionalInt(raw)
+  return { value, invalid: Boolean(raw.trim()) && (value === null || value < 1 || value > 500) }
+}
+
 export function buildVirtualLibraryConfig(
   rawDraft: VirtualLibraryFormDraft,
 ): { config?: VirtualLibraryConfig; error?: string } {
   const draft = applyVirtualOutputModeConstraints(rawDraft)
-  const minYear = draft.minYear.trim() ? parseOptionalInt(draft.minYear) : null
-  if (draft.minYear.trim() && (minYear === null || minYear < 1870 || minYear > 2150)) {
-    return { error: '起始年份须为 1870 至 2150 的整数' }
-  }
-  const maxYear = draft.maxYear.trim() ? parseOptionalInt(draft.maxYear) : null
-  if (draft.maxYear.trim() && (maxYear === null || maxYear < 1870 || maxYear > 2150)) {
-    return { error: '结束年份须为 1870 至 2150 的整数' }
-  }
-  if (minYear !== null && maxYear !== null && minYear > maxYear) {
-    return { error: '起始年份不能大于结束年份' }
-  }
-
-  const minRating = draft.minCommunityRating.trim() ? parseOptionalFloat(draft.minCommunityRating) : null
-  if (draft.minCommunityRating.trim() && (minRating === null || minRating < 0 || minRating > 10)) {
-    return { error: '最低评分须为 0 至 10 的数字' }
-  }
-  const maxRating = draft.maxCommunityRating.trim() ? parseOptionalFloat(draft.maxCommunityRating) : null
-  if (draft.maxCommunityRating.trim() && (maxRating === null || maxRating < 0 || maxRating > 10)) {
-    return { error: '最高评分须为 0 至 10 的数字' }
-  }
-  if (minRating !== null && maxRating !== null && minRating > maxRating) {
-    return { error: '最低评分不能高于最高评分' }
-  }
-
-  const minRuntime = draft.minRuntimeMinutes.trim() ? parseOptionalInt(draft.minRuntimeMinutes) : null
-  if (draft.minRuntimeMinutes.trim() && (minRuntime === null || minRuntime < 1 || minRuntime > 1440)) {
-    return { error: '最小时长须为 1 至 1440 分钟的整数' }
-  }
-  const maxRuntime = draft.maxRuntimeMinutes.trim() ? parseOptionalInt(draft.maxRuntimeMinutes) : null
-  if (draft.maxRuntimeMinutes.trim() && (maxRuntime === null || maxRuntime < 1 || maxRuntime > 1440)) {
-    return { error: '最大时长须为 1 至 1440 分钟的整数' }
-  }
-  if (minRuntime !== null && maxRuntime !== null && minRuntime > maxRuntime) {
-    return { error: '最小时长不能大于最大时长' }
-  }
+  const year = parseRange(draft.minYear, draft.maxYear, RULE_RANGES.year, '起始年份', '结束年份', '起始年份不能大于结束年份')
+  if ('error' in year) return { error: year.error }
+  const rating = parseRange(
+    draft.minCommunityRating, draft.maxCommunityRating, RULE_RANGES.rating, '最低评分', '最高评分', '最低评分不能高于最高评分',
+  )
+  if ('error' in rating) return { error: rating.error }
+  const runtime = parseRange(
+    draft.minRuntimeMinutes, draft.maxRuntimeMinutes, RULE_RANGES.runtime, '最小时长', '最大时长', '最小时长不能大于最大时长', '分钟',
+  )
+  if ('error' in runtime) return { error: runtime.error }
 
   const addedWithinDays = draft.addedWithinDays.trim() ? parseOptionalInt(draft.addedWithinDays) : null
   if (draft.addedWithinDays.trim() && (addedWithinDays === null || addedWithinDays < 1)) {
@@ -529,9 +610,19 @@ export function buildVirtualLibraryConfig(
       ? parsedSeedDays
       : DEFAULT_VIRTUAL_LIBRARY_CONFIG.TasteSeedDays
 
-  const maxItems = draft.maxItems.trim() ? parseOptionalInt(draft.maxItems) : null
-  if (draft.maxItems.trim() && (maxItems === null || maxItems < 1 || maxItems > 500)) {
+  const { value: maxItems, invalid } = parseItemLimit(draft.maxItems)
+  if (invalid) {
     return { error: '数量上限须为 1 至 500 的整数' }
+  }
+
+  const parsedExternalIds = parseExternalIdTokens(draft.externalIdsText)
+  if (parsedExternalIds.invalidTokens.length > 0) {
+    return {
+      error: `无效的外部 ID「${parsedExternalIds.invalidTokens[0]}」：请填写 tt1234567、imdb:tt1234567、tmdb:12345、tvdb:12345 或正整数 TMDB ID`,
+    }
+  }
+  if (parsedExternalIds.ids.length > MAX_EXTERNAL_IDS_LEN) {
+    return { error: `指定外部 ID 最多支持 ${MAX_EXTERNAL_IDS_LEN} 项` }
   }
 
   return {
@@ -542,15 +633,16 @@ export function buildVirtualLibraryConfig(
       ExcludeGenres: parseCsvTokens(draft.excludeGenresText),
       Tags: parseCsvTokens(draft.tagsText),
       ExcludeTags: parseCsvTokens(draft.excludeTagsText),
-      MinYear: minYear,
-      MaxYear: maxYear,
-      MinCommunityRating: minRating,
-      MaxCommunityRating: maxRating,
-      MinRuntimeMinutes: minRuntime,
-      MaxRuntimeMinutes: maxRuntime,
+      MinYear: year.low,
+      MaxYear: year.high,
+      MinCommunityRating: rating.low,
+      MaxCommunityRating: rating.high,
+      MinRuntimeMinutes: runtime.low,
+      MaxRuntimeMinutes: runtime.high,
       ProductionLocations: parseCsvTokens(draft.productionLocationsText),
       Studios: parseCsvTokens(draft.studiosText),
       People: parseCsvTokens(draft.peopleText),
+      ExternalIds: parsedExternalIds.ids,
       Resolution: draft.resolution,
       HdrMode: draft.hdrMode,
       AddedWithinDays: addedWithinDays,

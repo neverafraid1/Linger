@@ -164,18 +164,22 @@ impl RemotePortrait {
     }
 
     /// Return false if a newer portrait won and the caller must reload it.
-    async fn publish(&self, state: &ApiState, bytes: &[u8], mime: &str) -> AppResult<bool> {
+    async fn publish(
+        &self,
+        state: &ApiState,
+        image: emby_metadata::images::TaggedImage<'_>,
+        mime: &str,
+    ) -> AppResult<bool> {
         let Some(identity_key) = self.identity_key.as_deref() else {
             return Ok(true);
         };
-        let format = format_from_content_type(mime).unwrap_or_else(|| infer_image_format(bytes));
-        let stored = emby_metadata::images::store_image_blob(
-            &state.config.cache_dir,
-            bytes,
-            Some(mime),
-            Some(format),
-        )
-        .await?;
+        let stored = image
+            .store(
+                &state.config.cache_dir,
+                Some(mime),
+                format_from_content_type(mime),
+            )
+            .await?;
         let path = stored.path.to_string_lossy().into_owned();
         let result = people::set_local_image_if_unchanged(
             &state.db,
@@ -263,15 +267,17 @@ async fn serve_remote_portrait(
         AppError::plain_text_status(502, "Failed to read remote image")
     })?;
     drop(download_permit);
-    let (width, height) = state.validate_image(&bytes).await.map_err(|error| {
+    let bytes = Bytes::from(bytes);
+    let (width, height) = state.validate_image(bytes.clone()).await.map_err(|error| {
         tracing::warn!(%error, "Rejecting invalid or corrupt remote person portrait");
         AppError::plain_text_status(502, "Invalid remote image")
     })?;
 
     // Fresh bytes retain their content identity even when publication fails.
-    let content_tag = emby_metadata::images::image_content_tag(&bytes);
+    let image = emby_metadata::images::TaggedImage::new(&bytes);
+    let content_tag = image.tag().to_owned();
     let mime = format_to_mime(infer_image_format(&bytes));
-    match remote.publish(state, &bytes, mime).await {
+    match remote.publish(state, image, mime).await {
         Ok(true) => {}
         Ok(false) => return Ok(None),
         Err(error) => {
@@ -284,17 +290,18 @@ async fn serve_remote_portrait(
     }
     drop(download_guard);
 
-    let plan = plan_render(dims, mime, q).unwrap_or(RenderPlan::Original);
-    let etag_tag = effective_etag_tag(&content_tag, plan);
-    let cache_control = image_cache_control_for_query(q, &content_tag);
-    if let Some(response) =
-        not_modified_image_response_with_cache_control(request_headers, &etag_tag, cache_control)
-    {
-        return Ok(Some(response));
-    }
-    let Some(key) = canonical_v2_cache_key(&content_tag, plan) else {
+    let PreparedImageVariant {
+        plan,
+        key,
+        etag_tag,
+        cache_control,
+    } = match PreparedImageVariant::prepare(dims, mime, &content_tag, q, request_headers) {
+        Ok(variant) => variant,
+        Err(response) => return Ok(Some(*response)),
+    };
+    let Some(key) = key else {
         return Ok(Some(image_bytes_response(
-            Bytes::from(bytes),
+            bytes,
             mime,
             &etag_tag,
             cache_control,
@@ -308,7 +315,7 @@ async fn serve_remote_portrait(
         plan.output_mime(mime),
         include_body,
         None,
-        move || render_bytes_with_plan(bytes, mime, plan),
+        move || render_bytes_with_plan(Vec::from(bytes), mime, plan),
     )
     .await;
     Ok(Some(match result {

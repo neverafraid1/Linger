@@ -11,6 +11,7 @@ use serde_json::{Map, Value};
 pub const VIRTUAL_LIBRARY_OPTION_KEY: &str = "LinlangVirtualLibrary";
 
 const MAX_STRING_LIST_LEN: usize = 50;
+const MAX_EXTERNAL_IDS_LEN: usize = 250;
 const MAX_PINNED_ITEMS: usize = 100;
 const MIN_YEAR: i32 = 1870;
 const MAX_YEAR: i32 = 2150;
@@ -26,54 +27,12 @@ const MAX_TASTE_SEED_DAYS: i32 = 365;
 const MIN_MAX_ITEMS: i64 = 1;
 const MAX_MAX_ITEMS: i64 = 500;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum VirtualLibraryMode {
-    #[default]
-    Rules,
-    TasteRecommend,
-    ExternalList,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-pub enum VirtualResolutionFilter {
-    #[default]
-    #[serde(rename = "any")]
-    Any,
-    #[serde(rename = "4k")]
-    Uhd4k,
-    #[serde(rename = "hd")]
-    Hd,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum VirtualHdrFilter {
-    #[default]
-    Any,
-    Hdr,
-    DolbyVision,
-    Hdr10,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum VirtualWatchedFilter {
-    #[default]
-    Any,
-    Unplayed,
-    Played,
-    Favorite,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum VirtualRandomPickEvery {
-    #[default]
-    None,
-    Day,
-    Week,
-}
+pub use emby_dto::admin::{
+    VirtualHdrFilterDto as VirtualHdrFilter, VirtualLibraryModeDto as VirtualLibraryMode,
+    VirtualRandomPickEveryDto as VirtualRandomPickEvery,
+    VirtualResolutionFilterDto as VirtualResolutionFilter,
+    VirtualWatchedFilterDto as VirtualWatchedFilter,
+};
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "PascalCase", default)]
@@ -94,6 +53,8 @@ pub struct VirtualLibraryConfig {
     pub studios: Vec<String>,
     #[serde(default)]
     pub people: Vec<String>,
+    #[serde(default)]
+    pub external_ids: Vec<String>,
     pub resolution: VirtualResolutionFilter,
     pub hdr_mode: VirtualHdrFilter,
     pub added_within_days: Option<i32>,
@@ -125,6 +86,7 @@ impl Default for VirtualLibraryConfig {
             production_locations: Vec::new(),
             studios: Vec::new(),
             people: Vec::new(),
+            external_ids: Vec::new(),
             resolution: VirtualResolutionFilter::Any,
             hdr_mode: VirtualHdrFilter::Any,
             added_within_days: None,
@@ -177,6 +139,77 @@ fn normalize_positive_ids(values: Vec<i64>, max_len: Option<usize>) -> Vec<i64> 
         out.push(id);
         if max_len.is_some_and(|cap| out.len() >= cap) {
             break;
+        }
+    }
+    out
+}
+
+/// Normalizes an external provider ID token into canonical `<provider>:<id>` form:
+/// - `"tt0029583"` / `"imdb:tt0029583"` / `"imdb:0029583"` -> `"imdb:tt0029583"`
+/// - `"441705"` / `"tmdb:441705"` -> `"tmdb:441705"`
+/// - `"tvdb:199360"` -> `"tvdb:199360"`
+pub fn normalize_external_id_token(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some((prefix, rest)) = trimmed.split_once(':') {
+        let provider = prefix.trim().to_ascii_lowercase();
+        let val = rest.trim();
+        if val.is_empty() {
+            return None;
+        }
+        match provider.as_str() {
+            "imdb" => {
+                let lower = val.to_ascii_lowercase();
+                let digits = lower.strip_prefix("tt").unwrap_or(&lower);
+                if !digits.is_empty() && digits.chars().all(|c| c.is_ascii_digit()) {
+                    return Some(format!("imdb:tt{digits}"));
+                }
+                None
+            }
+            "tmdb" => {
+                if val.chars().all(|c| c.is_ascii_digit()) && val != "0" {
+                    return Some(format!("tmdb:{val}"));
+                }
+                None
+            }
+            "tvdb" => {
+                if val.chars().all(|c| c.is_ascii_digit()) && val != "0" {
+                    return Some(format!("tvdb:{val}"));
+                }
+                None
+            }
+            _ => None,
+        }
+    } else {
+        let lower = trimmed.to_ascii_lowercase();
+        if let Some(digits) = lower.strip_prefix("tt")
+            && !digits.is_empty()
+            && digits.chars().all(|c| c.is_ascii_digit())
+        {
+            return Some(format!("imdb:tt{digits}"));
+        }
+        if trimmed.chars().all(|c| c.is_ascii_digit()) && trimmed != "0" {
+            return Some(format!("tmdb:{trimmed}"));
+        }
+        None
+    }
+}
+
+fn normalize_external_ids(values: Vec<String>, max_len: usize) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for raw in values {
+        for piece in raw.split([',', ';', '\n', '\r', '\t', ' ']) {
+            if let Some(canonical) = normalize_external_id_token(piece)
+                && seen.insert(canonical.clone())
+            {
+                out.push(canonical);
+                if out.len() >= max_len {
+                    return out;
+                }
+            }
         }
     }
     out
@@ -248,6 +281,7 @@ impl VirtualLibraryConfig {
             normalize_string_list(self.production_locations, MAX_STRING_LIST_LEN);
         self.studios = normalize_string_list(self.studios, MAX_STRING_LIST_LEN);
         self.people = normalize_string_list(self.people, MAX_STRING_LIST_LEN);
+        self.external_ids = normalize_external_ids(self.external_ids, MAX_EXTERNAL_IDS_LEN);
 
         self.source_library_ids = normalize_positive_ids(self.source_library_ids, None);
         self.pinned_item_ids = normalize_positive_ids(self.pinned_item_ids, Some(MAX_PINNED_ITEMS));

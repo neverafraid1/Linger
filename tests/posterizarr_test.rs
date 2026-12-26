@@ -483,18 +483,20 @@ async fn scrape(f: &Fixture, state: &AppState, id: i64) -> Result<ScrapeOutcome>
     });
     let outcome = scrape_item_full(
         &state.db,
-        id,
-        "Example",
-        None,
-        "Movie",
-        &sources,
-        None,
-        None,
-        &[],
         &state.config.cache_dir,
-        Some("en"),
-        None,
-        &opts,
+        emby_metadata::scraper::ScrapeRequest {
+            item_id: id,
+            name: "Example",
+            year: None,
+            item_type: "Movie",
+            sources: &sources,
+            media_path: None,
+            nfo_path: None,
+            image_paths: &[],
+            language: "en",
+            proxy_url: None,
+            options: &opts,
+        },
     )
     .await?;
     dispatcher::emit_for_outcome(state, id, &outcome, false).await;
@@ -595,18 +597,20 @@ async fn posterizarr_fast_hit_or_ordered_fallback_and_dispatch() -> Result<()> {
         assert!(
             scrape_item_full(
                 &state.db,
-                hit,
-                "Title",
-                None,
-                "Movie",
-                &sources,
-                None,
-                None,
-                &[],
                 &state.config.cache_dir,
-                Some("en"),
-                None,
-                &opts,
+                emby_metadata::scraper::ScrapeRequest {
+                    item_id: hit,
+                    name: "Title",
+                    year: None,
+                    item_type: "Movie",
+                    sources: &sources,
+                    media_path: None,
+                    nfo_path: None,
+                    image_paths: &[],
+                    language: "en",
+                    proxy_url: None,
+                    options: &opts,
+                },
             )
             .await
             .is_err()

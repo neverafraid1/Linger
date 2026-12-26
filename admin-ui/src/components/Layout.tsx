@@ -1,5 +1,5 @@
 import { Outlet, NavLink, useLocation, useNavigate } from 'react-router-dom'
-import { useCallback, useEffect, useMemo, useRef, useState, type ComponentType, type FormEvent } from 'react'
+import { Suspense, useCallback, useEffect, useMemo, useRef, useState, type ComponentType, type FormEvent } from 'react'
 import {
   Activity,
   ArrowRightLeft,
@@ -33,11 +33,12 @@ import {
   X,
   Zap,
 } from 'lucide-react'
-import { api, formatVersionBadge, type User } from '../api'
+import { api, formatVersionBadge, userSummary } from '../api'
 import linlangMark from '../assets/linlang-mark.svg'
 import { getCachedView, setCachedView } from '../lib/viewCache'
 import { cn } from '../lib/utils'
-import { AlertBanner } from './ui/primitives'
+import type { CurrentUserContext } from '../lib/useCurrentUser'
+import { AlertBanner, LoadingState } from './ui/primitives'
 import { Button } from './ui/button'
 import {
   DropdownMenu,
@@ -139,21 +140,13 @@ export default function Layout() {
   )
   const [mobileOpen, setMobileOpen] = useState(false)
   const [serverVersion, setServerVersion] = useState(() => getCachedView<string>('layout:version') || '')
-  const [currentUser, setCurrentUser] = useState<User | null>(() => {
-    const cached = api.getCachedUserSummary()
-    if (!cached) return null
-    return {
-      Id: cached.id,
-      Name: cached.name,
-      HasPassword: true,
-      HasConfiguredPassword: true,
-      Policy: { IsAdministrator: cached.isAdmin } as User['Policy'],
-    }
-  })
+  const [currentUser, setCurrentUser] = useState(api.getCachedUserSummary)
+  const [userLoading, setUserLoading] = useState(!currentUser)
+  const userRequest = useRef(0)
   const [userError, setUserError] = useState('')
   const [quickSearch, setQuickSearch] = useState('')
 
-  const isAdmin = currentUser?.Policy?.IsAdministrator === true
+  const isAdmin = currentUser?.isAdmin === true
 
   useEffect(() => {
     document.documentElement.setAttribute('data-theme', theme)
@@ -172,23 +165,33 @@ export default function Layout() {
   }, [])
 
   const loadCurrentUser = useCallback(() => {
+    const seq = ++userRequest.current
     const userId = api.getCurrentUserId()
-    if (!userId) return
     setUserError('')
+    if (!userId) {
+      setCurrentUser(null)
+      setUserLoading(false)
+      return
+    }
     void api.getUser(userId)
       .then(user => {
-        setCurrentUser(user)
-        setUserError('')
+        if (seq === userRequest.current) setCurrentUser(userSummary(user))
       })
       .catch(error => {
-        setUserError(error instanceof Error ? error.message : '无法加载当前用户')
+        if (seq === userRequest.current) setUserError(error instanceof Error ? error.message : '无法加载当前用户')
+      })
+      .finally(() => {
+        if (seq === userRequest.current) setUserLoading(false)
       })
   }, [])
 
   useEffect(() => {
     loadCurrentUser()
     window.addEventListener('linlang:user-updated', loadCurrentUser)
-    return () => window.removeEventListener('linlang:user-updated', loadCurrentUser)
+    return () => {
+      userRequest.current++
+      window.removeEventListener('linlang:user-updated', loadCurrentUser)
+    }
   }, [loadCurrentUser])
 
   useEffect(() => {
@@ -238,7 +241,7 @@ export default function Layout() {
     navigate('/login')
   }
 
-  const userName = currentUser?.Name || '用户'
+  const userName = currentUser?.name || '用户'
   const versionBadge = formatVersionBadge(serverVersion)
 
   return (
@@ -426,7 +429,11 @@ export default function Layout() {
               </AlertBanner>
             )}
             <div key={location.pathname} className="page-enter">
-              <Outlet />
+              <Suspense fallback={<LoadingState />}>
+                <Outlet context={{
+                  user: currentUser, isAdmin, loading: userLoading, refresh: loadCurrentUser,
+                } satisfies CurrentUserContext} />
+              </Suspense>
             </div>
           </div>
         </main>

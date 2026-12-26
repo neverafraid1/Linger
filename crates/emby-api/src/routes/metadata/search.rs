@@ -128,7 +128,7 @@ pub(super) async fn search_remote(
     let media_type = media_type_from_item_type(item_type);
     let lib_opts = search_library_options(&state, &body, search_info, item_type).await?;
     let provider_cfg = metadata_provider_config(&state, &lib_opts).await;
-    let scrape_opts = scrape_options_from_library_options(&lib_opts, item_type);
+    let scrape_opts = ScrapeOptions::from_library_options(&lib_opts, item_type);
 
     let query = emby_metadata::provider::MetadataSearchQuery {
         name,
@@ -312,40 +312,6 @@ pub(super) async fn search_library_options(
     }))
 }
 
-pub(super) fn fetcher_matches(configured_name: &str, provider_name: &str) -> bool {
-    provider_name.eq_ignore_ascii_case(configured_name)
-        || provider_name == "TheMovieDb" && configured_name.eq_ignore_ascii_case("TheMovieDb")
-        || provider_name == "TheTvDb"
-            && matches!(
-                configured_name.to_ascii_lowercase().as_str(),
-                "thetvdb" | "the tvdb"
-            )
-        || provider_name == "FanArt"
-            && matches!(
-                configured_name.to_ascii_lowercase().as_str(),
-                "fanart" | "fanart.tv" | "fanarttv"
-            )
-        || provider_name == "Bangumi"
-            && matches!(
-                configured_name.to_ascii_lowercase().as_str(),
-                "bangumi" | "bgm" | "bgm.tv"
-            )
-}
-
-pub(super) fn configured_source_priority(
-    provider_name: &str,
-    fetcher_order: &[String],
-    fallback_priority: u32,
-) -> u32 {
-    fetcher_order
-        .iter()
-        .position(|fetcher| fetcher_matches(fetcher, provider_name))
-        .and_then(|index| u32::try_from(index).ok())
-        // Local NFO and user edits reserve priorities 0 and 1.
-        .map(|index| index.saturating_add(2))
-        .unwrap_or(fallback_priority)
-}
-
 pub(super) type ManualProviderIds = std::collections::BTreeMap<&'static str, String>;
 
 fn normalize_manual_id(provider: &str, id: &str) -> AppResult<String> {
@@ -490,6 +456,14 @@ pub(super) async fn apply_search_result(
         None => {}
     }
 
+    // Acquire the refresh semaphore permit strictly before `VERSION_LOCKS` to
+    // match recursive Series refresh lock ordering, then hold the per-version
+    // scrape lock across DB re-identification + remote scrape so an in-flight
+    // background auto-scrape cannot overwrite manual user Identify.
+    let refresh_permit = state.acquire_metadata_refresh_permit().await?;
+    let requested_item_id = item_id;
+    let mut version_guard = emby_app::metadata_scrape::lock_version_scrape(requested_item_id).await;
+
     let row = emby_db::repo::items::get_by_id(&state.db, item_id)
         .await?
         .ok_or_else(emby_object_ref_error)?;
@@ -515,6 +489,12 @@ pub(super) async fn apply_search_result(
     else {
         return Ok(StatusCode::NO_CONTENT);
     };
+    if item_id != requested_item_id {
+        // Synthetic Series/Season collapsed into an existing canonical version;
+        // release the merged source version lock before locking the survivor.
+        drop(version_guard);
+        version_guard = emby_app::metadata_scrape::lock_version_scrape(item_id).await;
+    }
     // Applying a search result can merge/split entities or update provider IDs
     // before the background scrape fills the remaining metadata.
     let _ = emby_db::repo::items::refresh_library_item_counts(&state.db, row.library_id).await;
@@ -544,7 +524,7 @@ pub(super) async fn apply_search_result(
         .or(row.production_year);
     let (lib_opts, mut provider_cfg) = refresh_library_config(&state, row.library_id).await?;
     provider_cfg.providers = provider_cfg.providers.without_response_cache();
-    let mut scrape_opts = scrape_options_from_library_options(&lib_opts, &item_type);
+    let mut scrape_opts = ScrapeOptions::from_library_options(&lib_opts, &item_type);
     scrape_opts.read_local_metadata = false;
     scrape_opts
         .library_name
@@ -557,15 +537,9 @@ pub(super) async fn apply_search_result(
 
     tokio::spawn(async move {
         let _refresh_claim = refresh_claim;
-        let _refresh_permit = match cache_state.acquire_metadata_refresh_permit().await {
-            Ok(permit) => permit,
-            Err(error) => {
-                tracing::warn!(%item_id, %error, "Apply search result queue unavailable");
-                return;
-            }
-        };
-        let sources = provider_cfg.sources(&scrape_opts);
-        let result = ScrapeRequest {
+        let _refresh_permit = refresh_permit;
+        let sources = provider_cfg.providers.manual_sources();
+        let request = ScrapeRequest {
             item_id,
             name: &selected_name,
             year: selected_year,
@@ -577,15 +551,15 @@ pub(super) async fn apply_search_result(
             language: &provider_cfg.language,
             proxy_url: provider_cfg.proxy_url.as_deref(),
             options: &scrape_opts,
-        }
-        .manual(&cache_state)
-        .await;
+        };
+        let result =
+            emby_app::metadata_scrape::manual(request, &cache_state, Some(version_guard)).await;
         match result {
             Err(e) => {
                 tracing::warn!("Apply search result failed: {e}");
                 broadcast_refresh_failure(&cache_state, item_id, &e);
             }
-            Ok(()) => {
+            Ok(_) => {
                 // When re-identifying a Series, propagate the new identity down
                 // to its Seasons and Episodes so their titles, overviews, and
                 // artwork match the newly identified show.
@@ -603,7 +577,7 @@ pub(super) async fn apply_search_result(
                         continue;
                     }
                     let mut child_opts =
-                        scrape_options_from_library_options(&lib_opts, &child.r#type);
+                        ScrapeOptions::from_library_options(&lib_opts, &child.r#type);
                     child_opts
                         .library_name
                         .clone_from(&provider_cfg.library_name);
@@ -613,7 +587,7 @@ pub(super) async fn apply_search_result(
                     if selected_is_bangumi {
                         include_bangumi_in_scrape_options(&mut child_opts, &child.r#type);
                     }
-                    let child_sources = provider_cfg.sources(&child_opts);
+                    let child_sources = provider_cfg.providers.manual_sources();
                     let request = ScrapeRequest {
                         item_id: child.id,
                         name: &child.name,
@@ -627,8 +601,8 @@ pub(super) async fn apply_search_result(
                         proxy_url: provider_cfg.proxy_url.as_deref(),
                         options: &child_opts,
                     };
-                    match request.manual(&cache_state).await {
-                        Ok(()) => {
+                    match emby_app::metadata_scrape::manual(request, &cache_state, None).await {
+                        Ok(_) => {
                             updated_ids.push(child.id.to_string());
                             if matches!(child.r#type.as_str(), "Movie" | "Episode") {
                                 scrobble_ids.push(child.id);

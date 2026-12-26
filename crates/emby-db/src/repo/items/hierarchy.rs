@@ -305,7 +305,16 @@ pub async fn get_next_up_for_series(
     rating_limit: Option<i32>,
     start_index: i64,
     limit: i64,
+    include_total_count: bool,
 ) -> AppResult<(Vec<MediaItemRow>, i32)> {
+    if !include_total_count && limit <= 0 {
+        return Ok((Vec::new(), 0));
+    }
+    let count_sql = if include_total_count {
+        "COUNT(*) OVER ()"
+    } else {
+        "0::bigint"
+    };
     let (normalized_tags, candidate_policy_filter) =
         crate::repo::positional_policy_filter("media_items", 4, policy_tags, policy_inclusive);
     let watched_tag_filter = crate::repo::tag_policy_filter_sql(
@@ -362,7 +371,7 @@ pub async fn get_next_up_for_series(
     let rows_sql = format!(
         r#"
         {series_cte}
-        SELECT COUNT(*) OVER () AS __total_count, {SELECT_COLS}
+        SELECT {count_sql} AS __total_count, {SELECT_COLS}
         {series_from_where}
         ORDER BY COALESCE(media_items.parent_index_number, 0) ASC,
                  COALESCE(media_items.index_number, 0) ASC,
@@ -384,7 +393,9 @@ pub async fn get_next_up_for_series(
         .bind(safe_start)
         .fetch_all(pool)
         .await?;
-    let total = if let Some(first) = counted_rows.first() {
+    let total = if !include_total_count {
+        0
+    } else if let Some(first) = counted_rows.first() {
         first.__total_count
     } else if safe_start == 0 && safe_limit > 0 {
         0
@@ -427,6 +438,7 @@ pub async fn get_next_up_global(
         rating_limit,
         start_index,
         limit,
+        true,
     )
     .await
 }
@@ -444,7 +456,16 @@ pub async fn get_next_up_global_scoped(
     rating_limit: Option<i32>,
     start_index: i64,
     limit: i64,
+    include_total_count: bool,
 ) -> AppResult<(Vec<MediaItemRow>, i32)> {
+    if !include_total_count && limit <= 0 {
+        return Ok((Vec::new(), 0));
+    }
+    let count_sql = if include_total_count {
+        "COUNT(*) OVER ()"
+    } else {
+        "0::bigint"
+    };
     if visible_library_ids.is_empty() || allowed_series_ids.is_some_and(|ids| ids.is_empty()) {
         return Ok((Vec::new(), 0));
     }
@@ -547,7 +568,7 @@ pub async fn get_next_up_global_scoped(
             SELECT
                 candidates.item_id,
                 candidates.last_played_date,
-                COUNT(*) OVER () AS __total_count
+                {count_sql} AS __total_count
             FROM candidates
             ORDER BY candidates.last_played_date DESC,
                      candidates.sort_name ASC,
@@ -574,7 +595,9 @@ pub async fn get_next_up_global_scoped(
         .bind(safe_start)
         .fetch_all(pool)
         .await?;
-    let total = if let Some(first) = counted_rows.first() {
+    let total = if !include_total_count {
+        0
+    } else if let Some(first) = counted_rows.first() {
         first.__total_count
     } else if safe_start == 0 && safe_limit > 0 {
         0

@@ -426,6 +426,18 @@ pub(crate) fn score_search_result(
     }
 }
 
+pub(crate) fn sort_search_results(
+    query: &MetadataSearchQuery,
+    results: &mut Vec<MetadataSearchResult>,
+) {
+    let mut scored: Vec<_> = results
+        .drain(..)
+        .map(|hit| (score_search_result(query, &hit), hit))
+        .collect();
+    scored.sort_by(|(a, left), (b, right)| b.cmp(a).then_with(|| left.name.cmp(&right.name)));
+    results.extend(scored.into_iter().map(|(_, hit)| hit));
+}
+
 /// The type of media being scraped.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MediaType {

@@ -47,6 +47,8 @@ pub struct BaseItemDto {
     pub average_frame_rate: Option<f32>,
     pub real_frame_rate: Option<f32>,
     pub can_delete: Option<bool>,
+    /// Opt-in BoxSet field for clients that manage collection adoption.
+    pub linlang_is_private_collection: Option<bool>,
     pub can_download: Option<bool>,
     pub has_subtitles: Option<bool>,
     pub supports_sync: Option<bool>,

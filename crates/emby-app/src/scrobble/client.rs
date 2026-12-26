@@ -1,20 +1,22 @@
 //! Shared Trakt API v2 / DuckLog HTTP client, Device Code OAuth manager,
 //! single-flight token refresh, and atomic per-account rate limiter.
 
+pub use super::oauth::PendingDeviceFlow;
+pub use super::rate_limit::KeyedRateLimiter;
+use super::response::*;
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
-use dashmap::{DashMap, mapref::entry::Entry};
+use dashmap::DashMap;
 use emby_core::{concurrency::KeyedAsyncLocks, error::AppError, state::AppState};
 use emby_db::models::UserScrobbleAccountRow;
 use emby_db::repo::scrobble::BindingWriteError;
 pub use emby_dto::admin::ScrobbleDeviceCodeStart as DeviceCodeStartDto;
+pub use emby_dto::admin::ScrobbleDevicePollResult as DevicePollResultDto;
 use reqwest::{Method, StatusCode};
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use serde_json::{Value, json};
-use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokio::sync::{Mutex as AsyncMutex, Semaphore, watch};
-use tracing::{debug, warn};
+use tokio::sync::{Semaphore, watch};
 use uuid::Uuid;
 
 use crate::scrobble::provider::{
@@ -29,8 +31,7 @@ const DEFAULT_RETRY_AFTER: Duration = Duration::from_secs(5);
 const TOKEN_PREEMPTIVE_REFRESH_MARGIN_SECS: i64 = 300;
 const DUCKLOG_REFRESH_REPLAY_DELAY: Duration = Duration::from_secs(1);
 const TRANSIENT_RETRY_DELAYS: [Duration; 2] = [Duration::from_millis(600), Duration::from_secs(2)];
-const DEVICE_CODE_REUSE_WINDOW: Duration = Duration::from_secs(5);
-const MAX_SYNC_PAGES: u32 = 500;
+pub(super) const MAX_SYNC_PAGES: u32 = 500;
 pub const SYNC_PAGE_LIMIT: u32 = 100;
 
 #[derive(Debug)]
@@ -102,14 +103,14 @@ impl From<BindingWriteError> for ScrobbleClientError {
 }
 
 impl ScrobbleClientError {
-    fn http_failure(status: StatusCode, body: &str) -> Self {
+    pub(super) fn http_failure(status: StatusCode, body: &str) -> Self {
         Self::Upstream {
             status: Some(status.as_u16()),
             message: sanitize_error_snippet(body),
         }
     }
 
-    fn transport(err: reqwest::Error) -> Self {
+    pub(super) fn transport(err: reqwest::Error) -> Self {
         Self::Upstream {
             status: None,
             message: err.without_url().to_string(),
@@ -168,190 +169,6 @@ impl ScrobbleClientError {
     }
 }
 
-#[derive(Debug, Clone)]
-struct RateLimitSlot {
-    next_write_at: Instant,
-    cooldown_until: Instant,
-}
-
-impl Default for RateLimitSlot {
-    fn default() -> Self {
-        let now = Instant::now();
-        Self {
-            next_write_at: now,
-            cooldown_until: now,
-        }
-    }
-}
-
-/// Per-account atomic rate limiter shared across real-time scrobbling, manual
-/// sync, scheduled tasks, and retries.
-///
-/// Guarantees:
-/// - Concurrent writes atomically reserve non-overlapping slots (`min_spacing`).
-/// - Server `Retry-After` deadlines are NEVER truncated; if a wait exceeds the
-///   caller's `max_wait` budget, the full deadline remains intact and the
-///   caller fails fast instead of hitting upstream early.
-pub struct KeyedRateLimiter {
-    slots: DashMap<String, Arc<AsyncMutex<RateLimitSlot>>>,
-    write_spacing: Duration,
-    device_code_gate: AsyncMutex<Instant>,
-    device_code_spacing: Duration,
-}
-
-impl KeyedRateLimiter {
-    pub fn new(write_spacing: Duration, device_code_spacing: Duration) -> Self {
-        Self {
-            slots: DashMap::new(),
-            write_spacing,
-            device_code_gate: AsyncMutex::new(Instant::now()),
-            device_code_spacing,
-        }
-    }
-
-    fn slot(&self, key: &str) -> Arc<AsyncMutex<RateLimitSlot>> {
-        Arc::clone(
-            &*self
-                .slots
-                .entry(key.to_string())
-                .or_insert_with(|| Arc::new(AsyncMutex::new(RateLimitSlot::default()))),
-        )
-    }
-
-    /// Computes the rate-limit bucket key for an account. Trakt enforces rate
-    /// limits per authenticated remote user, while DuckLog enforces per token.
-    pub fn rate_key(
-        provider: ScrobbleProvider,
-        user_id: Uuid,
-        remote_username: Option<&str>,
-    ) -> String {
-        match provider {
-            ScrobbleProvider::Trakt => {
-                match remote_username.map(str::trim).filter(|s| !s.is_empty()) {
-                    Some(name) => format!("trakt:user:{}", name.to_ascii_lowercase()),
-                    None => format!("trakt:local:{user_id}"),
-                }
-            }
-            ScrobbleProvider::DuckLog => format!("ducklog:local:{user_id}"),
-        }
-    }
-
-    /// Atomically attempts to reserve a write slot right NOW (called ONLY while
-    /// holding an HTTP concurrency permit so semaphore queueing can never burst
-    /// multiple writes for the same account simultaneously).
-    ///
-    /// Returns:
-    /// - `Ok(None)`: write slot reserved immediately; caller may send now.
-    /// - `Ok(Some(wait))`: caller MUST drop its HTTP permit, sleep `wait`, and retry.
-    /// - `Err(RateLimited)`: required wait exceeds `deadline_budget`; full
-    ///   cooldown remains intact on the limiter.
-    pub async fn try_reserve_write_now(
-        &self,
-        key: &str,
-        deadline_budget: Instant,
-    ) -> Result<Option<Duration>, ScrobbleClientError> {
-        let slot_mutex = self.slot(key);
-        let mut slot = slot_mutex.lock().await;
-        let now = Instant::now();
-        let earliest = slot.next_write_at.max(slot.cooldown_until);
-        if earliest > deadline_budget {
-            return Err(ScrobbleClientError::RateLimited {
-                retry_after: earliest.saturating_duration_since(now),
-            });
-        }
-        if earliest > now {
-            return Ok(Some(earliest.saturating_duration_since(now)));
-        }
-        slot.next_write_at = now + self.write_spacing;
-        Ok(None)
-    }
-
-    /// Checks whether a read (`GET`) may proceed immediately under the current
-    /// `429 Retry-After` cooldown.
-    pub async fn check_read_cooldown_now(
-        &self,
-        key: &str,
-        deadline_budget: Instant,
-    ) -> Result<Option<Duration>, ScrobbleClientError> {
-        let slot_mutex = self.slot(key);
-        let slot = slot_mutex.lock().await;
-        let now = Instant::now();
-        if slot.cooldown_until > deadline_budget {
-            return Err(ScrobbleClientError::RateLimited {
-                retry_after: slot.cooldown_until.saturating_duration_since(now),
-            });
-        }
-        if slot.cooldown_until > now {
-            return Ok(Some(slot.cooldown_until.saturating_duration_since(now)));
-        }
-        Ok(None)
-    }
-
-    /// Waits for any active `429 Retry-After` cooldown before issuing a `GET`.
-    pub async fn acquire_read(
-        &self,
-        key: &str,
-        max_wait: Duration,
-        mut cancel_rx: Option<&mut watch::Receiver<bool>>,
-    ) -> Result<(), ScrobbleClientError> {
-        let deadline_budget = Instant::now() + max_wait;
-        loop {
-            if is_cancelled(cancel_rx.as_deref()) {
-                return Err(ScrobbleClientError::Cancelled);
-            }
-            match self.check_read_cooldown_now(key, deadline_budget).await? {
-                None => return Ok(()),
-                Some(wait) => sleep_cancellable(wait, cancel_rx.as_deref_mut()).await?,
-            }
-        }
-    }
-
-    /// Records an upstream `429 Retry-After` cooldown without clamping or
-    /// truncating the duration requested by the server.
-    pub async fn record_retry_after(&self, key: &str, retry_after: Duration) {
-        let retry_after = retry_after.max(Duration::from_secs(1));
-        let slot_mutex = self.slot(key);
-        let mut slot = slot_mutex.lock().await;
-        let until = Instant::now() + retry_after;
-        if until > slot.cooldown_until {
-            slot.cooldown_until = until;
-        }
-        if until > slot.next_write_at {
-            slot.next_write_at = until;
-        }
-    }
-
-    /// Shared IP-level pacing for `/oauth/device/code` (DuckLog allows 20 burst,
-    /// 1 refill per 5 seconds per IP).
-    pub async fn acquire_device_code_slot(&self) {
-        let target = {
-            let mut next = self.device_code_gate.lock().await;
-            let now = Instant::now();
-            let target = (*next).max(now);
-            *next = target + self.device_code_spacing;
-            target
-        };
-        let now = Instant::now();
-        if target > now {
-            tokio::time::sleep(target.saturating_duration_since(now)).await;
-        }
-    }
-
-    pub async fn record_device_code_retry_after(&self, retry_after: Duration) {
-        let retry_after = retry_after.max(Duration::from_secs(1));
-        let mut next = self.device_code_gate.lock().await;
-        let until = Instant::now() + retry_after;
-        if until > *next {
-            *next = until;
-        }
-    }
-
-    pub fn remove_user_slots(&self, user_id: Uuid) {
-        let needle = user_id.to_string();
-        self.slots.retain(|k, _| !k.contains(&needle));
-    }
-}
-
 pub fn is_cancelled(cancel_rx: Option<&watch::Receiver<bool>>) -> bool {
     cancel_rx.is_some_and(|rx| *rx.borrow())
 }
@@ -386,58 +203,21 @@ pub async fn sleep_cancellable(
     }
 }
 
-#[derive(Debug, Clone)]
-pub struct PendingDeviceFlow {
-    pub device_code: String,
-    pub user_code: String,
-    pub verification_url: String,
-    pub activate_url: String,
-    pub created_at: Instant,
-    pub expires_at: Instant,
-    pub interval_secs: u64,
-    pub next_poll_at: Instant,
-}
-
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "PascalCase")]
-pub struct DevicePollResultDto {
-    pub status: String,
-    pub interval: u64,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub remote_username: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub error: Option<String>,
+#[derive(Debug, Deserialize)]
+pub(super) struct UpstreamTokenResponse {
+    pub(super) access_token: String,
+    pub(super) refresh_token: String,
+    pub(super) expires_in: i64,
+    #[serde(default)]
+    pub(super) created_at: Option<i64>,
 }
 
 #[derive(Debug, Deserialize)]
-struct UpstreamDeviceCodeResponse {
-    device_code: String,
-    user_code: String,
-    verification_url: String,
-    expires_in: u64,
-    #[serde(default = "default_poll_interval")]
-    interval: u64,
-}
-
-fn default_poll_interval() -> u64 {
-    5
-}
-
-#[derive(Debug, Deserialize)]
-struct UpstreamTokenResponse {
-    access_token: String,
-    refresh_token: String,
-    expires_in: i64,
+pub(super) struct UpstreamOAuthError {
     #[serde(default)]
-    created_at: Option<i64>,
-}
-
-#[derive(Debug, Deserialize)]
-struct UpstreamOAuthError {
+    pub(super) error: String,
     #[serde(default)]
-    error: String,
-    #[serde(default)]
-    error_description: Option<String>,
+    pub(super) error_description: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -549,6 +329,61 @@ pub(crate) struct ScrobbleRequestContext<'a> {
     pub(super) rate_wait_budget: Duration,
 }
 
+enum AccountBindingSource<'a> {
+    Db(ScrobbleRequestContext<'a>),
+    #[cfg(test)]
+    Mock {
+        user_id: Uuid,
+        provider: ScrobbleProvider,
+        rate_wait_budget: Duration,
+        load: &'a (dyn Fn() -> Result<UserScrobbleAccountRow, ScrobbleClientError> + Send + Sync),
+    },
+}
+
+impl<'a> AccountBindingSource<'a> {
+    fn user_id(&self) -> Uuid {
+        match self {
+            Self::Db(ctx) => ctx.user_id,
+            #[cfg(test)]
+            Self::Mock { user_id, .. } => *user_id,
+        }
+    }
+
+    fn provider(&self) -> ScrobbleProvider {
+        match self {
+            Self::Db(ctx) => ctx.provider,
+            #[cfg(test)]
+            Self::Mock { provider, .. } => *provider,
+        }
+    }
+
+    fn rate_wait_budget(&self) -> Duration {
+        match self {
+            Self::Db(ctx) => ctx.rate_wait_budget,
+            #[cfg(test)]
+            Self::Mock {
+                rate_wait_budget, ..
+            } => *rate_wait_budget,
+        }
+    }
+
+    async fn load_bound_account(&self) -> Result<UserScrobbleAccountRow, ScrobbleClientError> {
+        match self {
+            Self::Db(ctx) => ctx.load_bound_account().await,
+            #[cfg(test)]
+            Self::Mock { load, .. } => (load)(),
+        }
+    }
+
+    fn db_context(&self) -> Option<ScrobbleRequestContext<'a>> {
+        match self {
+            Self::Db(ctx) => Some(*ctx),
+            #[cfg(test)]
+            Self::Mock { .. } => None,
+        }
+    }
+}
+
 impl ScrobbleRequestContext<'_> {
     async fn load_bound_account(self) -> Result<UserScrobbleAccountRow, ScrobbleClientError> {
         let account = load_enabled_account(self.state, self.user_id, self.provider).await?;
@@ -560,12 +395,12 @@ impl ScrobbleRequestContext<'_> {
 }
 
 pub struct ScrobbleClient {
-    overrides: ScrobbleRuntimeOverrides,
+    pub(super) overrides: ScrobbleRuntimeOverrides,
     http_client: crate::http_client::ProxyHttpClientCache,
-    http_semaphore: Arc<Semaphore>,
+    pub(super) http_semaphore: Arc<Semaphore>,
     pub rate_limiter: KeyedRateLimiter,
     pub account_locks: KeyedAsyncLocks<(Uuid, ScrobbleProvider)>,
-    pending_flows: DashMap<(Uuid, ScrobbleProvider), PendingDeviceFlow>,
+    pub(super) pending_flows: DashMap<(Uuid, ScrobbleProvider), PendingDeviceFlow>,
 }
 
 impl ScrobbleClient {
@@ -600,7 +435,10 @@ impl ScrobbleClient {
         self.overrides.client_id(provider).is_some()
     }
 
-    fn require_client_id(&self, provider: ScrobbleProvider) -> Result<&str, ScrobbleClientError> {
+    pub(super) fn require_client_id(
+        &self,
+        provider: ScrobbleProvider,
+    ) -> Result<&str, ScrobbleClientError> {
         self.overrides
             .client_id(provider)
             .ok_or(ScrobbleClientError::NotConfigured(provider))
@@ -617,7 +455,10 @@ impl ScrobbleClient {
         self.rate_limiter.remove_user_slots(user_id);
     }
 
-    async fn http_client(&self, state: &AppState) -> Result<reqwest::Client, ScrobbleClientError> {
+    pub(super) async fn http_client(
+        &self,
+        state: &AppState,
+    ) -> Result<reqwest::Client, ScrobbleClientError> {
         let user_agent = format!("Linlang/{}", emby_core::linlang_version());
         self.http_client
             .get_or_build(state, |builder| {
@@ -637,363 +478,6 @@ impl ScrobbleClient {
                     message,
                 }
             })
-    }
-
-    // ── Device Code OAuth Flow ───────────────────────────────────
-
-    pub async fn start_device_flow(
-        &self,
-        state: &AppState,
-        user_id: Uuid,
-        provider: ScrobbleProvider,
-    ) -> Result<DeviceCodeStartDto, ScrobbleClientError> {
-        let now = Instant::now();
-        if let Some(existing) = self.pending_flows.get(&(user_id, provider))
-            && existing.expires_at > now
-            && now.saturating_duration_since(existing.created_at) < DEVICE_CODE_REUSE_WINDOW
-        {
-            return Ok(DeviceCodeStartDto {
-                user_code: existing.user_code.clone(),
-                verification_url: existing.verification_url.clone(),
-                activate_url: existing.activate_url.clone(),
-                expires_in: existing.expires_at.saturating_duration_since(now).as_secs(),
-                interval: existing.interval_secs,
-            });
-        }
-
-        let client_id = self.require_client_id(provider)?;
-        self.rate_limiter.acquire_device_code_slot().await;
-        let client = self.http_client(state).await?;
-        let url = format!("{}/oauth/device/code", self.auth_base_url(provider));
-        let resp = {
-            let _permit = self
-                .http_semaphore
-                .acquire()
-                .await
-                .map_err(|_| ScrobbleClientError::Cancelled)?;
-            client
-                .post(&url)
-                .header("Content-Type", "application/json")
-                .json(&json!({ "client_id": client_id }))
-                .send()
-                .await
-                .map_err(ScrobbleClientError::transport)?
-        };
-
-        let status = resp.status();
-        if status == StatusCode::TOO_MANY_REQUESTS {
-            let retry_after = parse_retry_after(resp.headers());
-            self.rate_limiter
-                .record_device_code_retry_after(retry_after)
-                .await;
-            return Err(ScrobbleClientError::RateLimited { retry_after });
-        }
-        if !status.is_success() {
-            let body = resp.text().await.unwrap_or_default();
-            return Err(ScrobbleClientError::http_failure(status, &body));
-        }
-
-        let parsed: UpstreamDeviceCodeResponse =
-            resp.json()
-                .await
-                .map_err(|err| ScrobbleClientError::Upstream {
-                    status: Some(status.as_u16()),
-                    message: format!("Invalid device code response: {err}"),
-                })?;
-        let interval_secs = parsed.interval.max(1);
-        let activate_url = provider.activate_url(&parsed.verification_url, &parsed.user_code);
-        let created_at = Instant::now();
-        let expires_at = created_at + Duration::from_secs(parsed.expires_in.max(60));
-        let flow = PendingDeviceFlow {
-            device_code: parsed.device_code,
-            user_code: parsed.user_code.clone(),
-            verification_url: parsed.verification_url.clone(),
-            activate_url: activate_url.clone(),
-            created_at,
-            expires_at,
-            interval_secs,
-            next_poll_at: created_at + Duration::from_secs(interval_secs),
-        };
-        // Serialize replacement with the success path's check and token write.
-        let lock = self.account_locks.lock_for((user_id, provider));
-        let _guard = lock.lock().await;
-        self.pending_flows.insert((user_id, provider), flow);
-
-        Ok(DeviceCodeStartDto {
-            user_code: parsed.user_code,
-            verification_url: parsed.verification_url,
-            activate_url,
-            expires_in: parsed.expires_in,
-            interval: interval_secs,
-        })
-    }
-
-    pub async fn poll_device_flow(
-        &self,
-        state: &AppState,
-        user_id: Uuid,
-        provider: ScrobbleProvider,
-    ) -> Result<DevicePollResultDto, ScrobbleClientError> {
-        let now = Instant::now();
-        // Atomically check expiry & claim the next poll window under the shard
-        // write lock so concurrent polls cannot hit upstream in parallel.
-        let flow = {
-            let Entry::Occupied(mut slot) = self.pending_flows.entry((user_id, provider)) else {
-                return Ok(DevicePollResultDto {
-                    status: "not_found".into(),
-                    interval: 5,
-                    remote_username: None,
-                    error: Some("设备码会话不存在，请重新发起授权".into()),
-                });
-            };
-            if now >= slot.get().expires_at {
-                let interval = slot.remove().interval_secs;
-                return Ok(DevicePollResultDto {
-                    status: "expired".into(),
-                    interval,
-                    remote_username: None,
-                    error: Some("设备码已过期，请重新获取".into()),
-                });
-            }
-            let entry = slot.get_mut();
-            if now < entry.next_poll_at {
-                return Ok(DevicePollResultDto {
-                    status: "pending".into(),
-                    interval: entry.interval_secs,
-                    remote_username: None,
-                    error: None,
-                });
-            }
-            entry.next_poll_at = now + Duration::from_secs(entry.interval_secs);
-            entry.clone()
-        };
-
-        let client_id = self.require_client_id(provider)?;
-        let client = self.http_client(state).await?;
-        let url = format!("{}/oauth/device/token", self.auth_base_url(provider));
-        let resp = {
-            let _permit = self
-                .http_semaphore
-                .acquire()
-                .await
-                .map_err(|_| ScrobbleClientError::Cancelled)?;
-            client
-                .post(&url)
-                .header("Content-Type", "application/json")
-                .json(&json!({
-                    "code": flow.device_code,
-                    "client_id": client_id,
-                }))
-                .send()
-                .await
-                .map_err(ScrobbleClientError::transport)?
-        };
-
-        let status = resp.status();
-        let headers = resp.headers().clone();
-        let body_text = resp.text().await.unwrap_or_default();
-
-        if status != StatusCode::OK {
-            return self.apply_device_poll_error(
-                (user_id, provider),
-                &flow,
-                status,
-                &headers,
-                &body_text,
-            );
-        }
-
-        let token: UpstreamTokenResponse =
-            serde_json::from_str(&body_text).map_err(|err| ScrobbleClientError::Upstream {
-                status: Some(status.as_u16()),
-                message: format!("Invalid token payload: {err}"),
-            })?;
-        let expires_at = compute_token_expiry(token.created_at, token.expires_in);
-        let remote_username = self
-            .fetch_username_with_token(state, provider, &token.access_token)
-            .await
-            .ok()
-            .flatten();
-
-        // Acquire the per-account mutex and re-verify that the same
-        // `device_code` is still active so a concurrent Disconnect or
-        // newer DeviceCode session cannot be overwritten by a stale poll.
-        let lock = self.account_locks.lock_for((user_id, provider));
-        let _guard = lock.lock().await;
-        let still_matching = self
-            .pending_flows
-            .get(&(user_id, provider))
-            .is_some_and(|cur| cur.device_code == flow.device_code);
-        if !still_matching {
-            return Ok(DevicePollResultDto {
-                status: "not_found".into(),
-                interval: flow.interval_secs,
-                remote_username: None,
-                error: Some("设备码会话已取消或被新会话替代".into()),
-            });
-        }
-        emby_db::repo::scrobble::upsert_tokens(
-            &state.db,
-            user_id,
-            provider.as_str(),
-            remote_username.as_deref(),
-            &token.access_token,
-            &token.refresh_token,
-            expires_at,
-        )
-        .await?;
-        self.pending_flows
-            .remove_if(&(user_id, provider), |_, cur| {
-                cur.device_code == flow.device_code
-            });
-
-        Ok(DevicePollResultDto {
-            status: "authorized".into(),
-            interval: flow.interval_secs,
-            remote_username,
-            error: None,
-        })
-    }
-
-    /// Match and modify the same entry under one shard lock. The HTTP
-    /// response may belong to a device code that has already been replaced.
-    fn apply_device_poll_error(
-        &self,
-        key: (Uuid, ScrobbleProvider),
-        flow: &PendingDeviceFlow,
-        status: StatusCode,
-        headers: &reqwest::header::HeaderMap,
-        body: &str,
-    ) -> Result<DevicePollResultDto, ScrobbleClientError> {
-        let mut slot = match self.pending_flows.entry(key) {
-            Entry::Occupied(slot) if slot.get().device_code == flow.device_code => slot,
-            _ => {
-                return Ok(DevicePollResultDto {
-                    status: "not_found".into(),
-                    interval: flow.interval_secs,
-                    remote_username: None,
-                    error: Some("设备码会话已取消或被新会话替代".into()),
-                });
-            }
-        };
-        let (result, error) = match status {
-            StatusCode::BAD_REQUEST => {
-                let code = serde_json::from_str::<UpstreamOAuthError>(body)
-                    .map(|e| e.error)
-                    .unwrap_or_default();
-                match code.as_str() {
-                    "" | "authorization_pending" => ("pending", None),
-                    "expired_token" => ("expired", Some("设备码已过期，请重新获取".into())),
-                    _ => ("error", Some(format!("授权失败: {code}"))),
-                }
-            }
-            StatusCode::TOO_MANY_REQUESTS => {
-                let interval = slot.get().interval_secs.saturating_add(5);
-                slot.get_mut().interval_secs = interval.max(parse_retry_after(headers).as_secs());
-                ("pending", None)
-            }
-            StatusCode::GONE => ("expired", Some("设备码已过期，请重新获取".into())),
-            StatusCode::IM_A_TEAPOT => ("denied", Some("用户已拒绝授权".into())),
-            StatusCode::NOT_FOUND | StatusCode::CONFLICT => {
-                ("not_found", Some("设备码无效或已被领取，请重新获取".into()))
-            }
-            _ => return Err(ScrobbleClientError::http_failure(status, body)),
-        };
-        let interval = slot.get().interval_secs;
-        if result == "pending" {
-            slot.get_mut().next_poll_at = Instant::now() + Duration::from_secs(interval);
-        } else {
-            slot.remove();
-        }
-        Ok(DevicePollResultDto {
-            status: result.into(),
-            interval,
-            remote_username: None,
-            error,
-        })
-    }
-
-    /// Best-effort token revocation on disconnect (errors are logged, never block disconnect).
-    pub async fn revoke_token_best_effort(
-        &self,
-        state: &AppState,
-        provider: ScrobbleProvider,
-        access_token: &str,
-    ) {
-        let Some(client_id) = self.overrides.client_id(provider) else {
-            return;
-        };
-        let Ok(client) = self.http_client(state).await else {
-            return;
-        };
-        let url = format!("{}/oauth/revoke", self.auth_base_url(provider));
-        let Ok(_permit) = self.http_semaphore.acquire().await else {
-            return;
-        };
-        match client
-            .post(&url)
-            .header("Content-Type", "application/json")
-            .json(&json!({
-                "token": access_token,
-                "client_id": client_id,
-            }))
-            .send()
-            .await
-        {
-            Ok(resp) if resp.status().is_success() => {
-                debug!(provider = %provider, "Revoked remote scrobble token");
-            }
-            Ok(resp) => {
-                warn!(
-                    provider = %provider,
-                    status = resp.status().as_u16(),
-                    "Remote token revocation returned non-success; continuing local disconnect"
-                );
-            }
-            Err(err) => {
-                warn!(
-                    provider = %provider,
-                    error = %err.without_url(),
-                    "Remote token revocation failed; continuing local disconnect"
-                );
-            }
-        }
-    }
-
-    async fn fetch_username_with_token(
-        &self,
-        state: &AppState,
-        provider: ScrobbleProvider,
-        access_token: &str,
-    ) -> Result<Option<String>, ScrobbleClientError> {
-        let client_id = self.require_client_id(provider)?;
-        let client = self.http_client(state).await?;
-        let url = format!("{}/users/me?extended=full", self.api_base_url(provider));
-        let _permit = self
-            .http_semaphore
-            .acquire()
-            .await
-            .map_err(|_| ScrobbleClientError::Cancelled)?;
-        let resp = client
-            .get(&url)
-            .header("trakt-api-key", client_id)
-            .header("trakt-api-version", "2")
-            .header("Authorization", format!("Bearer {access_token}"))
-            .send()
-            .await
-            .map_err(ScrobbleClientError::transport)?;
-        if !resp.status().is_success() {
-            return Ok(None);
-        }
-        let body: Value = resp.json().await.unwrap_or(Value::Null);
-        let name = body
-            .get("username")
-            .and_then(Value::as_str)
-            .or_else(|| body.get("name").and_then(Value::as_str))
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(ToString::to_string);
-        Ok(name)
     }
 
     // ── Single-Flight Token Refresh ──────────────────────────────
@@ -1178,19 +662,41 @@ impl ScrobbleClient {
         path_and_query: &str,
         body: Option<&Value>,
         if_none_match: Option<&str>,
+        cancel_rx: Option<&mut watch::Receiver<bool>>,
+    ) -> Result<(StatusCode, reqwest::header::HeaderMap, String), ScrobbleClientError> {
+        let client = self.http_client(ctx.state).await?;
+        self.authorized_request_with_source(
+            &client,
+            AccountBindingSource::Db(ctx),
+            method,
+            path_and_query,
+            body,
+            if_none_match,
+            cancel_rx,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn authorized_request_with_source(
+        &self,
+        client: &reqwest::Client,
+        binding: AccountBindingSource<'_>,
+        method: Method,
+        path_and_query: &str,
+        body: Option<&Value>,
+        if_none_match: Option<&str>,
         mut cancel_rx: Option<&mut watch::Receiver<bool>>,
     ) -> Result<(StatusCode, reqwest::header::HeaderMap, String), ScrobbleClientError> {
-        let ScrobbleRequestContext {
-            state,
-            user_id,
-            provider,
-            ..
-        } = ctx;
+        let user_id = binding.user_id();
+        let provider = binding.provider();
+        let rate_wait_budget = binding.rate_wait_budget();
         let is_write = method != Method::GET;
-        let mut account = ctx.load_bound_account().await?;
+        let mut account = binding.load_bound_account().await?;
 
         if account.token_expires_at
             <= Utc::now() + ChronoDuration::seconds(TOKEN_PREEMPTIVE_REFRESH_MARGIN_SECS)
+            && let Some(ctx) = binding.db_context()
         {
             account = self
                 .refresh_account_token(ctx, None, cancel_rx.as_deref_mut())
@@ -1198,20 +704,18 @@ impl ScrobbleClient {
         }
 
         let client_id = self.require_client_id(provider)?;
-        let client = self.http_client(state).await?;
         let url = format!("{}{}", self.api_base_url(provider), path_and_query);
         let mut refreshed_on_401 = false;
         let mut transient_retries = 0usize;
         let mut rate_limit_retries = 0usize;
+        let mut must_reverify_binding = false;
 
         loop {
             if is_cancelled(cancel_rx.as_deref()) {
                 return Err(ScrobbleClientError::Cancelled);
             }
 
-            let rate_key =
-                KeyedRateLimiter::rate_key(provider, user_id, account.remote_username.as_deref());
-            let wait_deadline = Instant::now() + ctx.rate_wait_budget;
+            let wait_deadline = Instant::now() + rate_wait_budget;
 
             // Acquire the HTTP concurrency permit FIRST, then atomically check
             // and reserve the per-account rate-limit slot. If a wait is needed,
@@ -1229,6 +733,11 @@ impl ScrobbleClient {
                 if is_cancelled(cancel_rx.as_deref()) {
                     return Err(ScrobbleClientError::Cancelled);
                 }
+                let rate_key = KeyedRateLimiter::rate_key(
+                    provider,
+                    user_id,
+                    account.remote_username.as_deref(),
+                );
                 let needed_wait = if is_write {
                     self.rate_limiter
                         .try_reserve_write_now(&rate_key, wait_deadline)
@@ -1243,9 +752,20 @@ impl ScrobbleClient {
                     Some(wait) => {
                         drop(permit);
                         sleep_cancellable(wait, cancel_rx.as_deref_mut()).await?;
+                        // Re-verify account binding after sleeping on rate-limit
+                        // or 429 Retry-After cooldown before reserving or sending.
+                        account = binding.load_bound_account().await?;
+                        must_reverify_binding = false;
                     }
                 }
             };
+
+            if must_reverify_binding {
+                account = binding.load_bound_account().await?;
+                must_reverify_binding = false;
+            }
+            let rate_key =
+                KeyedRateLimiter::rate_key(provider, user_id, account.remote_username.as_deref());
 
             let mut req = client
                 .request(method.clone(), &url)
@@ -1273,6 +793,7 @@ impl ScrobbleClient {
                         let delay = TRANSIENT_RETRY_DELAYS[transient_retries];
                         transient_retries += 1;
                         sleep_cancellable(delay, cancel_rx.as_deref_mut()).await?;
+                        must_reverify_binding = true;
                         continue;
                     }
                     return Err(ScrobbleClientError::transport(err));
@@ -1282,7 +803,10 @@ impl ScrobbleClient {
             let status = resp.status();
             let headers = resp.headers().clone();
 
-            if status == StatusCode::UNAUTHORIZED && !refreshed_on_401 {
+            if status == StatusCode::UNAUTHORIZED
+                && !refreshed_on_401
+                && let Some(ctx) = binding.db_context()
+            {
                 refreshed_on_401 = true;
                 let failed_token = account.access_token.clone();
                 account = self
@@ -1296,8 +820,9 @@ impl ScrobbleClient {
                 self.rate_limiter
                     .record_retry_after(&rate_key, retry_after)
                     .await;
-                if rate_limit_retries < 2 && retry_after <= ctx.rate_wait_budget {
+                if rate_limit_retries < 2 && retry_after <= rate_wait_budget {
                     rate_limit_retries += 1;
+                    must_reverify_binding = true;
                     continue;
                 }
                 return Err(ScrobbleClientError::RateLimited { retry_after });
@@ -1307,6 +832,7 @@ impl ScrobbleClient {
                 let delay = TRANSIENT_RETRY_DELAYS[transient_retries];
                 transient_retries += 1;
                 sleep_cancellable(delay, cancel_rx.as_deref_mut()).await?;
+                must_reverify_binding = true;
                 continue;
             }
 
@@ -1703,209 +1229,14 @@ impl ScrobbleClient {
     }
 }
 
-fn saved_validator<'a>(
-    etags: Option<&'a serde_json::Map<String, Value>>,
-    path: &str,
-) -> Option<&'a str> {
-    etags?.get(path)?.as_str().filter(|s| !s.trim().is_empty())
-}
-
-#[derive(Default)]
-struct Pagination {
-    pages: Option<u32>,
-    items: Option<u32>,
-    limit: Option<u32>,
-}
-
-impl Pagination {
-    fn observe(
-        &mut self,
-        page: u32,
-        headers: &reqwest::header::HeaderMap,
-    ) -> Result<(), ScrobbleClientError> {
-        let read = |name: &str| -> Result<Option<u32>, ScrobbleClientError> {
-            let Some(value) = headers.get(name) else {
-                return Ok(None);
-            };
-            value
-                .to_str()
-                .ok()
-                .and_then(|v| v.trim().parse().ok())
-                .map(Some)
-                .ok_or_else(|| ScrobbleClientError::IncompleteSnapshot(format!("无效的 {name}")))
-        };
-        let actual = read("x-pagination-page")?;
-        let pages = read("x-pagination-page-count")?;
-        let items = read("x-pagination-item-count")?;
-        if actual.is_some_and(|actual| actual != page)
-            || pages.is_some_and(|count| count.max(1) < page || count > MAX_SYNC_PAGES)
-            || self.pages.zip(pages).is_some_and(|(a, b)| a != b)
-            || self.items.zip(items).is_some_and(|(a, b)| a != b)
-        {
-            return Err(ScrobbleClientError::IncompleteSnapshot(format!(
-                "第 {page} 页分页信息不一致"
-            )));
-        }
-        self.pages = self.pages.or(pages);
-        self.items = self.items.or(items);
-        self.limit = headers
-            .get("x-pagination-limit")
-            .and_then(|value| value.to_str().ok())
-            .and_then(|value| value.trim().parse::<u32>().ok())
-            .filter(|n| *n > 0);
-        Ok(())
-    }
-
-    fn has_more(&self, page: u32, page_len: usize, received: usize) -> bool {
-        match (self.pages, self.items) {
-            (Some(total), _) => page < total,
-            (None, Some(total)) => page_len > 0 && received < total as usize,
-            (None, None) => page_len >= self.limit.unwrap_or(SYNC_PAGE_LIMIT) as usize,
-        }
-    }
-
-    fn validate_total(&self, received: usize) -> Result<(), ScrobbleClientError> {
-        if self.items.is_some_and(|total| total as usize != received)
-            || (self.pages == Some(0) && received != 0)
-        {
-            return Err(ScrobbleClientError::IncompleteSnapshot(format!(
-                "分页条目总数不一致，实际 {received}"
-            )));
-        }
-        Ok(())
-    }
-}
-
-#[derive(PartialEq, Eq, Hash)]
-enum WatchedId {
-    Tmdb(u64),
-    Imdb(String),
-    Tvdb(u64),
-}
-
-// Track every supported alias across the concatenated pages. The same
-// record can return with additional or missing IDs after a page boundary moves.
-fn watched_ids(ids: &ExternalMediaIds) -> impl Iterator<Item = WatchedId> {
-    [
-        ids.tmdb.map(WatchedId::Tmdb),
-        ids.imdb
-            .as_ref()
-            .map(|id| WatchedId::Imdb(id.to_ascii_lowercase())),
-        ids.tvdb.map(WatchedId::Tvdb),
-    ]
-    .into_iter()
-    .flatten()
-}
-
-fn watch_details(item: &Value, complete: &mut bool) -> (i32, Option<DateTime<Utc>>) {
-    let plays = match item.get("plays") {
-        None => Some(1),
-        Some(value) => value.as_i64().and_then(|n| i32::try_from(n).ok()),
-    };
-    let timestamp = item.get("last_watched_at").filter(|v| !v.is_null());
-    let watched_at = timestamp
-        .and_then(Value::as_str)
-        .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
-        .map(|dt| dt.with_timezone(&Utc));
-    if plays.is_none_or(|n| n <= 0) || (timestamp.is_some() && watched_at.is_none()) {
-        *complete = false;
-    }
-    (plays.unwrap_or(1).max(1), watched_at)
-}
-
-fn parse_watched_movies(rows: Vec<Value>) -> WatchedSnapshot<RemoteWatchedMovie> {
-    let mut complete = true;
-    let mut seen = HashSet::new();
-    let mut items = Vec::with_capacity(rows.len());
-    for row in rows {
-        let ids = parse_remote_ids(row.pointer("/movie/ids"));
-        if ids.is_empty() {
-            complete = false;
-            continue;
-        }
-        complete &= watched_ids(&ids).all(|id| seen.insert(id));
-        let (plays, last_watched_at) = watch_details(&row, &mut complete);
-        items.push(RemoteWatchedMovie {
-            ids,
-            plays,
-            last_watched_at,
-        });
-    }
-    WatchedSnapshot {
-        records: items,
-        complete,
-    }
-}
-
-fn watched_number(entry: &Value) -> Option<i32> {
-    i32::try_from(entry.get("number")?.as_u64()?).ok()
-}
-
-fn parse_watched_shows(rows: Vec<Value>) -> WatchedSnapshot<RemoteWatchedEpisode> {
-    let mut complete = true;
-    let mut seen = HashSet::new();
-    let mut items = Vec::new();
-    for row in rows {
-        let show_ids = parse_remote_ids(row.pointer("/show/ids"));
-        let seasons = row.get("seasons").and_then(Value::as_array);
-        let Some(seasons) = seasons.filter(|s| !s.is_empty() && !show_ids.is_empty()) else {
-            complete = false;
-            continue;
-        };
-        for season in seasons {
-            let episodes = season.get("episodes").and_then(Value::as_array);
-            let Some((season, episodes)) =
-                watched_number(season).zip(episodes.filter(|eps| !eps.is_empty()))
-            else {
-                complete = false;
-                continue;
-            };
-            for ep in episodes {
-                let Some(number) = watched_number(ep) else {
-                    complete = false;
-                    continue;
-                };
-                // A show may span pages, but each episode must be distinct.
-                complete &= watched_ids(&show_ids).all(|id| seen.insert((id, season, number)));
-                let (plays, last_watched_at) = watch_details(ep, &mut complete);
-                let episode_ids = parse_remote_ids(ep.get("ids"));
-                items.push(RemoteWatchedEpisode {
-                    show_ids: show_ids.clone(),
-                    season,
-                    number,
-                    episode_ids,
-                    plays,
-                    last_watched_at,
-                });
-            }
-        }
-    }
-    WatchedSnapshot {
-        records: items,
-        complete,
-    }
-}
-
-fn build_paginated_path(
-    base_path: &str,
-    extra_query: Option<&str>,
-    page: u32,
-    limit: u32,
-) -> String {
-    match extra_query.filter(|q| !q.is_empty()) {
-        Some(extra) => format!("{base_path}?{extra}&page={page}&limit={limit}"),
-        None => format!("{base_path}?page={page}&limit={limit}"),
-    }
-}
-
-fn compute_token_expiry(created_at: Option<i64>, expires_in: i64) -> DateTime<Utc> {
+pub(super) fn compute_token_expiry(created_at: Option<i64>, expires_in: i64) -> DateTime<Utc> {
     let base = created_at
         .and_then(|ts| DateTime::<Utc>::from_timestamp(ts, 0))
         .unwrap_or_else(Utc::now);
     base + ChronoDuration::seconds(expires_in.max(60))
 }
 
-fn parse_retry_after(headers: &reqwest::header::HeaderMap) -> Duration {
+pub(super) fn parse_retry_after(headers: &reqwest::header::HeaderMap) -> Duration {
     headers
         .get(reqwest::header::RETRY_AFTER)
         .and_then(|v| v.to_str().ok())
@@ -1913,47 +1244,6 @@ fn parse_retry_after(headers: &reqwest::header::HeaderMap) -> Duration {
         .filter(|&secs| secs > 0)
         .map(Duration::from_secs)
         .unwrap_or(DEFAULT_RETRY_AFTER)
-}
-
-fn extract_nested_str(val: &Value, path: &[&str]) -> Option<String> {
-    let mut current = val;
-    for key in path {
-        current = current.get(*key)?;
-    }
-    current
-        .as_str()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToString::to_string)
-}
-
-fn parse_sync_write_counts(text: &str) -> SyncWriteCounts {
-    let Ok(val) = serde_json::from_str::<Value>(text) else {
-        return SyncWriteCounts::default();
-    };
-    let count_num = |obj: &str, field: &str| -> u64 {
-        val.get(obj)
-            .and_then(|o| o.get(field))
-            .and_then(Value::as_u64)
-            .unwrap_or(0)
-    };
-    let count_arr = |field: &str| -> u64 {
-        val.get("not_found")
-            .and_then(|o| o.get(field))
-            .and_then(Value::as_array)
-            .map(|a| a.len() as u64)
-            .unwrap_or(0)
-    };
-    SyncWriteCounts {
-        added_movies: count_num("added", "movies"),
-        added_shows: count_num("added", "shows"),
-        added_episodes: count_num("added", "episodes"),
-        deleted_movies: count_num("deleted", "movies"),
-        deleted_episodes: count_num("deleted", "episodes"),
-        not_found_movies: count_arr("movies"),
-        not_found_shows: count_arr("shows"),
-        not_found_episodes: count_arr("episodes"),
-    }
 }
 
 fn ensure_success(status: StatusCode, body: &str) -> Result<(), ScrobbleClientError> {
@@ -1982,142 +1272,6 @@ fn sanitize_error_snippet(body: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn pagination_retains_advertised_totals_and_rejects_inconsistent_pages() {
-        let mut pagination = Pagination::default();
-        let mut headers = reqwest::header::HeaderMap::new();
-        headers.insert("x-pagination-page-count", "3".parse().unwrap());
-        headers.insert("x-pagination-item-count", "5".parse().unwrap());
-        pagination.observe(1, &headers).unwrap();
-        headers.clear();
-        pagination.observe(2, &headers).unwrap();
-        assert!(pagination.has_more(2, 1, 3));
-        assert!(!pagination.has_more(3, 2, 5));
-        assert!(pagination.validate_total(4).is_err());
-        assert!(pagination.validate_total(5).is_ok());
-        headers.insert("x-pagination-page-count", "2".parse().unwrap());
-        assert!(pagination.observe(2, &headers).is_err());
-        headers.clear();
-        headers.insert("x-pagination-item-count", "4".parse().unwrap());
-        assert!(pagination.observe(3, &headers).is_err());
-    }
-
-    #[test]
-    fn pagination_uses_the_positive_response_limit_when_totals_are_missing() {
-        let mut pagination = Pagination::default();
-        let mut headers = reqwest::header::HeaderMap::new();
-        headers.insert("x-pagination-limit", "50".parse().unwrap());
-        pagination.observe(1, &headers).unwrap();
-        assert!(pagination.has_more(1, 50, 50));
-        assert!(!pagination.has_more(1, 49, 49));
-        headers.insert("x-pagination-limit", "0".parse().unwrap());
-        pagination.observe(2, &headers).unwrap();
-        assert!(!pagination.has_more(2, 50, 100));
-        headers.clear();
-        pagination.observe(3, &headers).unwrap();
-        assert!(pagination.has_more(3, SYNC_PAGE_LIMIT as usize, 200));
-    }
-
-    #[test]
-    fn watched_aliases_detect_overlap_without_conflating_distinct_episodes() {
-        let movies = parse_watched_movies(vec![
-            json!({"movie":{"ids":{"tmdb":1, "imdb":"tt123"}}}),
-            json!({"movie":{"ids":{"imdb":"TT123"}}}),
-        ]);
-        assert!(!movies.complete);
-        let episode = |season: i32| {
-            json!({
-                "show":{"ids":{"tvdb":42}},
-                "seasons":[{"number":season, "episodes":[{"number":1}]}]
-            })
-        };
-        assert!(parse_watched_shows(vec![episode(0), episode(1)]).complete);
-        assert!(!parse_watched_shows(vec![episode(1), episode(1)]).complete);
-    }
-
-    #[test]
-    fn watched_parsing_keeps_undated_matches_and_flags_unrecognized_entries() {
-        let movies = parse_watched_movies(vec![
-            json!({"movie":{"ids":{"tmdb":1}}}),
-            json!({"movie":{"ids":{"tmdb":2}}, "last_watched_at":"invalid"}),
-            json!({"movie":{"ids":{"trakt":3}}}),
-        ]);
-        assert!(!movies.complete);
-        assert_eq!(movies.records.len(), 2);
-        assert!(movies.records.iter().all(|m| m.last_watched_at.is_none()));
-
-        let shows = parse_watched_shows(vec![json!({
-            "show":{"ids":{"tmdb":4}},
-            "seasons":[{"number":0,"episodes":[
-                {"number":1},
-                {"number":2,"last_watched_at":17},
-                {"number":3,"last_watched_at":"2026-01-01T00:00:00Z"},
-                {"number":4294967297_u64},
-                {}
-            ]}]
-        })]);
-        assert!(!shows.complete);
-        assert_eq!(shows.records.len(), 3);
-        assert_eq!(shows.records[0].last_watched_at, None);
-        assert_eq!(shows.records[1].last_watched_at, None);
-        assert_eq!(
-            shows.records[2].last_watched_at.unwrap().timestamp(),
-            1_767_225_600
-        );
-
-        let unknown_show = parse_watched_shows(vec![json!({
-            "show":{"ids":{"trakt":99}},
-            "seasons":[{"number":1,"episodes":[{"number":1}]}]
-        })]);
-        assert!(!unknown_show.complete);
-        assert!(unknown_show.records.is_empty());
-    }
-
-    #[test]
-    fn delayed_poll_errors_do_not_mutate_the_replacement_device_flow() {
-        let client = ScrobbleClient::new(ScrobbleRuntimeOverrides::default());
-        let key = (Uuid::new_v4(), ScrobbleProvider::Trakt);
-        let now = Instant::now();
-        let old = PendingDeviceFlow {
-            device_code: "old".into(),
-            user_code: "abc".into(),
-            verification_url: String::new(),
-            activate_url: String::new(),
-            created_at: now,
-            expires_at: now + Duration::from_secs(60),
-            interval_secs: 5,
-            next_poll_at: now,
-        };
-        let current = PendingDeviceFlow {
-            device_code: "replacement".into(),
-            ..old.clone()
-        };
-        client.pending_flows.insert(key, current.clone());
-        for (status, body) in [
-            (StatusCode::BAD_REQUEST, r#"{"error":"expired_token"}"#),
-            (
-                StatusCode::BAD_REQUEST,
-                r#"{"error":"authorization_pending"}"#,
-            ),
-            (StatusCode::BAD_REQUEST, r#"{"error":"access_denied"}"#),
-            (StatusCode::TOO_MANY_REQUESTS, ""),
-            (StatusCode::GONE, ""),
-            (StatusCode::IM_A_TEAPOT, ""),
-            (StatusCode::NOT_FOUND, ""),
-            (StatusCode::CONFLICT, ""),
-        ] {
-            let result = client
-                .apply_device_poll_error(key, &old, status, &Default::default(), body)
-                .unwrap();
-            assert_eq!(result.status, "not_found");
-            let unchanged = client.pending_flows.get(&key).unwrap();
-            assert_eq!(unchanged.device_code, current.device_code);
-            assert_eq!(unchanged.next_poll_at, current.next_poll_at);
-            assert_eq!(unchanged.interval_secs, current.interval_secs);
-        }
-    }
-
     #[tokio::test]
     async fn rate_limiter_serializes_concurrent_writes_without_overlap() {
         let limiter = Arc::new(KeyedRateLimiter::new(
@@ -2201,5 +1355,165 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[tokio::test]
+    async fn retry_after_429_aborts_before_sending_retry_when_account_binding_changes_or_disconnects()
+     {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let observed_requests = Arc::new(AtomicUsize::new(0));
+        let observed_for_server = Arc::clone(&observed_requests);
+
+        // Mock upstream Trakt endpoint: 1st request returns 429 Retry-After: 1;
+        // 2nd request (only expected for the unchanged-binding control case) returns 200 OK.
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let count = observed_for_server.fetch_add(1, Ordering::SeqCst) + 1;
+                let mut buf = [0u8; 2048];
+                let _ = stream.read(&mut buf).await;
+                let response = if count == 1 || count == 2 {
+                    "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                } else {
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 18\r\nConnection: close\r\n\r\n{\"action\":\"start\"}"
+                };
+                let _ = stream.write_all(response.as_bytes()).await;
+                let _ = stream.shutdown().await;
+            }
+        });
+
+        let make_account = |binding_version: i64| UserScrobbleAccountRow {
+            user_id: Uuid::new_v4(),
+            provider: "trakt".into(),
+            enabled: true,
+            remote_username: Some("alice".into()),
+            access_token: "token-v1".into(),
+            refresh_token: "refresh-v1".into(),
+            token_expires_at: Utc::now() + ChronoDuration::hours(24),
+            scrobble_enabled: true,
+            sync_manual_playstate: true,
+            sync_favorites: false,
+            sync_collection: false,
+            import_watched_enabled: true,
+            import_playback_progress: true,
+            skip_unwatched_import: false,
+            excluded_library_ids: Vec::new(),
+            binding_version,
+            last_activities: json!({}),
+            last_etags: json!({}),
+            last_sync_at: None,
+            last_error: None,
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+        };
+
+        let mut overrides = ScrobbleRuntimeOverrides::default();
+        overrides.endpoints.insert(
+            ScrobbleProvider::Trakt,
+            crate::scrobble::provider::ScrobbleEndpointOverride {
+                api_base_url: format!("http://{addr}"),
+                auth_base_url: format!("http://{addr}"),
+                client_id: Some("test-client-id".into()),
+            },
+        );
+        overrides.write_spacing = Some(Duration::from_millis(10));
+        let client = ScrobbleClient::new(overrides);
+        let http = reqwest::Client::new();
+
+        // 1. Account binding_version increments (user switched/re-bound account) during 429 Retry-After sleep.
+        let load_calls = AtomicUsize::new(0);
+        let user_a = Uuid::new_v4();
+        let expected_version = 7_i64;
+        let load_stale = || {
+            let call = load_calls.fetch_add(1, Ordering::SeqCst);
+            let current_version = if call == 0 {
+                expected_version
+            } else {
+                expected_version + 1
+            };
+            if current_version != expected_version {
+                return Err(ScrobbleClientError::StaleBinding);
+            }
+            Ok(UserScrobbleAccountRow {
+                user_id: user_a,
+                ..make_account(current_version)
+            })
+        };
+        let err = client
+            .authorized_request_with_source(
+                &http,
+                AccountBindingSource::Mock {
+                    user_id: user_a,
+                    provider: ScrobbleProvider::Trakt,
+                    rate_wait_budget: Duration::from_secs(5),
+                    load: &load_stale,
+                },
+                Method::POST,
+                "/scrobble/start",
+                Some(&json!({"progress": 10.0})),
+                None,
+                None,
+            )
+            .await
+            .expect_err("must abort retry when binding_version changed during 429 sleep");
+        assert!(
+            matches!(err, ScrobbleClientError::StaleBinding),
+            "expected StaleBinding, got {err:?}"
+        );
+        assert_eq!(
+            observed_requests.load(Ordering::SeqCst),
+            1,
+            "retried HTTP request must NEVER be sent after account binding changed"
+        );
+
+        // 2. Account unbound/disconnected during 429 Retry-After sleep.
+        let disconnect_calls = AtomicUsize::new(0);
+        let user_b = Uuid::new_v4();
+        let load_disconnected = || {
+            let call = disconnect_calls.fetch_add(1, Ordering::SeqCst);
+            if call == 0 {
+                Ok(UserScrobbleAccountRow {
+                    user_id: user_b,
+                    remote_username: Some("bob".into()),
+                    ..make_account(1)
+                })
+            } else {
+                Err(ScrobbleClientError::AccountDisconnected)
+            }
+        };
+        let err2 = client
+            .authorized_request_with_source(
+                &http,
+                AccountBindingSource::Mock {
+                    user_id: user_b,
+                    provider: ScrobbleProvider::Trakt,
+                    rate_wait_budget: Duration::from_secs(5),
+                    load: &load_disconnected,
+                },
+                Method::POST,
+                "/scrobble/start",
+                Some(&json!({"progress": 25.0})),
+                None,
+                None,
+            )
+            .await
+            .expect_err("must abort retry when account unbound during 429 sleep");
+        assert!(
+            matches!(err2, ScrobbleClientError::AccountDisconnected),
+            "expected AccountDisconnected, got {err2:?}"
+        );
+        assert_eq!(
+            observed_requests.load(Ordering::SeqCst),
+            2,
+            "retried HTTP request must NEVER be sent after account disconnected"
+        );
+
+        server.abort();
     }
 }

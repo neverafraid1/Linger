@@ -18,6 +18,7 @@ pub mod playback_reporting;
 pub mod posterizarr;
 pub mod resource_ids;
 pub mod scrobble;
+pub mod smart_collections;
 pub mod temp_file;
 pub mod track_selection;
 pub mod types;

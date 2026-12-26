@@ -79,6 +79,23 @@ async fn cover_generator_config_preview_and_generate_for_physical_virtual_and_co
         .unwrap();
     assert_eq!(upload_poster.status(), 204);
 
+    let candidates = emby_db::repo::items::cover_candidates(&pool, &[movie_id])
+        .await
+        .unwrap();
+    assert_eq!(candidates.len(), 1);
+    let entity_id = candidates[0].entity_id;
+    let paths = emby_db::repo::images::get_entity_artwork_paths(&pool, &[entity_id, entity_id, -1])
+        .await
+        .unwrap();
+    let (poster_path, _) = emby_db::repo::images::get_owner_image_path_and_tag(
+        &pool, "Entity", entity_id, "Primary", 0,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(paths.len(), 1);
+    assert_eq!(paths.get(&(entity_id, false)), Some(&poster_path));
+
     let vlib_resp = app
         .post_auth("/Linlang/VirtualLibraries", &admin_token)
         .json(&json!({

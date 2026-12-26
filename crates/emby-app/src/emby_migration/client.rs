@@ -1005,14 +1005,6 @@ pub struct DownloadedImage {
 }
 
 #[derive(Default)]
-pub struct PersonImportCache {
-    pub identities: HashMap<String, String>,
-    pub person_ids: HashMap<String, i64>,
-    pub primary_image_tags: HashMap<String, String>,
-    pub completed: HashSet<String>,
-}
-
-#[derive(Default)]
 pub(super) struct MigrationImportCache {
     pub(super) imported_images: Arc<ImportedImageCache>,
     pub(super) people: PersonImportCache,
@@ -1094,24 +1086,17 @@ fn parse_source_playback_history_row(row: &Value) -> Option<SourcePlaybackHistor
 
 pub(super) type ImportedImageKey = (String, i64, String, i32);
 
-#[derive(Default)]
 pub(super) struct ImportedImageCache {
     pub(super) completed: Mutex<HashSet<ImportedImageKey>>,
-    locks: Mutex<HashMap<ImportedImageKey, Weak<Mutex<()>>>>,
+    pub(super) locks: emby_core::concurrency::KeyedAsyncLocks<ImportedImageKey>,
 }
 
-impl ImportedImageCache {
-    pub(super) async fn lock_for(&self, key: ImportedImageKey) -> Arc<Mutex<()>> {
-        let mut locks = self.locks.lock().await;
-        if let Some(existing) = locks.get(&key).and_then(Weak::upgrade) {
-            return existing;
+impl Default for ImportedImageCache {
+    fn default() -> Self {
+        Self {
+            completed: Mutex::default(),
+            locks: emby_core::concurrency::KeyedAsyncLocks::with_prune_threshold(1024),
         }
-        if locks.len() >= 1024 {
-            locks.retain(|_, lock| lock.strong_count() > 0);
-        }
-        let lock = Arc::new(Mutex::new(()));
-        locks.insert(key, Arc::downgrade(&lock));
-        lock
     }
 }
 

@@ -166,12 +166,11 @@ fn normalize_emby_query_parameters(
     });
     let boolean_parameters = boolean_query_parameters(method, route_shape.as_deref());
     let integer_parameters = integer_query_parameters(method, route_shape.as_deref());
-    let normalized_integers = normalized_integer_query_parameters(query, &integer_parameters)?;
-    let mut values = Vec::<String>::new();
-    let mut seen_boolean_names = HashSet::new();
-    let mut seen_integer_names = HashSet::new();
-    let mut seen_canonical_positions = HashMap::<&'static str, usize>::new();
-
+    // Record numeric groups in first-seen order, including empty first
+    // occurrences. Numeric binding errors take precedence over booleans.
+    let mut groups = Vec::<(IntegerQueryParameter, Vec<String>)>::new();
+    let mut positions = HashMap::<&'static str, usize>::new();
+    let mut parts = Vec::new();
     for part in query.split('&') {
         let Some((raw_name, raw_value)) = part.split_once('=') else {
             continue;
@@ -179,17 +178,42 @@ fn normalize_emby_query_parameters(
         if raw_name.is_empty() {
             continue;
         }
-
         let name = decode_form_component(raw_name);
-        if raw_value.is_empty() {
-            continue;
-        }
-        if let Some(parameter) = canonical_integer_query_parameter(&integer_parameters, &name) {
-            if seen_integer_names.insert(parameter.name)
-                && let Some(value) = normalized_integers.get(parameter.name)
-            {
-                values.push(format!("{}={value}", parameter.name));
+        let integer = canonical_integer_query_parameter(&integer_parameters, &name);
+        if let Some(parameter) = integer {
+            let index = *positions.entry(parameter.name).or_insert_with(|| {
+                groups.push((parameter, Vec::new()));
+                groups.len() - 1
+            });
+            if raw_value.is_empty() {
+                continue;
             }
+            groups[index].1.push(decode_form_component(raw_value));
+            if groups[index].1.len() > 1 {
+                continue;
+            }
+        }
+        if !raw_value.is_empty() {
+            parts.push((part, raw_value, name, integer));
+        }
+    }
+    let mut normalized_integers = HashMap::new();
+    for (parameter, values) in groups {
+        if !values.is_empty() {
+            let value = normalize_integer_query_value(&values.join(","), parameter.kind)?;
+            normalized_integers.insert(parameter.name, value);
+        }
+    }
+    let mut values = Vec::<String>::new();
+    let mut seen_boolean_names = HashSet::new();
+    let mut seen_canonical_positions = HashMap::<&'static str, usize>::new();
+
+    for (part, raw_value, name, integer) in parts {
+        if let Some(parameter) = integer {
+            values.push(format!(
+                "{}={}",
+                parameter.name, normalized_integers[parameter.name]
+            ));
             continue;
         }
         let Some(canonical_name) = canonical_boolean_query_parameter(&boolean_parameters, &name)
@@ -236,48 +260,6 @@ fn normalize_emby_query_parameters(
     }
 
     Ok(values.join("&"))
-}
-
-fn normalized_integer_query_parameters(
-    query: &str,
-    parameters: &[IntegerQueryParameter],
-) -> Result<HashMap<&'static str, String>, String> {
-    let mut encountered = Vec::<IntegerQueryParameter>::new();
-    for part in query.split('&') {
-        let Some((raw_name, _)) = part.split_once('=') else {
-            continue;
-        };
-        let name = decode_form_component(raw_name);
-        let Some(parameter) = canonical_integer_query_parameter(parameters, &name) else {
-            continue;
-        };
-        if !encountered
-            .iter()
-            .any(|existing| existing.name == parameter.name)
-        {
-            encountered.push(parameter);
-        }
-    }
-
-    let mut normalized = HashMap::new();
-    for parameter in encountered {
-        let values = query
-            .split('&')
-            .filter_map(|part| part.split_once('='))
-            .filter(|(raw_name, raw_value)| {
-                decode_form_component(raw_name).eq_ignore_ascii_case(parameter.name)
-                    && !raw_value.is_empty()
-            })
-            .map(|(_, raw_value)| decode_form_component(raw_value))
-            .collect::<Vec<_>>();
-        if values.is_empty() {
-            continue;
-        }
-        let joined = values.join(",");
-        let value = normalize_integer_query_value(&joined, parameter.kind)?;
-        normalized.insert(parameter.name, value);
-    }
-    Ok(normalized)
 }
 
 fn normalize_integer_query_value(value: &str, kind: IntegerQueryKind) -> Result<String, String> {

@@ -135,20 +135,31 @@ pub(crate) async fn wait_for_shutdown(shutdown_rx: &mut watch::Receiver<bool>) {
     }
 }
 
+fn maintenance_interval(delay: Duration, period: Duration) -> tokio::time::Interval {
+    let mut interval = tokio::time::interval_at(tokio::time::Instant::now() + delay, period);
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    interval
+}
+
+async fn next_maintenance_tick(
+    interval: &mut tokio::time::Interval,
+    shutdown: &mut watch::Receiver<bool>,
+) -> bool {
+    tokio::select! {
+        _ = wait_for_shutdown(shutdown) => false,
+        _ = interval.tick() => true,
+    }
+}
+
 pub(crate) fn start_log_retention_worker(
     pool: emby_db::PgPool,
     log_dir: PathBuf,
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
     tokio::spawn(async move {
-        let start = tokio::time::Instant::now() + Duration::from_secs(60 * 60);
-        let mut interval = tokio::time::interval_at(start, Duration::from_secs(60 * 60));
-        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        loop {
-            tokio::select! {
-                _ = wait_for_shutdown(&mut shutdown_rx) => break,
-                _ = interval.tick() => {}
-            }
+        let mut interval =
+            maintenance_interval(Duration::from_secs(60 * 60), Duration::from_secs(60 * 60));
+        while next_maintenance_tick(&mut interval, &mut shutdown_rx).await {
             let Some(retention_days) = resolve_log_retention_days(
                 emby_db::repo::settings::get(&pool, "log_file_retention_days").await,
             ) else {
@@ -176,14 +187,11 @@ pub(crate) fn start_rendered_image_cache_retention_worker(
     mut shutdown_rx: watch::Receiver<bool>,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
-        let start = tokio::time::Instant::now() + RENDERED_IMAGE_CACHE_INITIAL_DELAY;
-        let mut interval = tokio::time::interval_at(start, Duration::from_secs(24 * 60 * 60));
-        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        loop {
-            tokio::select! {
-                _ = wait_for_shutdown(&mut shutdown_rx) => break,
-                _ = interval.tick() => {}
-            }
+        let mut interval = maintenance_interval(
+            RENDERED_IMAGE_CACHE_INITIAL_DELAY,
+            Duration::from_secs(24 * 60 * 60),
+        );
+        while next_maintenance_tick(&mut interval, &mut shutdown_rx).await {
             let rendered_dir = cache_dir.join("images").join("rendered");
             let result = tokio::task::spawn_blocking(move || {
                 prune_rendered_image_cache(&rendered_dir, RENDERED_IMAGE_CACHE_RETENTION_DAYS)
@@ -214,14 +222,11 @@ pub(crate) fn start_daily_maintenance_worker(
     mut shutdown_rx: watch::Receiver<bool>,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
-        let start = tokio::time::Instant::now() + DAILY_MAINTENANCE_INITIAL_DELAY;
-        let mut interval = tokio::time::interval_at(start, Duration::from_secs(24 * 60 * 60));
-        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        loop {
-            tokio::select! {
-                _ = wait_for_shutdown(&mut shutdown_rx) => break,
-                _ = interval.tick() => {}
-            }
+        let mut interval = maintenance_interval(
+            DAILY_MAINTENANCE_INITIAL_DELAY,
+            Duration::from_secs(24 * 60 * 60),
+        );
+        while next_maintenance_tick(&mut interval, &mut shutdown_rx).await {
             run_daily_maintenance_pass(&pool, &cache_dir, &shutdown_rx).await;
         }
     })
@@ -631,14 +636,11 @@ pub(crate) fn start_orphaned_image_cache_retention_worker(
     mut shutdown_rx: watch::Receiver<bool>,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
-        let start = tokio::time::Instant::now() + ORPHANED_IMAGE_CACHE_INITIAL_DELAY;
-        let mut interval = tokio::time::interval_at(start, Duration::from_secs(24 * 60 * 60));
-        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        loop {
-            tokio::select! {
-                _ = wait_for_shutdown(&mut shutdown_rx) => break,
-                _ = interval.tick() => {}
-            }
+        let mut interval = maintenance_interval(
+            ORPHANED_IMAGE_CACHE_INITIAL_DELAY,
+            Duration::from_secs(24 * 60 * 60),
+        );
+        while next_maintenance_tick(&mut interval, &mut shutdown_rx).await {
             let referenced: Vec<String> =
                 match emby_db::repo::images::list_all_referenced_paths(&pool).await {
                     Ok(paths) => paths,

@@ -1,5 +1,6 @@
 //! Content-addressed artwork storage and ownership.
 
+use bytes::Bytes;
 use emby_core::{
     error::{AppError, AppResult},
     state::AppState,
@@ -19,7 +20,7 @@ pub trait ImageStoreContext: Sync {
     fn app_state(&self) -> &AppState;
     fn validate_image(
         &self,
-        body: &[u8],
+        body: Bytes,
     ) -> impl Future<Output = AppResult<ImageDimensions>> + Send;
 }
 
@@ -28,7 +29,7 @@ impl ImageStoreContext for AppState {
         self
     }
 
-    async fn validate_image(&self, body: &[u8]) -> AppResult<ImageDimensions> {
+    async fn validate_image(&self, body: Bytes) -> AppResult<ImageDimensions> {
         validate_and_measure_image(body, ()).await
     }
 }
@@ -69,15 +70,14 @@ pub fn spawn_image_task<T: Send + 'static>(
 }
 
 pub async fn validate_and_measure_image(
-    body: &[u8],
+    body: Bytes,
     permit: impl Send + 'static,
 ) -> AppResult<ImageDimensions> {
     if body.is_empty() {
         return Err(AppError::ValidationError("Image payload is empty".into()));
     }
-    let image_body = body.to_vec();
     let decoded = spawn_image_task(permit, move || {
-        decode_image_with_limits(&image_body).map(|image| image.dimensions())
+        decode_image_with_limits(&body).map(|image| image.dimensions())
     })
     .await
     .map_err(|error| AppError::InternalError(format!("Image dimension task failed: {error}")))?;
@@ -104,36 +104,53 @@ fn validate_image_payload(body: &[u8]) -> AppResult<()> {
     Ok(())
 }
 
+enum ImageInput<'a> {
+    Imported(&'a [u8]),
+    Upload(Bytes),
+}
+
+impl ImageInput<'_> {
+    fn bytes(&self) -> &[u8] {
+        match self {
+            Self::Imported(bytes) => bytes,
+            Self::Upload(bytes) => bytes,
+        }
+    }
+}
+
+enum StoredImage {
+    Unchanged(String),
+    Updated(StoredImageBlob, ImageDimensions),
+}
+
 async fn store_changed_image(
     context: &impl ImageStoreContext,
     cache_dir: &std::path::Path,
     existing: Option<&(String, String)>,
-    body: &[u8],
+    input: ImageInput<'_>,
     content_type: Option<&str>,
-    header_only: bool,
-) -> AppResult<Option<(StoredImageBlob, ImageDimensions)>> {
+) -> AppResult<StoredImage> {
+    let body = input.bytes();
+    let image = emby_metadata::images::TaggedImage::new(body);
     if let Some((path, tag)) = existing
-        && *tag == emby_metadata::images::image_content_tag(body)
+        && tag == image.tag()
         && tokio::fs::metadata(path)
             .await
             .is_ok_and(|metadata| metadata.is_file())
     {
-        return Ok(None);
+        return Ok(StoredImage::Unchanged(tag.clone()));
     }
     // Validate & measure before persisting the blob so corrupt payloads never
     // produce orphaned files or invalid database image rows.
-    let dimensions = if header_only {
-        measure_imported_image_header(body)?
-    } else {
-        context.validate_image(body).await?
+    let dimensions = match &input {
+        ImageInput::Imported(bytes) => measure_imported_image_header(bytes)?,
+        ImageInput::Upload(bytes) => context.validate_image(bytes.clone()).await?,
     };
     let format = content_type
         .and_then(format_from_content_type)
         .unwrap_or_else(|| infer_image_format(body));
-    let stored =
-        emby_metadata::images::store_image_blob(cache_dir, body, content_type, Some(format))
-            .await?;
-    Ok(Some((stored, dimensions)))
+    let stored = image.store(cache_dir, content_type, Some(format)).await?;
+    Ok(StoredImage::Updated(stored, dimensions))
 }
 
 pub async fn save_image_bytes(
@@ -145,17 +162,38 @@ pub async fn save_image_bytes(
     body: &[u8],
     content_type: Option<&str>,
 ) -> AppResult<()> {
+    save_uploaded_image_bytes(
+        context,
+        owner_type,
+        owner_id,
+        image_type,
+        index,
+        Bytes::copy_from_slice(body),
+        content_type,
+    )
+    .await
+}
+
+pub async fn save_uploaded_image_bytes(
+    context: &impl ImageStoreContext,
+    owner_type: &'static str,
+    owner_id: i64,
+    image_type: &str,
+    index: impl Into<Option<i32>>,
+    body: Bytes,
+    content_type: Option<&str>,
+) -> AppResult<()> {
     save_image_bytes_inner(
         context,
         owner_type,
         owner_id,
         image_type,
         index.into(),
-        body,
+        ImageInput::Upload(body),
         content_type,
-        false,
     )
     .await
+    .map(|_| ())
 }
 
 /// Fast path for bulk Emby migration artwork: validates image headers and
@@ -170,15 +208,36 @@ pub async fn save_imported_image_bytes(
     body: &[u8],
     content_type: Option<&str>,
 ) -> AppResult<()> {
+    save_imported_image_with_tag(
+        state,
+        owner_type,
+        owner_id,
+        image_type,
+        index,
+        body,
+        content_type,
+    )
+    .await
+    .map(|_| ())
+}
+
+pub async fn save_imported_image_with_tag(
+    state: &AppState,
+    owner_type: &'static str,
+    owner_id: i64,
+    image_type: &str,
+    index: impl Into<Option<i32>>,
+    body: &[u8],
+    content_type: Option<&str>,
+) -> AppResult<String> {
     save_image_bytes_inner(
         state,
         owner_type,
         owner_id,
         image_type,
         index.into(),
-        body,
+        ImageInput::Imported(body),
         content_type,
-        true,
     )
     .await
 }
@@ -190,11 +249,11 @@ async fn save_image_bytes_inner(
     owner_id: i64,
     image_type: &str,
     index: Option<i32>,
-    body: &[u8],
+    input: ImageInput<'_>,
     content_type: Option<&str>,
-    header_only: bool,
-) -> AppResult<()> {
-    validate_image_payload(body)?;
+) -> AppResult<String> {
+    validate_image_payload(input.bytes())?;
+    let header_only = matches!(input, ImageInput::Imported(_));
     let state = context.app_state();
     let image_type = canonical_image_type(image_type);
     let image_type = image_type.as_str();
@@ -214,17 +273,17 @@ async fn save_image_bytes_inner(
         }
         _ => None,
     };
-    let Some((stored, (width, height))) = store_changed_image(
+    let (stored, (width, height)) = match store_changed_image(
         context,
         &state.config.cache_dir,
         existing.as_ref(),
-        body,
+        input,
         content_type,
-        header_only,
     )
     .await?
-    else {
-        return Ok(());
+    {
+        StoredImage::Unchanged(tag) => return Ok(tag),
+        StoredImage::Updated(blob, dimensions) => (blob, dimensions),
     };
     let image_path_string = stored.path.to_string_lossy().into_owned();
     let old_path = if owner_type == "Person" {
@@ -258,7 +317,7 @@ async fn save_image_bytes_inner(
     if !header_only {
         state.invalidate_media_read_cache().await;
     }
-    Ok(())
+    Ok(stored.tag)
 }
 
 pub async fn save_user_image_bytes(
@@ -277,13 +336,12 @@ pub async fn save_user_image_bytes(
     let existing =
         emby_db::repo::images::get_user_image_path_and_tag(&state.db, user_id, image_type, index)
             .await?;
-    let Some((stored, (width, height))) = store_changed_image(
+    let StoredImage::Updated(stored, (width, height)) = store_changed_image(
         context,
         &state.config.cache_dir,
         existing.as_ref(),
-        body,
+        ImageInput::Upload(Bytes::copy_from_slice(body)),
         content_type,
-        false,
     )
     .await?
     else {

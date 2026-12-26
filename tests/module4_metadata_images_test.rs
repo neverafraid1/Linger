@@ -1006,18 +1006,20 @@ async fn test_season_scrape_sets_index_number_and_conflicting_nfo_drops_stale_pr
     };
     emby_metadata::scraper::scrape_item_full(
         &pool,
-        season_id,
-        "Season 2",
-        None,
-        "Season",
-        &[],
-        Some(&season_dir),
-        Some(&season_nfo),
-        &[],
         &cache_dir,
-        Some("zh-CN"),
-        None,
-        &opts,
+        emby_metadata::scraper::ScrapeRequest {
+            item_id: season_id,
+            name: "Season 2",
+            year: None,
+            item_type: "Season",
+            sources: &[],
+            media_path: Some(&season_dir),
+            nfo_path: Some(&season_nfo),
+            image_paths: &[],
+            language: "zh-CN",
+            proxy_url: None,
+            options: &opts,
+        },
     )
     .await
     .unwrap();
@@ -1099,18 +1101,20 @@ async fn test_season_scrape_sets_index_number_and_conflicting_nfo_drops_stale_pr
 
     emby_metadata::scraper::scrape_item_full(
         &pool,
-        movie_id,
-        "Wrong Movie A",
-        Some(2020),
-        "Movie",
-        &[],
-        Some(&movie_path),
-        Some(&movie_nfo),
-        &[],
         &cache_dir,
-        Some("zh-CN"),
-        None,
-        &opts,
+        emby_metadata::scraper::ScrapeRequest {
+            item_id: movie_id,
+            name: "Wrong Movie A",
+            year: Some(2020),
+            item_type: "Movie",
+            sources: &[],
+            media_path: Some(&movie_path),
+            nfo_path: Some(&movie_nfo),
+            image_paths: &[],
+            language: "zh-CN",
+            proxy_url: None,
+            options: &opts,
+        },
     )
     .await
     .unwrap();

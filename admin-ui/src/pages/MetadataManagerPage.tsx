@@ -3,6 +3,7 @@ import { FolderPlus, ImagePlus, Lock, LockOpen, PenLine, Search, Trash2, Upload 
 import {
   api, type BaseItem, type ItemMetadataUpdate, type Library,
   type MetadataIssueFilter, type MetadataIssueItem, type MetadataIssuePage,
+  type ImageEntry, type RemoteImage,
 } from '../api'
 import { issueFilters, scrapeBadge } from './metadataIssues'
 import ItemDetailModal from '../components/ItemDetailModal'
@@ -24,9 +25,6 @@ import { cn } from '../lib/utils'
 
 const METADATA_CACHE_KEY = 'page:metadata:default'
 const METADATA_LIBS_CACHE_KEY = 'page:metadata:libraries'
-
-type ImageEntry = { ImageType: string; ImageIndex?: number; Width?: number; Height?: number }
-type RemoteImage = { Url: string; ThumbnailUrl?: string; Type: string; ProviderName?: string; Width?: number; Height?: number; Language?: string }
 
 const VIDEO_TYPES = [
   { value: '', label: '全部类型' },
@@ -190,7 +188,7 @@ function ItemEditor({
       setRemoteImages(result.Images || [])
       if (!result.Images?.length) toast.info('未找到远程图片')
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : '读取远程图片失败')
+      toast.exception(err, '读取远程图片失败')
     } finally {
       setImageBusy(false)
     }
@@ -209,7 +207,7 @@ function ItemEditor({
       }
       toast.success(success)
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : '更新图片失败')
+      toast.exception(err, '更新图片失败')
     } finally {
       setImageBusy(false)
     }
@@ -590,7 +588,7 @@ export default function MetadataManagerPage() {
       invalidateViewCache(['page:metadata:'])
       void load()
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : '提交重试失败')
+      toast.exception(err, '提交重试失败')
     } finally {
       setBusy('')
     }
@@ -619,7 +617,7 @@ export default function MetadataManagerPage() {
       )
       toast.info(`已提交 ${selectedItems.length} 项刷新`)
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : '批量刷新失败')
+      toast.exception(err, '批量刷新失败')
     } finally {
       setBusy('')
     }
@@ -636,7 +634,7 @@ export default function MetadataManagerPage() {
       toast.success(locked ? '已锁定所选项目' : '已解除锁定')
       void load()
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : '更新锁定状态失败')
+      toast.exception(err, '更新锁定状态失败')
     } finally {
       setBusy('')
     }
@@ -657,7 +655,7 @@ export default function MetadataManagerPage() {
       toast.success('合集已创建')
       if (activeFilterKeyRef.current === filterKey) setSelected(new Set())
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : '创建失败')
+      toast.exception(err, '创建失败')
     } finally {
       setBusy('')
     }

@@ -21,6 +21,7 @@ interface ConfirmOptions {
 }
 
 interface DeleteOptions extends Pick<ConfirmOptions, 'title' | 'description'> {
+  errorMessage?: string
   remove: () => Promise<unknown>
   onSuccess: () => void
 }
@@ -36,6 +37,7 @@ interface FeedbackContextValue {
   toast: {
     success: (message: string) => void
     error: (message: string) => void
+    exception: (error: unknown, fallback: string) => void
     info: (message: string) => void
   }
   confirm: (options: ConfirmOptions) => Promise<boolean>
@@ -101,20 +103,23 @@ export function FeedbackProvider({ children }: { children: ReactNode }) {
     const toast = {
       success: (message: string) => { sonnerToast.success(message) },
       error: (message: string) => { sonnerToast.error(message) },
+      exception: (error: unknown, fallback: string) => {
+        sonnerToast.error(error instanceof Error ? error.message : fallback)
+      },
       info: (message: string) => { sonnerToast.message(message) },
     }
     return {
       toast,
       confirm,
       prompt,
-      async confirmDelete({ remove, onSuccess, ...options }) {
+      async confirmDelete({ remove, onSuccess, errorMessage = '删除失败', ...options }) {
         const ok = await confirm({ ...options, confirmLabel: '删除', danger: true })
         if (!ok) return
         try {
           await remove()
           onSuccess()
         } catch (err) {
-          toast.error(err instanceof Error ? err.message : '删除失败')
+          toast.exception(err, errorMessage)
         }
       },
     }
