@@ -18,6 +18,29 @@ env:
   RUSTUP_TOOLCHAIN: 1.100.1
 
 jobs:
+  # Caches produced on a release tag are scoped to that tag. Seed the
+  # default-branch cache so subsequent tags can restore the same files.
+  warm_fonts:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+
+      - name: Cache bundled fonts and licenses
+        id: fonts
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/linlang-fonts
+          key: linlang-fonts-v1-${{ hashFiles('docker/fonts.sha256') }}
+
+      - name: Prepare and verify bundled fonts
+        if: steps.fonts.outputs.cache-hit != 'true'
+        run: bash docker/prepare-fonts.sh "$RUNNER_TEMP/fonts" "$HOME/.cache/linlang-fonts"
+
   container_graph:
     name: Validate container build graph
     runs-on: ubuntu-24.04
